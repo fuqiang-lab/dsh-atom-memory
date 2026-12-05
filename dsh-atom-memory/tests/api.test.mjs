@@ -22,7 +22,8 @@ class FakeRuntime {
     this.bridge = {
       call: async (method, params) => {
         this.calls.push({ method, params });
-        if (method === 'add_fact') return { accepted: true, memory_ids: ['mem_1'], duplicates: 0 };
+        if (method === 'add_facts') return { accepted: true, memory_ids: ['mem_1'], duplicates: 0 };
+        if (method === 'add_fact') return { accepted: true, job_id: 'job_1', memory_ids: [] };
         throw new Error(`unexpected ${method}`);
       },
     };
@@ -35,6 +36,24 @@ class FakeRuntime {
     return { items: [{ id: 'mem_1', data: 'x', source: 'manual' }], total: 1, page: params.page, page_size: params.page_size };
   }
   async ensureBackend() {}
+  async backendView() {
+    return {
+      mode: 'dsh',
+      side_llm: { endpoint: '', model: '', api_key_set: false },
+      embedding: { endpoint: '', model: 'text-embedding-3-small', dim: 1024, api_key_set: false },
+      saved: {},
+      plugin_config: { side_llm_endpoint: '', embedding_endpoint: '' },
+      dsh_model: { provider: 'deepseek-account', model: 'deepseek-flash' },
+      dsh_available: true,
+    };
+  }
+  async applyBackendSettings(patch) {
+    this.applied = patch;
+    const view = await this.backendView();
+    view.saved = { side_llm_endpoint: patch.side_llm_endpoint ?? '' };
+    view.mode = patch.side_llm_endpoint ? 'endpoint' : 'dsh';
+    return view;
+  }
   async updateMemory(id, data) {
     this.updated.push({ id, data });
     if (data === 'dup') throw new BridgeError('DuplicateMemoryError', 'duplicate hash');
@@ -128,14 +147,42 @@ test('list paginates and filters', async () => {
   assert.equal(body.page, 2);
 });
 
-test('profile save writes through add_fact with manual source', async () => {
+test('profile save writes one atomic fact without re-extraction', async () => {
   const { handler, runtime } = handlerWith();
   const body = await (await handler(post({ action: 'profile_save', text: '我叫张三。' }))).json();
   assert.equal(body.ok, true);
   assert.equal(body.count, 1);
-  const call = runtime.calls.find(item => item.method === 'add_fact');
+  const call = runtime.calls.find(item => item.method === 'add_facts');
+  assert.deepEqual(call.params.facts, ['我叫张三。']);
   assert.equal(call.params.source, 'manual');
-  assert.equal(call.params.background, false);
+});
+
+test('backend action reports the effective extraction mode', async () => {
+  const { handler } = handlerWith();
+  const body = await (await handler(get('?action=backend'))).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.backend.mode, 'dsh');
+  assert.equal(body.backend.dsh_model.provider, 'deepseek-account');
+  assert.equal(body.backend.side_llm.api_key_set, false);
+});
+
+test('backend_save persists the patch and returns the refreshed view', async () => {
+  const { handler, runtime } = handlerWith();
+  const response = await handler(
+    post({ action: 'backend_save', side_llm_endpoint: 'https://api.example.com/v1' }),
+  );
+  const body = await response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.backend.mode, 'endpoint');
+  assert.equal(runtime.applied.side_llm_endpoint, 'https://api.example.com/v1');
+});
+
+test('backend_save rejects a patch with no known field', async () => {
+  const { handler } = handlerWith();
+  const response = await handler(post({ action: 'backend_save', nope: 1 }));
+  const body = await response.json();
+  assert.equal(response.status, 400);
+  assert.equal(body.ok, false);
 });
 
 test('update maps a duplicate hash to a stable error code', async () => {

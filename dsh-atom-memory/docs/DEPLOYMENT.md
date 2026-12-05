@@ -28,7 +28,9 @@ ams_lib_path: D:\Coding\dsh-atom-memory\src
 插件开箱可用，但默认是**离线降级模式**：
 
 - 嵌入：`HashEmbeddings`（字符 bigram 特征哈希，无网络、确定性；语义检索弱）；
-- 旁路 LLM：`HeuristicSideLLM`（按行抽取用户事实，不抽实体、不生成教训）。
+- 抽取模型：留空时用 **DSH 当前默认模型**（Host 侧调用 `ctx.llm`，再把成品事实交给
+  AMS）。若 DSH 默认模型也不可用，才降级为 `HeuristicSideLLM`（按行抽取用户事实，不抽
+  实体、不生成教训）——这一档会把"提交并推送"这类指令也记成记忆，属降级而非正常状态。
 
 生产建议配置 OpenAI 兼容端点（两者都可以指向任意兼容服务，例如本地 vLLM/Ollama 网关）：
 
@@ -43,8 +45,12 @@ ams_side_llm_model: gpt-4o-mini
 ams_side_llm_api_key: sk-...
 ```
 
-> 硬约束（AMS §9.1.3）：旁路 LLM 端点不得与 DSH 会话 LLM 端点相同。插件不读取 DSH 的
-> 模型凭据，也不把会话 LLM 传给 AMS。
+> 端点隔离不再是硬校验：`side_llm_endpoint` 可以与 DSH 会话模型指向同一端点（AMS 只在
+> `session_llm_endpoint` 非空时校验查询侧模型）。默认路径根本不需要端点——插件直接把
+> DSH 默认模型当作抽取模型，也不读取 DSH 的凭据。
+
+以上两项也可以不改配置，直接在 **Settings → 记忆 → 记忆后端** 里填写：页面写入
+`~/.dsh/atom-memory/backend.json`，保存后自动重启 sidecar 生效，优先级高于插件行。
 
 ## 3. 安装插件
 
@@ -108,6 +114,7 @@ target: D:\Coding\dsh-atom-memory
 | `deterministic_rules_path` | `./rules.yaml` | 规则文件，相对路径按插件目录解析 |
 | `prompt_version` | `v1` | 选择 `prompts/*_v1.md` |
 | `enable_task_end_hook` | `false` | DSH 无 TaskContext；开启为回合级推导 |
+| `ams_backend_settings_path` | `~/.dsh/atom-memory/backend.json` | 设置页「记忆后端」的持久化文件 |
 
 ## 5. 验证
 
@@ -117,6 +124,8 @@ target: D:\Coding\dsh-atom-memory
    `## 当前会话已预注入的记忆`。
 3. **设置页**：Settings → **记忆**（首次安装后如未出现，刷新页面）。
    - 顶部显示 scope（`dsh/local`）；
+   - **记忆后端**页顶部一行写清当前抽取方式：`DSH 默认模型 <provider>/<model>`、
+     `使用自定义端点 <url>` 或 `本地启发式抽取`（后者说明质量最低）；
    - 后端可用时无警告条；画像保存后提示"数秒内生效"；
    - 记忆管理列表能刷新出刚写入的内容；
    - 图谱在无实体时显示空状态（离线降级模式下实体抽取被跳过，属预期）。

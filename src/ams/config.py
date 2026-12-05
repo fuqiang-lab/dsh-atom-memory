@@ -150,13 +150,11 @@ class Config:
             problems.append("task_drain_interval_s 必须为正（0 会让宿主每次都判为到期）")
         if self.query_entity_extractor == "llm" and not self.query_llm_endpoint.strip():
             problems.append("query_entity_extractor=llm 时必须配置 query_llm_endpoint")
-        # §9.1.3 / §11 #22：旁路与查询侧都不得指向会话 LLM 端点。
+        # §9.1.3 / §11 #22：查询侧轻量模型不得指向会话 LLM 端点。
+        # 旁路（side_llm）端点不再做同等校验：宿主可以选择明确复用会话模型。
         session = self.session_llm_endpoint.strip()
-        if session:
-            if self.side_llm_endpoint.strip() == session:
-                problems.append("side_llm_endpoint 不得与会话 LLM 端点相同")
-            if self.query_llm_endpoint.strip() == session:
-                problems.append("query_llm_endpoint 不得与会话 LLM 端点相同")
+        if session and self.query_llm_endpoint.strip() == session:
+            problems.append("query_llm_endpoint 不得与会话 LLM 端点相同")
         if problems:
             raise SchemaValidationError("配置校验失败：" + "；".join(problems), problems=problems)
 

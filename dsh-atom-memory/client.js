@@ -23,6 +23,31 @@ window.__ModuleLoader__.load({
       tabMemories: '记忆管理',
       tabGraph: '图谱',
       tabBackup: '保存与恢复',
+      tabBackend: '记忆后端',
+      backendExplainer: '记忆后端用两个模型：抽取模型把对话抽成原子事实，向量模型把事实转向量。留空时抽取模型用 DSH 当前配置的默认模型；向量模型用本地哈希向量，检索质量会明显下降。',
+      backendExtractionHeading: '事实抽取',
+      backendEmbeddingHeading: '向量模型',
+      backendModeEndpoint: '当前：使用自定义端点 {endpoint}',
+      backendModeDsh: '当前：DSH 默认模型 {provider} / {model}',
+      backendModeDshUnavailable: '当前：DSH 默认模型不可用，已降级为本地启发式抽取（质量最低，会记录无用内容）',
+      backendModeHeuristic: '当前：本地启发式抽取（不调用模型，质量最低）',
+      backendEndpointLabel: '端点',
+      backendEndpointPlaceholder: 'https://api.deepseek.com/v1',
+      backendEndpointHint: '只填到版本路径，插件自动补 /chat/completions 或 /embeddings。',
+      backendModelLabel: '模型',
+      backendModelPlaceholder: 'deepseek-chat',
+      backendApiKeyLabel: 'API Key',
+      backendApiKeySet: '已设置。留空保存表示保持当前值或回落到插件配置。',
+      backendDimensionLabel: '向量维度',
+      backendDimensionHint: '必须与向量模型一致：text-embedding-3-small 为 1536，bge-m3 为 1024。',
+      backendSave: '保存并重启后端',
+      backendSaving: '保存中…',
+      backendSaved: '✓ 已保存，记忆后端已按新配置重启。',
+      backendSaveError: '保存失败：{message}',
+      backendLoadError: '读取记忆后端设置失败：{message}',
+      backendClearHint: '留空保存即清除该项覆盖，回落到插件配置。',
+      backendPluginConfig: '插件配置：{value}',
+      backendPluginConfigEmpty: '插件配置：未设置',
       loading: '加载中…',
       save: '保存',
       saving: '保存中…',
@@ -168,6 +193,31 @@ window.__ModuleLoader__.load({
       tabMemories: 'Memories',
       tabGraph: 'Graph',
       tabBackup: 'Backup & Restore',
+      tabBackend: 'Backend',
+      backendExplainer: 'The memory backend uses two models: an extraction model that turns conversation into atomic facts, and an embedding model that turns facts into vectors. Left empty, extraction uses the model DSH is configured with and embeddings fall back to local hash vectors, which noticeably degrades recall.',
+      backendExtractionHeading: 'Fact extraction',
+      backendEmbeddingHeading: 'Embeddings',
+      backendModeEndpoint: 'Active: custom endpoint {endpoint}',
+      backendModeDsh: 'Active: DSH default model {provider} / {model}',
+      backendModeDshUnavailable: 'Active: the DSH default model is unavailable, so extraction fell back to the local heuristic (lowest quality; it records useless content)',
+      backendModeHeuristic: 'Active: local heuristic extraction (no model call; lowest quality)',
+      backendEndpointLabel: 'Endpoint',
+      backendEndpointPlaceholder: 'https://api.deepseek.com/v1',
+      backendEndpointHint: 'Stop at the version path; the plugin appends /chat/completions or /embeddings.',
+      backendModelLabel: 'Model',
+      backendModelPlaceholder: 'deepseek-chat',
+      backendApiKeyLabel: 'API key',
+      backendApiKeySet: 'A key is stored. Saving an empty value keeps it or falls back to the plugin config.',
+      backendDimensionLabel: 'Vector dimension',
+      backendDimensionHint: 'Must match the embedding model: text-embedding-3-small is 1536, bge-m3 is 1024.',
+      backendSave: 'Save and restart backend',
+      backendSaving: 'Saving…',
+      backendSaved: '✓ Saved; the memory backend restarted with the new settings.',
+      backendSaveError: 'Could not save: {message}',
+      backendLoadError: 'Could not read backend settings: {message}',
+      backendClearHint: 'Save an empty value to clear that override and fall back to the plugin config.',
+      backendPluginConfig: 'Plugin config: {value}',
+      backendPluginConfigEmpty: 'Plugin config: not set',
       loading: 'Loading…',
       save: 'Save',
       saving: 'Saving…',
@@ -2129,6 +2179,178 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function BackendTab(props) {
+      const t = props.t;
+      const [view, setView] = React.useState(null);
+      const [loading, setLoading] = React.useState(true);
+      const [loadError, setLoadError] = React.useState('');
+      const [saving, setSaving] = React.useState(false);
+      const [note, setNote] = React.useState('');
+      const [saveError, setSaveError] = React.useState('');
+      const [draft, setDraft] = React.useState({
+        side_llm_endpoint: '',
+        side_llm_model: '',
+        side_llm_api_key: '',
+        embedding_endpoint: '',
+        embedding_model: '',
+        embedding_dim: '',
+        embedding_api_key: '',
+      });
+
+      function applyView(next) {
+        setView(next);
+        const saved = next && next.saved ? next.saved : {};
+        setDraft({
+          side_llm_endpoint: String(saved.side_llm_endpoint || ''),
+          side_llm_model: String(saved.side_llm_model || ''),
+          side_llm_api_key: '',
+          embedding_endpoint: String(saved.embedding_endpoint || ''),
+          embedding_model: String(saved.embedding_model || ''),
+          embedding_dim: saved.embedding_dim === undefined || saved.embedding_dim === null
+            ? ''
+            : String(saved.embedding_dim),
+          embedding_api_key: '',
+        });
+      }
+
+      React.useEffect(function () {
+        let alive = true;
+        setLoading(true);
+        apiGet({ action: 'backend' })
+          .then(function (data) {
+            if (!alive) return;
+            applyView(data && data.backend ? data.backend : null);
+            setLoadError('');
+          })
+          .catch(function (error) {
+            if (!alive) return;
+            setView(null);
+            setLoadError(t('backendLoadError', { message: errorMessage(error) }));
+          })
+          .finally(function () {
+            if (alive) setLoading(false);
+          });
+        return function () { alive = false; };
+      }, []);
+
+      function update(key, value) {
+        setDraft(function (current) {
+          const next = Object.assign({}, current);
+          next[key] = value;
+          return next;
+        });
+        setNote('');
+        setSaveError('');
+      }
+
+      function save() {
+        setSaving(true);
+        setSaveError('');
+        setNote('');
+        apiPost(Object.assign({ action: 'backend_save' }, draft))
+          .then(function (data) {
+            applyView(data && data.backend ? data.backend : null);
+            setNote(t('backendSaved'));
+          })
+          .catch(function (error) {
+            setSaveError(t('backendSaveError', { message: errorMessage(error) }));
+          })
+          .finally(function () { setSaving(false); });
+      }
+
+      function field(key, label, placeholder, extra) {
+        const options = extra || {};
+        return h('label', { key: key, style: S.stack },
+          h('span', { style: S.label }, label),
+          h('input', {
+            style: S.input,
+            type: options.type || 'text',
+            value: draft[key] || '',
+            placeholder: placeholder || '',
+            inputMode: options.inputMode,
+            'aria-label': label,
+            onChange: function (event) { update(key, event.target.value); },
+          }),
+          options.hint ? h('span', { style: S.secondary }, options.hint) : null,
+        );
+      }
+
+      function pluginValue(key, fallback) {
+        const config = view && view.plugin_config ? view.plugin_config : null;
+        const value = config ? config[key] : undefined;
+        return value === undefined || value === null || value === ''
+          ? (fallback || '')
+          : String(value);
+      }
+
+      function modeLine() {
+        if (!view) return '';
+        if (view.mode === 'endpoint') {
+          return t('backendModeEndpoint', { endpoint: view.side_llm.endpoint || '—' });
+        }
+        if (view.mode === 'dsh') {
+          const model = view.dsh_model || {};
+          return t('backendModeDsh', {
+            provider: model.provider || '—',
+            model: model.model || '—',
+          });
+        }
+        return view.dsh_available ? t('backendModeHeuristic') : t('backendModeDshUnavailable');
+      }
+
+      if (loading) {
+        return h('div', { style: S.empty }, t('loading'));
+      }
+      if (loadError) {
+        return h(Banner, { kind: 'error' }, loadError);
+      }
+
+      return h('div', { style: S.stack },
+        h('p', { style: S.paragraph }, t('backendExplainer')),
+        h(Banner, { kind: view && view.mode === 'heuristic' ? 'warn' : 'info' }, modeLine()),
+        h('div', { style: S.card },
+          h('h3', { style: S.subheading }, t('backendExtractionHeading')),
+          field('side_llm_endpoint', t('backendEndpointLabel'), t('backendEndpointPlaceholder'), {
+            hint: t('backendEndpointHint'),
+          }),
+          field('side_llm_model', t('backendModelLabel'), t('backendModelPlaceholder')),
+          field('side_llm_api_key', t('backendApiKeyLabel'), view && view.side_llm && view.side_llm.api_key_set
+            ? t('backendApiKeySet')
+            : '', { type: 'password' }),
+          h('span', { style: S.secondary }, pluginValue('side_llm_endpoint')
+            ? t('backendPluginConfig', { value: pluginValue('side_llm_endpoint') })
+            : t('backendPluginConfigEmpty')),
+        ),
+        h('div', { style: S.card },
+          h('h3', { style: S.subheading }, t('backendEmbeddingHeading')),
+          field('embedding_endpoint', t('backendEndpointLabel'), t('backendEndpointPlaceholder'), {
+            hint: t('backendEndpointHint'),
+          }),
+          field('embedding_model', t('backendModelLabel'), 'text-embedding-3-small'),
+          field('embedding_dim', t('backendDimensionLabel'), String(
+            (view && view.embedding && view.embedding.dim) || 1024,
+          ), { inputMode: 'numeric', hint: t('backendDimensionHint') }),
+          field('embedding_api_key', t('backendApiKeyLabel'), view && view.embedding && view.embedding.api_key_set
+            ? t('backendApiKeySet')
+            : '', { type: 'password' }),
+          h('span', { style: S.secondary }, pluginValue('embedding_endpoint')
+            ? t('backendPluginConfig', { value: pluginValue('embedding_endpoint') })
+            : t('backendPluginConfigEmpty')),
+        ),
+        h('p', { style: S.secondary }, t('backendClearHint')),
+        saveError ? h(Banner, { kind: 'error' }, saveError) : null,
+        note ? h(Banner, { kind: 'info' }, note) : null,
+        h('div', { style: S.toolbar },
+          h('button', {
+            type: 'button',
+            style: S.primaryButton,
+            disabled: saving,
+            onClick: save,
+          }, saving ? t('backendSaving') : t('backendSave')),
+        ),
+      );
+    }
+
     function MemorySection(props) {
       const t = props.t;
       const locale = props.locale;
@@ -2195,6 +2417,7 @@ window.__ModuleLoader__.load({
         { id: 'memories', label: t('tabMemories') },
         { id: 'graph', label: t('tabGraph') },
         { id: 'backup', label: t('tabBackup') },
+        { id: 'backend', label: t('tabBackend') },
       ];
 
       let content = null;
@@ -2208,13 +2431,17 @@ window.__ModuleLoader__.load({
         });
       } else if (activeTab === 'graph') {
         content = h(GraphTab, { t: t, disabled: disabled, maxNodes: graphMaxNodes });
-      } else {
+      } else if (activeTab === 'backup') {
         content = h(BackupTab, {
           t: t,
           disabled: disabled,
           config: config,
           importMaxMB: importMaxMB,
         });
+      } else {
+        // Backend settings stay editable while the backend is down: that is
+        // exactly when a user needs to fix the model endpoints.
+        content = h(BackendTab, { t: t });
       }
 
       return h('div', { style: S.page },

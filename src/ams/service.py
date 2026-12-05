@@ -207,6 +207,25 @@ class Ams:
         result: FactWriteResult = self.facts.write(messages, scope, attributed_to, source)
         return WriteReceipt(ids=tuple(result.memory_ids), result=result)
 
+    def add_facts(
+        self,
+        facts: Iterable[str],
+        scope: Scope,
+        attributed_to: str = "user",
+        *,
+        source: str = "auto",
+    ) -> WriteReceipt:
+        """写入**已抽取**的成品原子事实（跳过旁路 LLM 抽取）。
+
+        供那些自己完成抽取的宿主使用：DSH 插件默认用会话模型抽取事实，再把
+        结果交给 AMS 落库。与 :meth:`add_fact` 的差别只有"谁来抽取"，去重、
+        编码、实体链接与 supersede 判定完全一致。
+        """
+        result: FactWriteResult = self.facts.write_facts(
+            facts, scope, attributed_to, source
+        )
+        return WriteReceipt(ids=tuple(result.memory_ids), result=result)
+
     def add_lesson(
         self,
         task_context: TaskContext,

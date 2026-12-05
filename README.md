@@ -22,7 +22,7 @@ config = Config(
     embedding_dim=1024,
     side_llm_endpoint="http://side-llm.local/v1",   # 旁路 LLM，与会话 LLM 分开
     side_llm_model="side-model",
-    session_llm_endpoint="http://main.local/v1",    # 仅用于启动校验：两者不得相同
+    session_llm_endpoint="http://main.local/v1",    # 仅用于启动校验：query_llm_endpoint 不得与它相同
     decay_enabled=False,                            # 衰减默认关闭，关闭时排序与未实现前逐条一致
 )
 scope = Scope(tenant_id="t1", user_id="u1")
@@ -77,7 +77,8 @@ replace 模式在**库内**校验 `confirm=True`（UI 确认拦不住脚本）�
 ## DSH 插件
 
 `dsh-atom-memory/` 是基于本库的 DeepSeek Harness 记忆插件（工具、提示词分层、确定性
-规则、生命周期钩子、设置页「记忆」）。部署与运维见该目录下
+规则、生命周期钩子、设置页「记忆」含「记忆后端」的模型端点配置）。端点留空时插件改用
+DSH 当前默认模型抽取事实，再经 `add_facts` 写入本库；部署与运维见该目录下
 `docs/DEPLOYMENT.md` 与 `docs/OPERATIONS.md`，设计映射见 `docs/DESIGN.md`。
 
 仓库根的 `package.json` 是安装单元，安装它会连同本库（`src/ams`）一起进入 DSH profile：

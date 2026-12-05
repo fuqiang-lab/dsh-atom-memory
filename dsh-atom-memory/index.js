@@ -18,7 +18,9 @@ import { fileURLToPath } from 'node:url';
 
 import { AmsBridge } from './lib/bridge.js';
 import { createSettingsHandler, ROUTE_PATH } from './lib/api.js';
+import { backendPluginOverrides, loadBackendSettingsSync } from './lib/backend-settings.js';
 import { ConfigError, normalizeConfig } from './lib/config.js';
+import { createDshExtractor } from './lib/dsh-model.js';
 import { loadPrompts } from './lib/prompts.js';
 import { loadRules, matchRules } from './lib/rules.js';
 import { MemoryRuntime, messageText } from './lib/runtime.js';
@@ -67,13 +69,50 @@ export function apply(ctx, rawConfig) {
     debug: () => {},
   };
 
+  const pluginConfig = rawConfig ?? {};
+  const configContext = { packageDir: fileURLToPath(new URL('.', import.meta.url)) };
   let config;
   try {
-    config = normalizeConfig(rawConfig, { packageDir: fileURLToPath(new URL('.', import.meta.url)) });
+    config = normalizeConfig(pluginConfig, configContext);
+    // The settings page owns the two model endpoints (§13「记忆后端」); its
+    // document beats the plugin row whenever the user has saved something.
+    const savedBackend = loadBackendSettingsSync(config.backendSettingsPath);
+    if (Object.keys(savedBackend).length > 0) {
+      config = normalizeConfig(
+        { ...pluginConfig, ...backendPluginOverrides(savedBackend) },
+        configContext,
+      );
+    }
   } catch (error) {
     if (error instanceof ConfigError) throw error;
     throw new ConfigError(`dsh-atom-memory: invalid config: ${error.message}`);
   }
+
+  // Extraction falls back to the model DSH is configured with when no side
+  // endpoint is set, so "留空" still means real extraction, not the offline
+  // line splitter.
+  const extractor = createDshExtractor({
+    getLlm: () => ctx.get('llm'),
+    getDefaultModel: () => {
+      try {
+        return ctx.get('agentDefaultModel')?.currentSelection?.() ?? null;
+      } catch {
+        return null;
+      }
+    },
+    logger,
+    // AMS's own side-LLM default is 30 s; keep extraction in the same order of
+    // magnitude even when the bridge request timeout is tuned lower.
+    timeoutMs: Math.max(30000, config.bridgeRequestTimeoutMs),
+  });
+  ctx.inject(['llm', 'agentDefaultModel'], () => {
+    const selection = extractor.describe();
+    if (selection) {
+      logger.info?.(
+        `atom-memory: extraction falls back to the DSH model ${selection.provider}/${selection.model}`,
+      );
+    }
+  });
 
   let prompts = null;
   try {
@@ -100,7 +139,15 @@ export function apply(ctx, rawConfig) {
     startTimeoutMs: config.bridgeStartTimeoutMs,
     requestTimeoutMs: config.bridgeRequestTimeoutMs,
   });
-  const runtime = new MemoryRuntime({ config, bridge, rules: ruleSet, prompts, logger });
+  const runtime = new MemoryRuntime({
+    config,
+    bridge,
+    rules: ruleSet,
+    prompts,
+    logger,
+    extractor,
+    rawConfig: pluginConfig,
+  });
 
   // Start the backend early; first-turn pre-injection should not pay for the
   // Python import. Failure is degraded, never fatal (§7).

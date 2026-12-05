@@ -89,6 +89,55 @@ test('sidecar configures, writes, drains and searches', { skip }, async () => {
   }
 });
 
+test('host-extracted facts bypass side LLM extraction and survive a restart', { skip }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'atom-memory-host-'));
+  const dbPath = join(directory, 'ams.sqlite3');
+  const settings = {
+    ams_lib_path: libPath,
+    ams_config_path: '',
+    ams_db_path: dbPath,
+    embedding: { endpoint: '', model: 'hash', dim: 256, api_key: '' },
+    // No endpoint: the Host extracts with the DSH model.
+    side_llm: { endpoint: '', model: '', api_key: '', host: true },
+    fallback_mode: 'heuristic',
+    tenant_id: 'test',
+    user_id: 'user',
+  };
+  const bridge = new AmsBridge({
+    python,
+    libPath,
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    startTimeoutMs: 30000,
+    requestTimeoutMs: 20000,
+  });
+  const scope = { tenant_id: 'test', user_id: 'user', project_id: null };
+  try {
+    const health = await bridge.configure(settings);
+    assert.equal(health.providers.side_llm, 'host');
+
+    const receipt = await bridge.call('add_facts', {
+      facts: ['用户偏爱 pytest', '用户的项目代号是 Apollo'],
+      attributed_to: 'user',
+      source: 'auto',
+      scope,
+    });
+    assert.equal(receipt.accepted, true);
+    assert.equal(receipt.memory_ids.length, 2);
+
+    const search = await bridge.call('search', { query: 'pytest', max_results: 5, scope });
+    assert.ok(search.memories.some(memory => memory.data.includes('pytest')));
+
+    // A settings change replaces the process instead of the providers only.
+    const restarted = await bridge.restart({ ...settings, tenant_id: 'test-restart' });
+    assert.equal(restarted.tenant_id, 'test-restart');
+    const stillThere = await bridge.call('search', { query: 'pytest', max_results: 5, scope });
+    assert.ok(stillThere.memories.some(memory => memory.data.includes('pytest')));
+  } finally {
+    await bridge.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('bridge reports a missing python executable without crashing', { skip: !pythonAvailable }, async () => {
   const bridge = new AmsBridge({
     python: join(tmpdir(), 'definitely-not-python.exe'),

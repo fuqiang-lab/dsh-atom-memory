@@ -7,7 +7,15 @@
  * never be.
  */
 
+import {
+  backendPluginOverrides,
+  loadBackendSettings,
+  maskBackendSettings,
+  saveBackendSettings,
+} from './backend-settings.js';
 import { BridgeError } from './bridge.js';
+import { conversationOf } from './dsh-model.js';
+import { normalizeConfig } from './config.js';
 
 const SEARCH_LIMIT_ERROR = {
   error: 'search_limit_reached',
@@ -103,12 +111,16 @@ export function describeBackendProblem(error, config) {
 }
 
 export class MemoryRuntime {
-  constructor({ config, bridge, rules, prompts, logger }) {
+  constructor({ config, bridge, rules, prompts, logger, extractor, rawConfig }) {
     this.config = config;
     this.bridge = bridge;
     this.rules = rules;
     this.prompts = prompts;
     this.logger = logger;
+    /** DSH-model extractor; absent when `ctx.llm` never became available. */
+    this.extractor = extractor ?? null;
+    /** Plugin row config, kept so the settings page can show the defaults. */
+    this.rawConfig = rawConfig ?? {};
     /** @type {Map<string, SessionState>} */
     this.sessions = new Map();
     this.retryQueue = [];
@@ -146,6 +158,9 @@ export class MemoryRuntime {
         endpoint: this.config.sideLlm.endpoint,
         model: this.config.sideLlm.model,
         api_key: this.config.sideLlm.apiKey,
+        // No endpoint: the Host extracts with the DSH model, and the sidecar
+        // only keeps the local fallback for entity/lesson extraction.
+        host: !this.config.sideLlm.endpoint,
       },
       fallback_mode: this.config.fallbackMode,
       tenant_id: this.config.tenantId,
@@ -185,6 +200,86 @@ export class MemoryRuntime {
     } catch (error) {
       return { available: false, detail: `${error.code ?? 'error'}: ${error.message}`, problem: this.backendProblem };
     }
+  }
+
+  // -- extraction strategy + backend settings (§13 「记忆后端」) ----------
+
+  /**
+   * Which model extracts facts right now.
+   * `endpoint` = AMS calls the configured side LLM over HTTP; `dsh` = the Host
+   * extracts with the DSH model; `heuristic` = offline line splitter (degraded).
+   */
+  get extractionMode() {
+    if (this.config.sideLlm.endpoint) return 'endpoint';
+    if (this.extractor?.available?.()) return 'dsh';
+    return 'heuristic';
+  }
+
+  /** The DSH model that would extract, for display; null when none resolves. */
+  dshModel() {
+    return this.extractor?.describe?.() ?? null;
+  }
+
+  /**
+   * Backend settings as the settings page renders them.
+   * Secrets are reduced to `*_set` flags; plugin-row values ride separately so
+   * the page can show what "清除" would fall back to.
+   * @returns {Promise<object>}
+   */
+  async backendView() {
+    const saved = await loadBackendSettings(this.config.backendSettingsPath);
+    const row = this.rawConfig ?? {};
+    return {
+      mode: this.extractionMode,
+      side_llm: {
+        endpoint: this.config.sideLlm.endpoint,
+        model: this.config.sideLlm.model,
+        api_key_set: Boolean(this.config.sideLlm.apiKey),
+      },
+      embedding: {
+        endpoint: this.config.embedding.endpoint,
+        model: this.config.embedding.model,
+        dim: this.config.embedding.dim,
+        api_key_set: Boolean(this.config.embedding.apiKey),
+      },
+      saved: maskBackendSettings(saved),
+      plugin_config: {
+        side_llm_endpoint: String(row.ams_side_llm_endpoint ?? ''),
+        side_llm_model: String(row.ams_side_llm_model ?? ''),
+        embedding_endpoint: String(row.ams_embedding_endpoint ?? ''),
+        embedding_model: String(row.ams_embedding_model ?? ''),
+        embedding_dim: Number(row.ams_embedding_dim ?? this.config.embedding.dim),
+      },
+      dsh_model: this.dshModel(),
+      dsh_available: Boolean(this.extractor?.available?.()),
+    };
+  }
+
+  /**
+   * Persist a settings patch and bring the sidecar back up with it.
+   * A failure to restart is reported through the normal backend degradation
+   * path: the settings still land on disk for the next start.
+   * @param {Record<string, unknown>} patch
+   * @returns {Promise<object>} the refreshed view
+   */
+  async applyBackendSettings(patch) {
+    const saved = await saveBackendSettings(this.config.backendSettingsPath, patch);
+    const next = normalizeConfig(
+      { ...this.rawConfig, ...backendPluginOverrides(saved) },
+      { packageDir: this.config.packageDir },
+    );
+    this.config = next;
+    this.backendError = null;
+    this.backendProblem = null;
+    this.logger.info?.(`atom-memory: backend settings saved (extraction=${this.extractionMode})`);
+    try {
+      await this.bridge.restart(this.bridgeSettings());
+    } catch (error) {
+      this.backendError = error.message;
+      this.backendProblem = describeBackendProblem(error, next);
+      this.logger.warn?.(`atom-memory: backend restart failed after a settings change: ${error.message}`);
+    }
+    return this.backendView();
   }
 
   // -- sessions -----------------------------------------------------------
@@ -367,13 +462,15 @@ export class MemoryRuntime {
     if (facts.length === 0) return { status: 'skipped', reason: 'empty' };
     try {
       await this.ensureBackend();
+      // The caller already decided what each fact is, so it must not be run
+      // through extraction again: that is how short imperatives used to reach
+      // the store verbatim.
       const result = await this.bridge.call(
-        'add_fact',
+        'add_facts',
         {
-          texts: facts,
+          facts,
           attributed_to: attributedTo,
           source,
-          background: true,
           scope: this.scope,
         },
         this.config.bridgeRequestTimeoutMs,
@@ -388,7 +485,7 @@ export class MemoryRuntime {
       this.logger.info?.(`atom-memory: accepted ${facts.length} fact(s) from ${reason} (${jobId ?? 'sync'})`);
       return { status: 'accepted', job_id: jobId };
     } catch (error) {
-      this.logger.warn?.(`atom-memory: add_fact failed (${reason}): ${error.message}`);
+      this.logger.warn?.(`atom-memory: add_facts failed (${reason}): ${error.message}`);
       this.enqueueRetry(facts, { attributedTo, source });
       this.status(state, '记忆写入暂不可用，已加入本地重试队列。');
       return { status: 'queued', reason: error.code ?? 'error' };
@@ -403,9 +500,13 @@ export class MemoryRuntime {
   async flush(state, reason) {
     if (!state || state.buffer.length === 0) return { flushed: 0 };
     const texts = state.buffer.map(item => item.content).filter(Boolean);
+    const conversation = conversationOf(state.buffer);
     state.buffer = [];
     state.bufferTurns = 0;
     if (texts.length === 0) return { flushed: 0 };
+    if (this.extractionMode === 'dsh') {
+      return this.flushThroughDsh(state, texts, conversation, reason);
+    }
     try {
       await this.ensureBackend();
       const result = await this.bridge.call(
@@ -427,6 +528,47 @@ export class MemoryRuntime {
     } catch (error) {
       this.logger.warn?.(`atom-memory: buffer flush failed (${reason}): ${error.message}`);
       this.enqueueRetry(texts, { attributedTo: 'user', source: 'auto' });
+      return { flushed: 0, error: error.message };
+    }
+  }
+
+  /**
+   * Flush buffered messages by extracting with the DSH model first.
+   *
+   * Extraction failure drops the buffer instead of writing raw messages: a
+   * degraded write is exactly how imperatives ("提交并推送") became memories,
+   * so losing one buffer (§10 #5) is the cheaper failure.
+   */
+  async flushThroughDsh(state, texts, conversation, reason) {
+    let facts;
+    try {
+      facts = await this.extractor.extract({ user: conversation });
+    } catch (error) {
+      this.status(state, '本次记忆抽取失败（DSH 模型不可用），这些消息未写入。');
+      this.logger.warn?.(`atom-memory: DSH extraction failed (${reason}): ${error.message}`);
+      return { flushed: 0, error: error.message };
+    }
+    if (facts.length === 0) {
+      this.status(state, `本次会话没有值得长期保存的事实（${reason}）。`);
+      this.logger.info?.(`atom-memory: DSH extraction found no fact in ${texts.length} message(s) (${reason})`);
+      return { flushed: texts.length, extracted: 0 };
+    }
+    try {
+      await this.ensureBackend();
+      const result = await this.bridge.call(
+        'add_facts',
+        { facts, attributed_to: 'user', source: 'auto', scope: this.scope },
+        this.config.bridgeRequestTimeoutMs,
+      );
+      this.status(state, `已抽取并写入 ${facts.length} 条事实（${reason}），数秒后可检索。`);
+      this.logger.info?.(
+        `atom-memory: DSH extraction produced ${facts.length} fact(s) from ${texts.length} message(s) (${reason})`,
+      );
+      return { flushed: texts.length, extracted: facts.length, memory_ids: result?.memory_ids ?? [] };
+    } catch (error) {
+      this.logger.warn?.(`atom-memory: writing DSH-extracted facts failed (${reason}): ${error.message}`);
+      this.enqueueRetry(facts, { attributedTo: 'user', source: 'auto' });
+      this.status(state, '记忆写入暂不可用，已加入本地重试队列。');
       return { flushed: 0, error: error.message };
     }
   }
@@ -518,12 +660,11 @@ export class MemoryRuntime {
     for (const item of pending) {
       try {
         await this.bridge.call(
-          'add_fact',
+          'add_facts',
           {
-            texts: item.texts,
+            facts: item.texts,
             attributed_to: item.attributedTo,
             source: item.source,
-            background: true,
             scope: this.scope,
           },
           this.config.bridgeRequestTimeoutMs,

@@ -94,9 +94,19 @@ test('client registers its settings section, composer notice and locales', async
     'profileDeleteConfirm',
     'profileUpdated',
     'profileDeleted',
+    'tabBackend',
+    'backendSave',
+    'backendEndpointLabel',
+    'backendDimensionLabel',
   ]) {
     assert.ok(english.includes(key), `locale dictionaries are missing ${key}`);
   }
+  // Every literal key the page asks for must exist in both dictionaries: a
+  // typo would otherwise render the raw key at runtime only.
+  const source = readFileSync(resolve(packageDir, 'client.js'), 'utf8');
+  const used = new Set([...source.matchAll(/\bt\('([A-Za-z0-9_]+)'/g)].map(match => match[1]));
+  const missing = [...used].filter(key => !english.includes(key)).sort();
+  assert.deepEqual(missing, [], `client.js uses undeclared translation keys: ${missing.join(', ')}`);
   for (const language of ['en', 'zh']) {
     assert.match(dictionaries[language].backendMissingDeps, /\{packages\}/);
     assert.match(dictionaries[language].backendMissingDeps, /\{command\}/);

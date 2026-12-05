@@ -169,15 +169,37 @@ def test_full_flow_never_touches_session_llm(ams, side_llm, session_llm, tmp_pat
     assert side_llm.calls  # 旁路 LLM 承担了全部推理
 
 
-def test_config_rejects_reusing_session_endpoint(tmp_path):
-    with pytest.raises(SchemaValidationError):
-        Config(
-            db_path=str(tmp_path / "x.sqlite3"),
-            embedding_dim=DIM,
-            side_llm_endpoint="http://main.local/v1",
-            side_llm_model="side",
-            session_llm_endpoint="http://main.local/v1",
+def test_config_allows_reusing_session_endpoint(tmp_path):
+    """§9.1.3 的端点隔离是默认策略，不再是构造期硬校验。"""
+    config = Config(
+        db_path=str(tmp_path / "x.sqlite3"),
+        embedding_dim=DIM,
+        side_llm_endpoint="http://main.local/v1",
+        side_llm_model="side",
+        session_llm_endpoint="http://main.local/v1",
+    )
+    assert config.side_llm_endpoint == "http://main.local/v1"
+
+
+# ------------------------------------------------------------------ 宿主侧抽取
+
+def test_add_facts_skips_side_llm_extraction(config):
+    """宿主自己抽取时，AMS 不得再调旁路 LLM，直接落库已抽取的事实。"""
+    llm = CountingLLM()
+    service = Ams(config, llm, FakeEmbeddings())
+    try:
+        receipt = service.add_facts(
+            ["用户偏爱 pytest", "用户的项目代号是 Apollo"], SCOPE
         )
+        assert len(receipt.ids) == 2
+        assert "fact" not in llm.calls  # 抽取完全跳过
+        stored = {service.get_memory(memory_id).data for memory_id in receipt.ids}
+        assert stored == {"用户偏爱 pytest", "用户的项目代号是 Apollo"}
+
+        again = service.add_facts(["用户偏爱 pytest"], SCOPE)
+        assert again.ids == ()  # 同样的 hash 去重
+    finally:
+        service.close()
 
 
 # ------------------------------------------------------------------ 旁路 LLM 故障隔离

@@ -14,7 +14,8 @@ ams_embedding_endpoint: ""     # OpenAI 兼容 embeddings 端点，如 https://a
 ams_embedding_model: text-embedding-3-small
 ams_embedding_dim: 1024
 ams_embedding_api_key: ""
-ams_side_llm_endpoint: ""      # OpenAI 兼容 chat/completions 端点，旁路 LLM（不得与 DSH 会话 LLM 相同）
+ams_side_llm_endpoint: ""      # OpenAI 兼容 chat/completions 端点；留空 = 用 DSH 默认模型抽取
+ams_backend_settings_path: ""  # 设置页「记忆后端」的持久化文件；留空 = ~/.dsh/atom-memory/backend.json
 ams_side_llm_model: ""
 ams_side_llm_api_key: ""
 ams_fallback_mode: heuristic   # heuristic：无旁路 LLM 时用确定性启发式抽取；strict：写入直接失败

@@ -248,6 +248,45 @@ class Sidecar:
         }
         return result
 
+    def add_facts(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Write facts the Host already extracted.
+
+        The Host extracts with the model DSH is configured with (its default
+        chat model) when no explicit side LLM endpoint is set, so the sidecar
+        receives finished atomic facts instead of a conversation. Dedup,
+        embedding, and entity linking are identical to ``add_fact``.
+        """
+        ams = self.require_ams()
+        method = getattr(ams, "add_facts", None)
+        if method is None:
+            raise BridgeError("unsupported", "AMS has no add_facts yet")
+        raw = params.get("facts")
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raise BridgeError("bad_request", "facts must be an array of strings")
+        facts = [str(item).strip() for item in raw if str(item).strip()]
+        if not facts:
+            raise BridgeError("bad_request", "no non-empty fact text")
+        attributed_to = str(params.get("attributed_to") or "user")
+        if attributed_to not in {"user", "agent", "external"}:
+            raise BridgeError("bad_request", f"invalid attributed_to: {attributed_to}")
+        source = str(params.get("source") or "auto")
+        receipt = method(
+            facts,
+            self.scope_of(params),
+            attributed_to=attributed_to,
+            source=source,
+        )
+        return {
+            "accepted": True,
+            "background": False,
+            "job_id": None,
+            "memory_ids": list(receipt.ids),
+            "extracted": getattr(receipt.result, "extracted", None),
+            "duplicates": getattr(receipt.result, "duplicates", None),
+        }
+
     def add_lesson(self, params: dict[str, Any]) -> dict[str, Any]:
         ams = self.require_ams()
         from ams.lessons.context import TaskContext, ToolCall
@@ -465,6 +504,7 @@ METHODS = {
     "health": "health",
     "close": "close",
     "add_fact": "add_fact",
+    "add_facts": "add_facts",
     "add_lesson": "add_lesson",
     "add_procedural": "add_procedural",
     "search": "search",

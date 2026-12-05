@@ -12,6 +12,8 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 
+import { expandSettingsPath } from './backend-settings.js';
+
 const DEFAULTS = Object.freeze({
   // backend
   ams_endpoint: 'sidecar',
@@ -27,6 +29,7 @@ const DEFAULTS = Object.freeze({
   ams_side_llm_model: '',
   ams_side_llm_api_key: '',
   ams_fallback_mode: 'heuristic',
+  ams_backend_settings_path: '',
   tenant_id: 'dsh',
   user_id: 'local',
 
@@ -164,6 +167,10 @@ export function normalizeConfig(raw, context) {
       model: asString('ams_side_llm_model', input.ams_side_llm_model),
       apiKey: asString('ams_side_llm_api_key', input.ams_side_llm_api_key),
     },
+    // The settings page persists its edits here; see lib/backend-settings.js.
+    backendSettingsPath: expandSettingsPath(
+      resolvePath(cwd, asString('ams_backend_settings_path', input.ams_backend_settings_path)),
+    ),
     fallbackMode,
     tenantId: asString('tenant_id', input.tenant_id) || 'dsh',
     userId: asString('user_id', input.user_id) || 'local',

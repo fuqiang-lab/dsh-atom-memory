@@ -9,6 +9,8 @@
 
 import { Buffer } from 'node:buffer';
 
+import { BACKEND_KEYS } from './backend-settings.js';
+
 const ROUTE_PATH = '/api/atom-memory';
 
 function json(body, status = 200) {
@@ -73,6 +75,12 @@ export function createSettingsHandler({ runtime, config, logger }) {
         },
         providers: status.health?.providers ?? null,
       });
+    }
+
+    if (action === 'backend') {
+      // 记忆后端（§13）: which model extracts, which model embeds, and what
+      // the plugin row would provide if the page's overrides were cleared.
+      return json({ ok: true, backend: await runtime.backendView() });
     }
 
     if (action === 'profile') {
@@ -180,13 +188,14 @@ export function createSettingsHandler({ runtime, config, logger }) {
           return json({ ok: false, error: { code: 'bad_request', message: '画像内容过长（上限 4000 字）' } }, 400);
         }
         await runtime.ensureBackend();
+        // A profile row is already an atomic fact: write it as one instead of
+        // running extraction over it.
         const receipt = await runtime.bridge.call(
-          'add_fact',
+          'add_facts',
           {
-            texts: [text],
+            facts: [text],
             attributed_to: 'user',
             source: 'manual',
-            background: false,
             scope: runtime.scope,
           },
           Math.max(config.bridgeRequestTimeoutMs, 60000),
@@ -198,6 +207,32 @@ export function createSettingsHandler({ runtime, config, logger }) {
           duplicates: receipt.duplicates ?? 0,
           note: '记忆将在数秒内生效，可在下方画像列表直接编辑或删除。',
         });
+      }
+
+      case 'backend_save': {
+        const patch = {};
+        for (const key of BACKEND_KEYS) {
+          if (Object.hasOwn(body, key)) patch[key] = body[key];
+        }
+        if (Object.keys(patch).length === 0) {
+          return json(
+            { ok: false, error: { code: 'bad_request', message: '没有可保存的设置项' } },
+            400,
+          );
+        }
+        try {
+          const view = await runtime.applyBackendSettings(patch);
+          return json({
+            ok: true,
+            backend: view,
+            note: '设置已保存，记忆后端已按新配置重启。留空的项回落到插件配置。',
+          });
+        } catch (error) {
+          return json(
+            { ok: false, error: { code: error.code ?? 'save_failed', message: error.message } },
+            400,
+          );
+        }
       }
 
       case 'update': {

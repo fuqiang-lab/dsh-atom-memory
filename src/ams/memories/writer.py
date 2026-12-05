@@ -86,33 +86,39 @@ class FactWriter:
         attributed_to: str = "user",
         source: str = "auto",
     ) -> FactWriteResult:
-        if attributed_to not in ATTRIBUTED_TO_VALUES:
-            raise SchemaValidationError(
-                "attributed_to 不在枚举内",
-                value=attributed_to,
-                allowed=list(ATTRIBUTED_TO_VALUES),
-            )
-        if source not in MEMORY_SOURCES:
-            raise SchemaValidationError(
-                "source 不在枚举内", value=source, allowed=list(MEMORY_SOURCES)
-            )
-        if not isinstance(scope, Scope):
-            raise SchemaValidationError("scope 必须是 Scope 实例", got=type(scope).__name__)
-
+        self._validate_write(scope, attributed_to, source)
         conversation = conversation_text(messages)
         if not conversation:
             return FactWriteResult()
 
         # 抽取失败向上抛：没有事实就没有可写入的内容，交由队列重试（§9.1.3 第 4 条）。
         facts = extract_facts(self.side_llm, conversation, self.config)
-        result = FactWriteResult(extracted=len(facts))
-        if not facts:
+        return self.write_facts(facts, scope, attributed_to, source)
+
+    def write_facts(
+        self,
+        facts: Iterable[str],
+        scope: Scope,
+        attributed_to: str = "user",
+        source: str = "auto",
+    ) -> FactWriteResult:
+        """写入**已抽取**的原子事实，跳过旁路 LLM 抽取步骤。
+
+        宿主（DSH 插件）可以自己完成抽取——例如直接用会话模型——再把事实交给
+        AMS，此时入参已是"一事一条"的成品事实。去重、编码、落库、实体链接与
+        :meth:`write` 完全一致，因此两条入口写入的记忆不可区分。
+        """
+        self._validate_write(scope, attributed_to, source)
+        normalized = [str(fact).strip() for fact in facts]
+        normalized = [fact for fact in normalized if fact]
+        result = FactWriteResult(extracted=len(normalized))
+        if not normalized:
             return result
 
-        hashes = [memory_hash(fact) for fact in facts]
+        hashes = [memory_hash(fact) for fact in normalized]
         existing = self.store.existing_hashes(scope, hashes)
         pending: list[tuple[str, str]] = []
-        for fact, data_hash in zip(facts, hashes):
+        for fact, data_hash in zip(normalized, hashes):
             if data_hash in existing:
                 result.duplicates += 1
                 continue
@@ -144,6 +150,21 @@ class FactWriter:
             result.memory_ids.append(memory_id)
             result.link_statuses[memory_id] = self._link(memory_id, fact, scope)
         return result
+
+    def _validate_write(self, scope: Scope, attributed_to: str, source: str) -> None:
+        """写入入口共用的枚举与 scope 校验（两条入口行为必须一致）。"""
+        if attributed_to not in ATTRIBUTED_TO_VALUES:
+            raise SchemaValidationError(
+                "attributed_to 不在枚举内",
+                value=attributed_to,
+                allowed=list(ATTRIBUTED_TO_VALUES),
+            )
+        if source not in MEMORY_SOURCES:
+            raise SchemaValidationError(
+                "source 不在枚举内", value=source, allowed=list(MEMORY_SOURCES)
+            )
+        if not isinstance(scope, Scope):
+            raise SchemaValidationError("scope 必须是 Scope 实例", got=type(scope).__name__)
 
     def _link(self, memory_id: str, fact: str, scope: Scope) -> str:
         """补挂实体链接；除存储故障外一律不影响事实写入（§5.1 约束）。"""

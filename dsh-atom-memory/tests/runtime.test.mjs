@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 import { BridgeError } from '../lib/bridge.js';
 import { normalizeConfig } from '../lib/config.js';
@@ -26,9 +28,15 @@ class FakeBridge {
   }
   async drain() {}
   async close() {}
+  async restart(settings) {
+    this.restarts = this.restarts ?? [];
+    this.restarts.push(settings);
+    this.configured = settings;
+    return this.health;
+  }
 }
 
-function makeRuntime(overrides = {}, { prompts, bridge } = {}) {
+function makeRuntime(overrides = {}, { prompts, bridge, extractor, rawConfig } = {}) {
   const config = normalizeConfig(overrides, { packageDir });
   const fake = bridge ?? new FakeBridge();
   const runtime = new MemoryRuntime({
@@ -40,8 +48,25 @@ function makeRuntime(overrides = {}, { prompts, bridge } = {}) {
       renderDynamic: block => `DYN(${block})`,
     },
     logger: { info() {}, warn() {}, error() {}, debug() {} },
+    extractor,
+    rawConfig: rawConfig ?? overrides,
   });
   return { runtime, bridge: fake, config };
+}
+
+/** Extractor that records the conversation and answers with canned facts. */
+function fakeExtractor(facts = ['用户偏爱 pytest'], { fail = null } = {}) {
+  const calls = [];
+  return {
+    calls,
+    available: () => true,
+    describe: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
+    extract: async ({ user }) => {
+      calls.push(user);
+      if (fail) throw fail;
+      return facts;
+    },
+  };
 }
 
 test('messageText reads string and content-block messages', () => {
@@ -116,18 +141,15 @@ test('pre-injection renders the dynamic section and hides it when empty', async 
   assert.match(text, /DYN/);
 });
 
-test('accepted writes are tracked and reconciled by search results', async () => {
+test('tool writes are atomic facts: no extraction, no pending write', async () => {
   const { runtime, bridge } = makeRuntime();
-  bridge.handlers.add_fact = () => ({ accepted: true, job_id: 'job_7' });
+  bridge.handlers.add_facts = () => ({ accepted: true, memory_ids: ['mem_9'] });
   const state = runtime.stateFor('s1', { create: true });
-  const result = await runtime.addFacts(state, ['用户对花生过敏'], { reason: 'rules' });
-  assert.equal(result.job_id, 'job_7');
-  assert.equal(state.pendingWrites.size, 1);
-  bridge.handlers.search = () => ({
-    memories: [{ id: 'mem_9', data: '用户对花生过敏' }],
-    degraded: [],
-  });
-  await runtime.search(state, '花生', 5);
+  const result = await runtime.addFacts(state, ['用户对花生过敏'], { reason: 'tool' });
+  assert.equal(result.status, 'accepted');
+  const call = bridge.calls.find(item => item.method === 'add_facts');
+  assert.deepEqual(call.params.facts, ['用户对花生过敏']);
+  // Nothing to reconcile: an add_facts write lands synchronously.
   assert.equal(state.pendingWrites.size, 0);
 });
 
@@ -145,16 +167,18 @@ test('flush sends buffered messages and clears the buffer', async () => {
 
 test('failed writes enter the retry queue and drain later', async () => {
   const { runtime, bridge } = makeRuntime({ retry_max_attempts: 3 });
-  bridge.handlers.add_fact = () => {
+  bridge.handlers.add_facts = () => {
     throw new BridgeError('storage_unavailable', 'db locked');
   };
   const state = runtime.stateFor('s1', { create: true });
   const result = await runtime.addFacts(state, ['a fact'], { reason: 'rules' });
   assert.equal(result.status, 'queued');
   assert.equal(runtime.retryQueue.length, 1);
-  bridge.handlers.add_fact = () => ({ accepted: true, job_id: 'job_3' });
+  bridge.handlers.add_facts = () => ({ accepted: true, memory_ids: ['mem_3'] });
   await runtime.retryPass();
   assert.equal(runtime.retryQueue.length, 0);
+  const retried = bridge.calls.filter(item => item.method === 'add_facts').at(-1);
+  assert.deepEqual(retried.params.facts, ['a fact']);
 });
 
 test('buffer threshold triggers a flush at turn end', async () => {
@@ -268,4 +292,99 @@ test('a backend failure without a known remedy keeps the generic hint', async ()
   await assert.rejects(() => runtime.ensureBackend());
   assert.equal(runtime.backendProblem, null);
   assert.equal(runtime.problemDetail(), '');
+});
+
+
+// ---------------------------------------------------------------- 记忆后端（§13）
+
+test('extraction mode follows the endpoint, then the DSH model', () => {
+  assert.equal(makeRuntime().runtime.extractionMode, 'heuristic');
+  assert.equal(
+    makeRuntime({}, { extractor: fakeExtractor() }).runtime.extractionMode,
+    'dsh',
+  );
+  assert.equal(
+    makeRuntime(
+      { ams_side_llm_endpoint: 'https://api.example.com/v1' },
+      { extractor: fakeExtractor() },
+    ).runtime.extractionMode,
+    'endpoint',
+  );
+});
+
+test('flushing through the DSH model writes only extracted facts', async () => {
+  const extractor = fakeExtractor(['用户偏爱 pytest']);
+  const { runtime, bridge } = makeRuntime({}, { extractor });
+  bridge.handlers.add_facts = params => ({ accepted: true, memory_ids: [`mem_${params.facts.length}`] });
+  const state = runtime.stateFor('s1', { create: true });
+  state.buffer.push({ role: 'user', content: '提交并推送' }, { role: 'user', content: '好的，执行' });
+
+  const result = await runtime.flush(state, 'threshold');
+
+  assert.equal(state.buffer.length, 0);
+  assert.equal(result.extracted, 1);
+  assert.deepEqual(extractor.calls, ['user: 提交并推送\nuser: 好的，执行']);
+  const write = bridge.calls.find(item => item.method === 'add_facts');
+  assert.deepEqual(write.params.facts, ['用户偏爱 pytest']);
+  // The raw messages never reach the store.
+  assert.equal(bridge.calls.some(item => item.method === 'add_fact'), false);
+});
+
+test('an extraction that finds nothing writes nothing', async () => {
+  const { runtime, bridge } = makeRuntime({}, { extractor: fakeExtractor([]) });
+  const state = runtime.stateFor('s1', { create: true });
+  state.buffer.push({ role: 'user', content: '好的，执行' });
+  const result = await runtime.flush(state, 'threshold');
+  assert.equal(result.extracted, 0);
+  assert.equal(bridge.calls.length, 0);
+  assert.match(runtime.stateContext('s1'), /没有值得长期保存的事实/);
+});
+
+test('a failing extraction does not fall back to raw messages', async () => {
+  const extractor = fakeExtractor([], { fail: new Error('model down') });
+  const { runtime, bridge } = makeRuntime({}, { extractor });
+  const state = runtime.stateFor('s1', { create: true });
+  state.buffer.push({ role: 'user', content: '提交并推送' });
+  const result = await runtime.flush(state, 'threshold');
+  assert.equal(result.flushed, 0);
+  assert.equal(bridge.calls.length, 0);
+  assert.equal(runtime.retryQueue.length, 0);
+  assert.match(runtime.stateContext('s1'), /记忆抽取失败/);
+});
+
+test('saving backend settings persists the document and restarts the sidecar', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'atom-memory-backend-'));
+  const path = join(dir, 'backend.json');
+  const { runtime, bridge } = makeRuntime({ ams_backend_settings_path: path }, { extractor: fakeExtractor() });
+
+  const view = await runtime.applyBackendSettings({ side_llm_endpoint: 'https://api.example.com/v1' });
+
+  assert.equal(view.mode, 'endpoint');
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
+    side_llm_endpoint: 'https://api.example.com/v1',
+  });
+  assert.equal(bridge.restarts.length, 1);
+  assert.equal(bridge.restarts[0].side_llm.endpoint, 'https://api.example.com/v1');
+  assert.equal(bridge.restarts[0].side_llm.host, false);
+});
+
+test('clearing the endpoint falls back to the DSH model again', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'atom-memory-backend-'));
+  const path = join(dir, 'backend.json');
+  const { runtime, bridge } = makeRuntime({ ams_backend_settings_path: path }, { extractor: fakeExtractor() });
+  await runtime.applyBackendSettings({ side_llm_endpoint: 'https://api.example.com/v1' });
+  const view = await runtime.applyBackendSettings({ side_llm_endpoint: '' });
+  assert.equal(view.mode, 'dsh');
+  assert.equal(bridge.restarts.at(-1).side_llm.host, true);
+});
+
+test('an invalid setting is refused before it reaches the disk', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'atom-memory-backend-'));
+  const path = join(dir, 'backend.json');
+  const { runtime } = makeRuntime({ ams_backend_settings_path: path }, { extractor: fakeExtractor() });
+  await assert.rejects(
+    () => runtime.applyBackendSettings({ embedding_endpoint: 'api.example.com/v1' }),
+    /必须是绝对 URL/,
+  );
+  assert.equal(runtime.config.embedding.endpoint, '');
 });

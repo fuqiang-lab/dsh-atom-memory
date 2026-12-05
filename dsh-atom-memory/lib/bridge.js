@@ -231,6 +231,24 @@ export class AmsBridge {
     }
   }
 
+  /**
+   * Replace the sidecar settings and start a fresh process.
+   *
+   * Provider endpoints, model ids, and embedding dimensions are all read once
+   * at `configure` time, so a settings change needs a new process instead of a
+   * second `configure` frame.
+   * @param {object} settings bridge settings rebuilt from the new plugin config
+   */
+  async restart(settings) {
+    await this.close();
+    this.#stopping = false;
+    this.#configured = false;
+    this.#health = null;
+    if (settings) this.#settings = settings;
+    if (!this.#settings) return null;
+    return this.configure(this.#settings);
+  }
+
   async close() {
     this.#stopping = true;
     const child = this.#child;

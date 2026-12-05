@@ -40,12 +40,13 @@ def test_config_rejects_unknown_key():
         from_mapping({"top_n_semanticc": 10})
 
 
-def test_config_rejects_session_llm_endpoint_reuse():
-    with pytest.raises(SchemaValidationError):
-        make_config(
-            side_llm_endpoint="http://main.local/v1",
-            session_llm_endpoint="http://main.local/v1",
-        )
+def test_config_allows_reusing_session_llm_endpoint():
+    """宿主可以显式选择会话模型做旁路抽取（DSH 插件默认如此）。"""
+    config = make_config(
+        side_llm_endpoint="http://main.local/v1",
+        session_llm_endpoint="http://main.local/v1",
+    )
+    assert config.side_llm_endpoint == "http://main.local/v1"
 
 
 def test_config_env_override_casts_types():

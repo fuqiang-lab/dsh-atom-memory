@@ -50,6 +50,8 @@ AMS 是 Python 库，二者无法在同一个进程内直接调用。设计说�
 | `lib/prompts.js` + `prompts/` | 稳定层/动态层提示词与版本 | §3.3.5 |
 | `lib/tools.js` | 三个 LLM 工具的 schema、执行与结果渲染 | §3.1、§3.2 |
 | `lib/api.js` | 设置页的认证 HTTP 路由 | §13 |
+| `lib/backend-settings.js` | 「记忆后端」设置的持久化与校验（`~/.dsh/atom-memory/backend.json`） | §13 |
+| `lib/dsh-model.js` | 未配旁路端点时，用 DSH 默认模型做原子事实抽取 | §5.1 |
 | `client.js` | 设置页「记忆」选项卡 | §13.2–13.6 |
 | `bridge/ams_bridge.py` | AMS 门面的 JSON-RPC 包装 | §10、§11 |
 | `bridge/providers.py` | 嵌入与旁路 LLM 适配（HTTP 与离线降级） | §9.1 |
@@ -117,6 +119,17 @@ system-reminder（用户消息）
 浏览器 `fetch('/api/atom-memory?...')` → 认证的 `/api` 桥 → Host 路由 → sidecar →
 AMS 公开接口。页面不使用 iframe、不读 SQLite、不维护第二份记忆。
 
+**「记忆后端」页可配两个模型端点**：`side_llm_*` 与 `embedding_*` 由用户拥有，写在
+`~/.dsh/atom-memory/backend.json`（`ams_backend_settings_path` 可改），优先级为
+设置文档 → 插件行 → 内置默认。保存动作（`backend_save`）先校验再落盘，随后
+`AmsBridge.restart()` 重启 sidecar 让新 provider 生效——模型端点与维度只在 configure
+时读取一次，改配置必须换进程。留空即清除该项覆盖，回落到插件行。
+
+**抽取模型的两条路径**：配了 `ams_side_llm_endpoint` 时 AMS 自己用 HTTP 调旁路 LLM；
+留空时由 Host 用 DSH 当前默认模型（`ctx.agentDefaultModel` + `ctx.llm`）抽取，再把
+成品事实经 `add_facts` 写入 AMS（跳过 AMS 抽取，去重/编码/实体链接不变）。这样账号型
+provider（OAuth、无 base URL）也能当抽取模型，且不会再退化成离线按行切分。
+
 **画像条目可编辑可删除**：画像列表不是独立存储，它就是 `source=manual & status=normal`
 的记忆切片，因此列表里每一行的"编辑/删除"直接复用 `update` / `delete` 两个动作
 （AMS `update_memory` / `forget_memory`）。`update_memory` 保留 id、source、
@@ -151,14 +164,21 @@ attributed_to 与 created_at，只重建正文、hash、分词与向量，所以
     `export_snapshot/import_snapshot` 处理，而不是走设置页。
 12. **没有 Config schema 表单**：本地 bundle 不能在运行时 import DSH 的 schemastery，
     因此插件不导出 `Config`，Plugins 里没有可视化配置表单；配置写在 profile 的
-    `cordis.patch.yml` 对应行（见 `config.example.yaml`）。
+    `cordis.patch.yml` 对应行（见 `config.example.yaml`）。需要用户改的两项模型端点
+    改在设置页「记忆后端」，写入 `backend.json`，不进 `cordis.patch.yml`。
+13. **旁路 LLM 与会话 LLM 的端点隔离不再是硬校验**：说明书 §9.1.3 要求两者端点不同，
+    本实现改为"默认策略 + 用户可覆盖"。端点留空时由 Host 用 DSH 默认模型抽取
+    （`add_facts` 路径），显式填端点时才由 AMS 走 HTTP 旁路；`side_llm_endpoint` 与
+    会话模型相同不再报错，仅 `query_llm_endpoint` 保留该校验。
 
 ## 7. 降级矩阵
 
 | 场景 | 行为 | 会话是否继续 |
 | :--- | :--- | :--- |
 | Python 缺失 / AMS 导入失败 | 工具返回错误、预注入状态提示、设置页 backend.available=false | 是 |
-| `side_llm_endpoint` 未配置 | 使用 `HeuristicSideLLM`（按行抽取用户事实，不抽实体）；health 标注 degraded | 是 |
+| `side_llm_endpoint` 未配置 | 用 DSH 默认模型抽取并 `add_facts` 写入；health 标注 `side_llm: host` | 是 |
+| DSH 默认模型也不可用 | 退化为 `HeuristicSideLLM`（按行抽取用户事实，不抽实体）；health 标注 degraded | 是 |
+| 抽取调用失败 | 本批消息不写入（不再回落到按行抄写），状态行说明原因 | 是 |
 | `embedding_endpoint` 未配置 | 使用 `HashEmbeddings`（字符 bigram 特征哈希），语义路弱化，BM25/实体路仍可用 | 是 |
 | `search` 超时 | 返回上一次成功结果 + `stale:true` | 是 |
 | `add_fact` 存储不可用 | 写入内存重试队列（上限 100，重试 3 次） | 是 |

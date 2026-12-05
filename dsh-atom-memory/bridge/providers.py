@@ -290,7 +290,9 @@ def build_providers(settings: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]
         )
     else:
         side_llm = HeuristicSideLLM()
-        side_llm_kind = "heuristic"
+        # `host` documents that the Host extracts facts with the DSH model and
+        # only entity/lesson extraction stays local.
+        side_llm_kind = "host" if side.get("host") else "heuristic"
 
     facts = {
         "embedding": embedding_kind,

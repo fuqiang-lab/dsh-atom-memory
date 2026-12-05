@@ -4,7 +4,8 @@
 # embedding_dim、side_llm_endpoint 等）可由插件配置覆盖。字段含义见
 # docs/记忆系统设计说明书.md §9、§13.5。
 #
-# 注意：`side_llm_endpoint` 是 AMS Config 的必填项，且不得与会话 LLM 端点相同。
+# 注意：`side_llm_endpoint` 是 AMS Config 的必填项（插件会自动填哨兵值），
+# 但不再要求与会话 LLM 端点不同——宿主可以选择复用会话模型。
 # 插件在未配置旁路 LLM 时会填入 offline://heuristic 并改用确定性启发式抽取。
 
 db_path: ~/.dsh/atom-memory/ams.sqlite3
@@ -13,12 +14,12 @@ embedding_dim: 1024
 embedding_prefix_scheme: none
 entity_vector_includes_type: true
 
-side_llm_endpoint: ""          # 例：https://api.openai.com/v1（不得与 DSH 会话 LLM 相同）
+side_llm_endpoint: ""          # 例：https://api.openai.com/v1
 side_llm_model: ""
 side_llm_timeout_ms: 30000
 side_llm_max_retries: 2
 
-session_llm_endpoint: ""       # 仅用于启动校验：旁路端点不得与它相同
+session_llm_endpoint: ""       # 仅用于启动校验：query_llm_endpoint 不得与它相同
 
 # 检索与注入预算（默认值见 AMS 说明书 §7、§8）
 decay_enabled: false

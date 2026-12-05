@@ -16,6 +16,10 @@ Host 日志统一前缀 `atom-memory:`：
 | `pre-injected N memory item(s)` | 首轮预注入成功 |
 | `accepted N fact(s) from rules/memory_add` | 异步写入已入队 |
 | `flushed N buffered message(s) (reason)` | 缓冲兜底写入 |
+| `backend settings saved (extraction=dsh\|endpoint)` | 设置页保存了「记忆后端」，sidecar 已重启 |
+| `DSH extraction produced N fact(s) from M message(s)` | Host 用 DSH 默认模型抽取并写入 |
+| `DSH extraction found no fact in M message(s)` | 抽取判定这批消息没有可长期保存的事实 |
+| `DSH 抽取调用失败` | DSH 模型不可用；本批消息不写入（不再退化为按行抄写） |
 | `dropping N fact(s) after K failed retries` | 重试耗尽，数据丢弃（内存队列） |
 | `session <id> ended with N unconfirmed write(s)` | 会话结束时有未确认写入 |
 
