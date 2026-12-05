@@ -40,7 +40,7 @@ def identity_recall(bench: Bench, top_n: int = TOP_N) -> float:
     return hits / len(bench.episodes)
 
 
-def keyword_probes(bench: Bench, limit: int = 40) -> list[str]:
+def keyword_probes(bench: Bench, limit: int = 80) -> list[str]:
     term_docs: dict[str, set[str]] = defaultdict(set)
     for episode in bench.episodes:
         for term in set(terms_in(episode["summary"])):
@@ -54,7 +54,7 @@ def keyword_probes(bench: Bench, limit: int = 40) -> list[str]:
     return rare[:limit]
 
 
-def keyword_metrics(bench: Bench, top_n: int = TOP_N, limit: int = 40) -> dict:
+def keyword_metrics(bench: Bench, top_n: int = TOP_N, limit: int = 80) -> dict:
     term_docs: dict[str, set[str]] = defaultdict(set)
     for episode in bench.episodes:
         for term in set(terms_in(episode["summary"])):

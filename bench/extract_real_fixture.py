@@ -76,9 +76,9 @@ def pick_projects(connection: sqlite3.Connection, limit: int) -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--projects", type=int, default=8)
-    parser.add_argument("--episodes-per-project", type=int, default=12)
-    parser.add_argument("--entities", type=int, default=80)
+    parser.add_argument("--projects", type=int, default=15)
+    parser.add_argument("--episodes-per-project", type=int, default=20)
+    parser.add_argument("--entities", type=int, default=200)
     parser.add_argument("--out", type=Path, default=OUTPUT)
     args = parser.parse_args()
 
@@ -114,9 +114,14 @@ def main() -> None:
                 }
             )
 
+    # 实体只在被抽中的项目里取：否则大量实体永远不会出现在样本摘要中，
+    # 链接召回率的 ground truth 会被人为清空。
     entities: list[dict] = []
+    placeholders = ", ".join("?" for _ in projects)
     rows = connection.execute(
-        "SELECT ord, entity_id, project_id, name, aliases FROM l3_entities ORDER BY ord"
+        f"SELECT ord, entity_id, project_id, name, aliases FROM l3_entities "
+        f"WHERE project_id IN ({placeholders}) ORDER BY project_id, ord",
+        tuple(projects),
     ).fetchall()
     for row in rows:
         vector = entity_vectors.get(int(row["ord"]))
