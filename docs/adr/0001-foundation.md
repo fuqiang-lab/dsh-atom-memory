@@ -67,6 +67,9 @@
 | I13 | 项目特有标识只认 `scope.project_id` 与项目目录名（长度 ≥3） | §5.2 说"含仓库名/内部服务名"走项目级，但说明书没给仓库名来源；猜仓库名会把该留在项目里的教训写进全局库 |
 | I14 | 同 `rule_id` 再次写入时覆盖正文，沿用原 `created_at` 与 `source_memory_ids` | 规则文件没有版本字段（区别于 SKILL.md 的 semver），覆盖 + 保留溯源是唯一不丢信息的做法 |
 | I15 | 全局教训落库时强制 `project_id=''`，`scope` 带 project_id 直接抛 `SchemaValidationError` | §5.2 双轨分流的前提：项目级教训不进 memories，进来的一律是全局 |
+| I16 | 已决审批（approved/rejected/timeout）写入 DB `approvals` 表；`.pending/{name}/` 只保留待决事项 | 已批准后草稿离开暂存区，§10.3 `check_approval` 仍要能回答状态；同时保住 §14 第 8 条"暂存区只承载待决事项" |
+| I17 | 审批门禁只拦 `scope_level=global` 且 `status=active` 的写入 | `.pending/` 里的草稿本来就是 `pending_approval`、没有审批人；对草稿设同样的门禁会把审批流程本身堵死 |
+| I18 | 项目级 Skill 落盘时 `source_memory_ids` 自动并入被固化的记忆 ID | §5.3 未明说草稿的溯源来源，固化输入就是那条 procedural_memory |
 
 ## 7. 遗留待定（不阻塞当前开发）
 

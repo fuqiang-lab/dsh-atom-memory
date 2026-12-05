@@ -252,6 +252,12 @@ class MemoryStore:
         vec_index.upsert_memory(self.db, new_id, columns["tenant_id"], vector)
         return new_id
 
+    def mark_solidified(self, memory_id: str, *, solidified: bool = True) -> None:
+        """标记程序性记忆是否已固化为 Skill（§4.1 ``solidified``）。"""
+        self.db.write(
+            "UPDATE memories SET solidified = ? WHERE id = ?", (1 if solidified else 0, memory_id)
+        )
+
     def set_entity_link_status(self, memory_id: str, status: str) -> None:
         self.db.write("UPDATE memories SET entity_link_status = ? WHERE id = ?", (status, memory_id))
 
