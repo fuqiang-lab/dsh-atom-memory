@@ -104,12 +104,25 @@ def _entity_count(db: Database, config: Config, scope: Scope) -> int:
 def _split_existing(
     db: Database, scope: Scope, candidate_ids: Sequence[str]
 ) -> tuple[set[str], list[str]]:
-    """把候选分成"在 scope 内可返回"与"已不存在的悬空引用"。"""
+    """把候选分成"当前 scope 内可返回"与"本租户内已不存在的悬空引用"。
+
+    两个集合的口径不同，别混用：
+
+    - **可返回**：完整 scope + 可检索 ``memory_type``；
+    - **悬空**：只按 ``tenant_id`` 门控判断"行是否还在"。悬空判定必须带租户门控
+      （§4.5.6）——不带的话，另一个租户里同 ID 的记忆会把本租户的悬空引用静默洗白。
+      跨 user/project 但同租户的记忆**不算悬空**：它在 scope 之外，被过滤掉是作用域
+      语义，不是数据损坏。
+    """
     if not candidate_ids:
         return set(), []
     placeholders = ", ".join("?" for _ in candidate_ids)
     existing = {
-        row["id"] for row in db.query(f"SELECT id FROM memories WHERE id IN ({placeholders})", tuple(candidate_ids))
+        row["id"]
+        for row in db.query(
+            f"SELECT id FROM memories WHERE tenant_id = ? AND id IN ({placeholders})",
+            (scope.tenant_id, *candidate_ids),
+        )
     }
     dangling = [memory_id for memory_id in candidate_ids if memory_id not in existing]
 

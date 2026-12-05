@@ -260,6 +260,23 @@ def test_entity_path_drops_dangling_links(db, config):
     assert "m_deleted" in path.dangling_ids
 
 
+def test_entity_path_dangling_check_is_tenant_scoped(db, config):
+    """悬空判定只认本租户：别的租户里同 ID 的记忆不能把悬空引用洗白。"""
+    store = EntityStore(db, config)
+    entity = add_entity(store, config, "kubectl", unit(1.0), "m_1")
+    store.append_link(entity.id, "m_shared_id")
+    add_memory(db, "m_1", unit(1.0))
+    for index in range(18):
+        add_entity(store, config, f"filler_{index}", [0.0, 0.0, 0.0, 1.0], f"m_noise_{index}")
+    add_memory(db, "m_shared_id", unit(1.0), Scope(tenant_id="t2"))
+
+    embeddings = FakeEmbeddings({entity_text("kubectl", "tool", config): [1.0, 0.0, 0.0, 0.0]})
+    path = entity_path.search(db, config, embeddings, Scope(tenant_id="t1"), [EntityMention("kubectl", "tool")])
+
+    assert path.ids == ("m_1",)
+    assert path.dangling_ids == ("m_shared_id",)  # t2 里存在不算数
+
+
 def test_entity_path_without_query_entities_is_empty(db, config):
     assert entity_path.search(db, config, FakeEmbeddings(), Scope(tenant_id="t1"), []).ids == ()
 
