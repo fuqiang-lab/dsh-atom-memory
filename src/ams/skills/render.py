@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,9 @@ def render_skill(draft: SkillDraft, fields: SkillFields) -> str:
 
 def parse_skill(text: str, path: Path | None = None) -> SkillDocument:
     data, body = frontmatter.parse(text)
-    missing = [name for name in REQUIRED_FIELDS if data.get(name) in (None, "", [])]
+    # 空数组不算缺字段：源记忆被删光的 Skill 仍要能解析出来，
+    # 由一致性校验判"源全部失效 → deprecated"，而不是判 frontmatter 非法。
+    missing = [name for name in REQUIRED_FIELDS if data.get(name) in (None, "")]
     if missing:
         raise SchemaValidationError(
             "SKILL.md frontmatter 缺必填字段", missing=missing, path=str(path)
@@ -87,7 +90,13 @@ def read_skill(path: Path) -> SkillDocument:
 
 
 def _opt(value: Any) -> str | None:
+    """frontmatter 里的时间会被 YAML 解析成 datetime，统一折回 ISO8601 文本。"""
     if value is None:
         return None
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(value, date):
+        return value.isoformat()
     text = str(value).strip()
     return text or None

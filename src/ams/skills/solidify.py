@@ -28,7 +28,7 @@ from ams.memories.store import MemoryRecord, MemoryStore
 from ams.scope import Scope
 from ams.skills.model import SkillDraft, SkillFields, parse_body
 from ams.skills.paths import atomic_write, project_skill_dir
-from ams.skills.pending import ApprovalRequest, ApprovalStore
+from ams.skills.pending import ApprovalCallback, ApprovalRequest, ApprovalStore
 from ams.skills.render import render_skill
 from ams.storage.db import Database
 
@@ -61,14 +61,6 @@ SKILL_DRAFT_SYSTEM = """你是 Agent 记忆系统的 SKILL.md 生成器。只输
 {"name": "deploy-k8s-app", "description": "Deploy a containerized app to Kubernetes",
  "steps": ["Build image: `docker build -t app:latest .`", "Apply manifest: `kubectl apply -f k8s/`"],
  "notes": ["Apply 后用 kubectl get pods 确认"], "tags": ["kubernetes", "deployment"]}"""
-
-
-@runtime_checkable
-class ApprovalCallback(Protocol):
-    """§6.2：请求 Agent 运行时向用户呈现草稿并征询同意（传输方式由运行时决定）。"""
-
-    def request_approval(self, request: ApprovalRequest) -> None:
-        ...
 
 
 @dataclass(frozen=True, slots=True)

@@ -76,6 +76,9 @@
 | I22 | 队列失败按退避重排，连续失败 `MAX_ATTEMPTS=5` 次后由 `purge_exhausted()` 清理并把记录交还调用方 | §1.2 不允许审计层，所以失败记录不能留在表里；但直接静默丢弃又会丢数据，故清理时返回记录供调用方写日志 |
 | I23 | 一致性校验的哈希与时间存旁挂 `.consistency.json`（`source_hash` / `skill_content_hash` / `last_checked_at` / `schema_version`） | 组 E 裁决 E2：frontmatter 会被 Agent 发现机制解析展示，运维元数据不混进去；两次校验之间内容与源记忆都没变就完全跳过 LLM |
 | I24 | 一致性校验的"步骤漂移"只产出 `needs_update` 标记，不直接重写 Skill | 重写属于 §6.3 更新维护（含 semver 递增与破坏性更新重新审批）；校验与更新分开才不会被一次扫描改坏全局 Skill |
+| I25 | 同一 Skill 的并发更新用文件锁 `{skill_dir}/.lock`（`O_CREAT\|O_EXCL` + 有界重试 + 陈旧锁回收） | §6.7 明确要求；不用 DB 事务是因为更新流程跨"读文件 → 调 LLM → 写文件"，等 LLM 时持有写事务会把整库堵住 |
+| I26 | `source_memory_ids: []` 不算缺字段，`parse_skill` 只在字段缺失或空串时报错 | 源记忆被删光的 Skill 仍需可解析，交给一致性校验判"源全部失效 → deprecated"，而不是判 frontmatter 非法 |
+| I27 | 检索预算与注入长度都用字符数计量（`DEFAULT_BUDGET_CHARS=4000`、`MAX_ENTRY_CHARS=600`），超长条目截断并追加 `…（已截断）` | §7.3/§8.2 只给了比例与"截断并标注"的要求；标注是必需的——否则模型会以为读到的是完整内容 |
 
 ## 7. 遗留待定（不阻塞当前开发）
 

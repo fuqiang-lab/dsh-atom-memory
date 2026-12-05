@@ -17,6 +17,14 @@ from ams.skills.pending import (
     ApprovalStore,
 )
 from ams.skills.render import SkillDocument, parse_skill, read_skill, render_skill
+from ams.skills.lifecycle import LifecycleOutcome, SkillLifecycle
+from ams.skills.update import (
+    TRIGGERS,
+    SkillUpdater,
+    UpdateOutcome,
+    build_update_draft,
+    bump_version,
+)
 from ams.skills.solidify import (
     ApprovalCallback,
     SkillSolidifier,
@@ -32,7 +40,14 @@ __all__ = [
     "SKILL_SCOPE_LEVELS",
     "SKILL_STATUSES",
     "SkillBody",
+    "LifecycleOutcome",
     "SkillDocument",
+    "SkillLifecycle",
+    "SkillUpdater",
+    "TRIGGERS",
+    "UpdateOutcome",
+    "build_update_draft",
+    "bump_version",
     "SkillDraft",
     "SkillFields",
     "SkillSolidifier",

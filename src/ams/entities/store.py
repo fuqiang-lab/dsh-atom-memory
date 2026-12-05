@@ -199,6 +199,37 @@ class EntityStore:
         )
         return True
 
+    def set_vector(self, entity_id: str, vector: list[float]) -> bool:
+        """重算实体向量（§10.5 ``reindex_entity`` 的落库部分）。"""
+        record = self.get(entity_id)
+        if record is None:
+            return False
+        self.db.write("UPDATE entities SET vector = ?, updated_at = ? WHERE id = ?",
+                      (encode(vector), utc_now_iso(), entity_id))
+        vec_index.upsert_entity(self.db, entity_id, record.tenant_id, vector)
+        return True
+
+    def cleanup_links(self, entity_id: str) -> int:
+        """剔除指向已删除记忆的链接（§4.5.4 悬空引用清理），返回移除条数。"""
+        record = self.get(entity_id)
+        if record is None or not record.linked_memory_ids:
+            return 0
+        ids = list(record.linked_memory_ids)
+        placeholders = ", ".join("?" for _ in ids)
+        alive = {
+            row["id"]
+            for row in self.db.query(f"SELECT id FROM memories WHERE id IN ({placeholders})", tuple(ids))
+        }
+        remaining = [memory_id for memory_id in ids if memory_id in alive]
+        removed = len(ids) - len(remaining)
+        if not removed:
+            return 0
+        self.db.write(
+            "UPDATE entities SET linked_memory_ids = ?, mention_count = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(remaining, ensure_ascii=False), len(remaining), utc_now_iso(), entity_id),
+        )
+        return removed
+
     def entities_linking(self, scope: Scope, memory_id: str) -> list[EntityRecord]:
         """找出链接了指定记忆的实体（记忆删除时的反向清理）。"""
         clause, params = scope.entity_filter(self.config.entity_scope_level)

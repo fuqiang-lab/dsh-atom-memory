@@ -16,7 +16,7 @@ import shutil
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
 from ams import frontmatter
 from ams.clock import to_iso, utc_now, utc_now_iso
@@ -35,6 +35,14 @@ from ams.storage.db import Database
 ApprovalStatus = Literal["pending", "approved", "rejected", "timeout"]
 APPROVAL_STATUSES: tuple[str, ...] = ("pending", "approved", "rejected", "timeout")
 DEFAULT_APPROVER = "user"
+
+
+@runtime_checkable
+class ApprovalCallback(Protocol):
+    """§6.2：请求 Agent 运行时向用户呈现草稿并征询同意（传输方式由运行时决定）。"""
+
+    def request_approval(self, request: "ApprovalRequest") -> None:
+        ...
 
 
 @dataclass(frozen=True, slots=True)
