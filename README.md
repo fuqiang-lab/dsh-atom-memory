@@ -8,7 +8,7 @@
 ```bash
 pip install jieba sqlite-vec PyYAML      # 运行时依赖
 pip install -e .                          # 可选：安装本包
-python -W ignore -m pytest -q             # 229 个测试
+python -W ignore -m pytest -q             # 237 个测试（含真实数据评测 8 项）
 ```
 
 ## 快速开始
@@ -76,8 +76,31 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 - **I17** 审批门禁只拦 `global` + `status=active` 的写入。
 - **I22** 队列失败退避重排，5 次后清理并把记录交还调用方。
 
+## 真实数据评测
+
+样本来自本机真实记忆库（`C:\Users\fuqia\.dsh\memory\memory.db`，1256 条 L2 摘要 / 679 个实体，
+256 维 sqlite-vec 向量），只读导出 96 条摘要 + 80 个实体 + 77 条同会话链接：
+
+```bash
+python bench/extract_real_fixture.py     # 重新生成 tests/fixtures/real_memory_sample.json
+python -W ignore bench/evaluate.py       # 打印指标
+python -W ignore -m pytest tests/test_real_data_eval.py -q
+```
+
+| 指标 | 实测 | §12.3 目标 |
+| :--- | :--- | :--- |
+| 身份检索 Recall@5（查询=摘要原文） | 1.0000 | — |
+| 关键词检索：纯语义 Recall@5 | 0.7625 | 基线 |
+| 关键词检索：四路融合 Recall@5 | 0.9875 | ≥ 基线 ×1.2 |
+| 提升倍数 | **1.2951** | ≥ 1.2 ✅ |
+| 实体链接精确率（阈值 0.85，19 个含实体摘要） | **0.9565** | ≥ 0.85 ✅ |
+| 实体链接召回率 | **1.0000** | ≥ 0.80 ✅ |
+
+口径说明：关键词查询的向量取"某一条相关记忆的表述"（模拟用户复述其中一条），
+其余含该词的记忆只能靠 BM25 召回——这是四路融合相对纯语义的真实增量，不是把相关文档
+向量做均值那种"提前泄漏答案"的做法。
+
 ## 仍未覆盖
 
-1. **离线评测集**：§12.3 的「检索相关性 Top-5 ≥ 基线 1.2 倍」「实体链接精确率 ≥ 0.85 / 召回率 ≥ 0.80」需要标注数据，仓库内没有。
-2. **源记忆变更的自动监听**（§6.3 触发条件 1）：`update_skill(trigger="source_changed")` 已实现，但没有任何接口修改既有记忆的内容，因此还没有触发点。
-3. **启动时全量一致性校验**（§6.5）：能力在 `Ams.verify_consistency()`，是否在启动时调用由宿主决定——因为校验可能触发旁路 LLM，库不擅自增加启动延迟。
+1. **源记忆变更的自动监听**（§6.3 触发条件 1）：`update_skill(trigger="source_changed")` 已实现，但没有任何接口修改既有记忆的内容，因此还没有触发点。
+2. **启动时全量一致性校验**（§6.5）：能力在 `Ams.verify_consistency()`，是否在启动时调用由宿主决定——因为校验可能触发旁路 LLM，库不擅自增加启动延迟。
