@@ -1,0 +1,43 @@
+{
+  "name": "dsh-atom-memory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Long-term memory for DeepSeek Harness, backed by the Agent Memory System (AMS): automatic recall, rule-based capture and a Memory settings page.",
+  "type": "module",
+  "exports": {
+    ".": "./dsh-atom-memory/index.js",
+    "./client": "./dsh-atom-memory/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./dsh-atom-memory/icon.svg"
+  },
+  "files": [
+    "dsh-atom-memory",
+    "locale",
+    "src",
+    "pyproject.toml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./dsh-atom-memory/cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "memory",
+    "ams"
+  ]
+}

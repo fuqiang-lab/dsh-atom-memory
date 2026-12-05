@@ -8,10 +8,10 @@
 | :--- | :--- | :--- |
 | Python | ≥ 3.11 | `python --version` |
 | Python 依赖 | `jieba`、`sqlite-vec`、`PyYAML` | `python -c "import jieba, sqlite_vec, yaml"` |
-| AMS 库 | 可 `import ams`，或用 `ams_lib_path` 指向其 `src` | `python -c "import ams; print(ams.__file__)"` |
+| AMS 库 | 仓库根安装时随包自带 `src/`，无需单独安装；只装插件子目录时才需要 `pip install -e` 或 `ams_lib_path` | `python -c "import ams; print(ams.__file__)"` |
 | DSH | 支持 bundle 插件与 `ctx.connection` 的版本（本仓库对 0.2.2-rc.5 验证） | Plugins 页面可添加本地目录 |
 
-安装 AMS（在本仓库根目录）：
+安装 AMS（仅当安装的是插件子目录 `dsh-atom-memory/` 时才需要；安装仓库根时 AMS 源码随包自带，见 §3）：
 
 ```powershell
 pip install -e D:\Coding\dsh-atom-memory
@@ -48,18 +48,31 @@ ams_side_llm_api_key: sk-...
 
 ## 3. 安装插件
 
-### 3.1 通过界面
+仓库根的 [`package.json`](../../package.json) 本身就是组合包：它声明 `dsh.bundle.patch`、把插件入口与语言资源转发到 `dsh-atom-memory/`，并把 AMS 源码放进 `src/`。因此安装仓库根会**连同记忆系统一起安装**，sidecar 会自动使用包内的 `src/`（无需 `pip install -e`）。
 
-DSH → **Plugins** → **Add plugin** → 选择本目录
-`D:\Coding\dsh-atom-memory\dsh-atom-memory`。
+### 3.1 通过 GitHub 仓库（推荐）
 
-### 3.2 通过 `plugin_manager`
+DSH → **Plugins** → **Add plugin**，填入：
+
+```
+https://github.com/fuqiang-lab/dsh-atom-memory
+```
+
+或 `github:fuqiang-lab/dsh-atom-memory`。安装后的包在 profile 的 `node_modules/dsh-atom-memory`，其中 `dsh-atom-memory/` 是插件、`src/ams/` 是记忆系统。
+
+### 3.2 通过界面装本地目录
+
+DSH → **Plugins** → **Add plugin** → 选择本目录 `D:\Coding\dsh-atom-memory`（同样是仓库根）。
+
+只装 `D:\Coding\dsh-atom-memory\dsh-atom-memory` 也能用，但那份清单不带 `src/`，需要按 §1 执行 `pip install -e`，或在该行配置 `ams_lib_path`。
+
+### 3.3 通过 `plugin_manager`
 
 在 DSH 会话里使用 `plugin_manager`：
 
 ```
 action: install_bundle
-target: D:\Coding\dsh-atom-memory\dsh-atom-memory
+target: D:\Coding\dsh-atom-memory
 ```
 
 安装会写入 profile 的 `package.json` 与 `cordis.patch.yml`，并插入
@@ -82,6 +95,8 @@ target: D:\Coding\dsh-atom-memory\dsh-atom-memory
     tenant_id: dsh
     user_id: local
 ```
+
+从仓库根安装时 `ams_lib_path` 可以整行省略：插件会优先使用与自身同级的 `src/`，只有显式配置时才覆盖。
 
 字段全集见 `config.example.yaml`；常用项：
 
@@ -111,6 +126,9 @@ target: D:\Coding\dsh-atom-memory\dsh-atom-memory
    DevTools 的 Network 面板确认返回 `backend.available: true` 与 providers 降级标记。
 5. **日志**：Host 日志中以 `atom-memory:` 开头，出现 `AMS backend ready`、
    `pre-injected N memory item(s)` 即为正常。
+6. **依赖自检**：缺少 `jieba` / `sqlite-vec` / `PyYAML` 时，插件启动即检测，并在输入框上方
+   与 Settings → 记忆显示缺哪些包、可直接粘贴的安装命令（按当前 `ams_python` 生成）；补装后
+   重启 DSH 即恢复，不需要重装插件。
 
 ## 6. 常见故障
 
@@ -118,8 +136,8 @@ target: D:\Coding\dsh-atom-memory\dsh-atom-memory
 | :--- | :--- | :--- |
 | 工具不出现 | 插件行未激活 / 旧会话 | 新开会话；检查 Plugins 行状态与配置错误 |
 | `spawn python ENOENT` | PATH 里没有 Python | 设 `ams_python` 为绝对路径（如 `C:\Program Files\Python314\python.exe`） |
-| `backend_unavailable` + `ModuleNotFoundError: ams` | AMS 未安装 | `pip install -e` 或设 `ams_lib_path` |
-| `No module named jieba` / `sqlite_vec` | 依赖缺失 | `pip install jieba sqlite-vec PyYAML` |
+| `backend_unavailable` + `ModuleNotFoundError: ams` | AMS 不可导入 | 仓库根安装应自带 `src/`，先确认包内该目录存在；插件子目录安装则 `pip install -e` 或设 `ams_lib_path` |
+| `No module named jieba` / `sqlite_vec` / `yaml` | 本机 Python 缺少运行时依赖 | 插件启动时会自检并在设置页与输入框上方提示缺哪些包及安装命令；照提示运行 `<python> -m pip install jieba sqlite-vec PyYAML` 后重启 DSH |
 | 设置页 404 | 插件行未激活 / 路由未注册 | 检查 `settings_tab_enabled`，重启后新会话 |
 | `embedding dimension mismatch` | 数据库由另一维度建立 | 使用相同 `ams_embedding_dim`，或换新 `ams_db_path` |
 | 首轮检索慢 | Python 冷启动 | 首次可容忍；插件激活时会后台预启动 sidecar，之后变快 |

@@ -8,7 +8,7 @@
 ams_endpoint: sidecar          # 目前只支持 sidecar（进程内 Python 桥）。http 预留给远程 AMS。
 ams_config_path: ""            # AMS 自己的 YAML 配置文件；为空则用下方字段构造 Config
 ams_python: python             # Python 可执行文件（需要已安装 jieba / sqlite-vec / PyYAML）
-ams_lib_path: ""               # `ams` 包所在目录（如 D:\Coding\dsh-atom-memory\src）；为空则要求已 pip install -e .
+ams_lib_path: ""               # `ams` 包所在目录；为空时自动使用与插件同级的 src/（仓库根安装自带），否则要求已 pip install -e .
 ams_db_path: ""                # 覆盖 AMS config 的 db_path；为空时使用 AMS 默认 ams.sqlite3
 ams_embedding_endpoint: ""     # OpenAI 兼容 embeddings 端点，如 https://api.openai.com/v1
 ams_embedding_model: text-embedding-3-small

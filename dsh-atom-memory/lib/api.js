@@ -64,7 +64,7 @@ export function createSettingsHandler({ runtime, config, logger }) {
       const status = await runtime.health();
       return json({
         ok: true,
-        backend: { available: status.available, detail: status.detail },
+        backend: { available: status.available, detail: status.detail, problem: status.problem ?? null },
         scope: { tenant_id: config.tenantId, user_id: config.userId },
         config: {
           graph_max_nodes: config.graphMaxNodes,

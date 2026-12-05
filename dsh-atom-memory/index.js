@@ -106,6 +106,14 @@ export function apply(ctx, rawConfig) {
   // Python import. Failure is degraded, never fatal (§7).
   ctx.effect(() => {
     void runtime.ensureBackend().catch(error => {
+      const problem = runtime.backendProblem;
+      if (problem) {
+        logger.warn?.(
+          `atom-memory: memory backend unavailable — missing Python packages: ${problem.packages.join(', ')}. ` +
+            `Install them with: ${problem.command} (then restart DSH)`,
+        );
+        return;
+      }
       logger.warn?.(`atom-memory: backend unavailable at startup: ${error.message}`);
     });
     return () => {

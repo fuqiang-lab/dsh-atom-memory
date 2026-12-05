@@ -15,6 +15,8 @@ window.__ModuleLoader__.load({
       scopeUnavailable: '不可用',
       backendUnavailable: '记忆后端当前不可用。',
       backendDetailFallback: '后端未提供详细信息。',
+      backendMissingDeps: '记忆后端缺少 Python 依赖：{packages}。运行 {command} 后重启 DSH 即可启用记忆。',
+      dismiss: '关闭提示',
       healthError: '无法读取后端状态：{message}',
       tabsLabel: '记忆页面切换',
       tabProfile: '画像',
@@ -151,6 +153,8 @@ window.__ModuleLoader__.load({
       scopeUnavailable: 'Unavailable',
       backendUnavailable: 'The memory backend is currently unavailable.',
       backendDetailFallback: 'No further details were provided.',
+      backendMissingDeps: 'The memory backend is missing Python packages: {packages}. Run {command} and restart DSH to enable memory.',
+      dismiss: 'Dismiss notice',
       healthError: 'Could not read backend status: {message}',
       tabsLabel: 'Memory page tabs',
       tabProfile: 'Profile',
@@ -634,6 +638,28 @@ window.__ModuleLoader__.load({
         lineHeight: 1.55,
         overflowWrap: 'anywhere',
       },
+      noticeRow: {
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: 8,
+        width: '100%',
+        boxSizing: 'border-box',
+      },
+      noticeBody: {
+        flex: '1 1 auto',
+        minWidth: 0,
+      },
+      noticeDismiss: {
+        flex: 'none',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary)',
+        borderRadius: 6,
+        cursor: 'pointer',
+        fontSize: 14,
+        lineHeight: 1,
+        padding: '4px 7px',
+      },
     };
 
     function buttonStyle(primary, disabled) {
@@ -919,6 +945,63 @@ window.__ModuleLoader__.load({
           boxSizing: 'border-box',
         },
       }, props.children);
+    }
+
+    /** One health read per page load; the composer notice only reports a known problem. */
+    let backendProblemPromise = null;
+
+    function loadBackendProblem() {
+      if (!backendProblemPromise) {
+        backendProblemPromise = apiGet({ action: 'health' })
+          .then(function (data) {
+            const backend = data && data.backend ? data.backend : null;
+            return backend && backend.problem ? backend.problem : null;
+          })
+          .catch(function () {
+            backendProblemPromise = null;
+            return null;
+          });
+      }
+      return backendProblemPromise;
+    }
+
+    function HealthNotice(props) {
+      const t = props.t;
+      const locale = props.locale;
+      const subscribe = React.useCallback(function (callback) {
+        return locale.subscribe(callback);
+      }, [locale]);
+      const getSnapshot = React.useCallback(function () {
+        return locale.getSnapshot();
+      }, [locale]);
+      React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+      const [problem, setProblem] = React.useState(null);
+      const [dismissed, setDismissed] = React.useState(false);
+
+      React.useEffect(function () {
+        let alive = true;
+        loadBackendProblem().then(function (next) {
+          if (alive) setProblem(next);
+        });
+        return function () { alive = false; };
+      }, []);
+
+      if (!problem || dismissed) return null;
+      const packages = Array.isArray(problem.packages) ? problem.packages.join(', ') : '';
+      return h('div', { style: S.noticeRow },
+        h('div', { style: S.noticeBody },
+          h(Banner, { kind: 'warn' },
+            t('backendMissingDeps', { packages: packages, command: problem.command })),
+        ),
+        h('button', {
+          type: 'button',
+          style: S.noticeDismiss,
+          title: t('dismiss'),
+          'aria-label': t('dismiss'),
+          onClick: function () { setDismissed(true); },
+        }, '×'),
+      );
     }
 
     function Badge(props) {
@@ -1927,6 +2010,13 @@ window.__ModuleLoader__.load({
       const detail = backend && typeof backend.detail === 'string' && backend.detail
         ? backend.detail
         : t('backendDetailFallback');
+      const problem = backend && backend.problem ? backend.problem : null;
+      const problemText = problem
+        ? t('backendMissingDeps', {
+          packages: Array.isArray(problem.packages) ? problem.packages.join(', ') : '',
+          command: problem.command,
+        })
+        : '';
 
       const tabs = [
         { id: 'profile', label: t('tabProfile') },
@@ -1964,7 +2054,7 @@ window.__ModuleLoader__.load({
           healthError
             ? h(Banner, { kind: 'error' }, t('healthError', { message: healthError }))
             : backendDown
-              ? h(Banner, { kind: 'warn' }, t('backendUnavailable') + ' ' + detail)
+              ? h(Banner, { kind: 'warn' }, problemText || (t('backendUnavailable') + ' ' + detail))
               : null,
         ),
         h('div', { role: 'tablist', 'aria-label': t('tabsLabel'), style: S.tabs },
@@ -2023,6 +2113,18 @@ window.__ModuleLoader__.load({
             order: 16,
             label: function () { return t('nav'); },
           }, Section);
+        });
+
+        const Notice = function AtomMemoryHealthNotice() {
+          return h(HealthNotice, { t: t, locale: ctx.locale });
+        };
+
+        ctx.slots.inject('conversation.input.dock', function () {
+          return ctx.slots.register({
+            name: 'conversation.input.dock',
+            id: 'atom-memory-health',
+            order: 40,
+          }, Notice);
         });
       },
     };

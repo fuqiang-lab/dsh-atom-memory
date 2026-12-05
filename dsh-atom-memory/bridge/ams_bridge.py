@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import importlib
+import importlib.util
 import json
 import os
 import sys
@@ -24,12 +25,40 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 
+# Runtime dependencies AMS imports. The plugin checks them before importing
+# `ams`, so a missing pip package reports an actionable code instead of an
+# opaque ModuleNotFoundError from inside the library.
+REQUIRED_MODULES: tuple[tuple[str, str], ...] = (
+    ("jieba", "jieba"),
+    ("sqlite_vec", "sqlite-vec"),
+    ("yaml", "PyYAML"),
+)
+
 
 class BridgeError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = details or {}
+
+
+def missing_python_packages(
+    find_spec: Any = None,
+) -> tuple[list[str], list[str]]:
+    """Return the import names and pip names of the runtime dependencies this interpreter lacks."""
+    finder = find_spec or importlib.util.find_spec
+    missing: list[str] = []
+    packages: list[str] = []
+    for module, package in REQUIRED_MODULES:
+        try:
+            spec = finder(module)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is None:
+            missing.append(module)
+            packages.append(package)
+    return missing, packages
 
 
 class Sidecar:
@@ -53,6 +82,20 @@ class Sidecar:
             if expanded not in sys.path:
                 sys.path.insert(0, expanded)
         self.settings = params
+
+        missing, packages = missing_python_packages()
+        if missing:
+            message = "missing Python packages: " + ", ".join(packages)
+            self.error = message
+            raise BridgeError(
+                "missing_python_dependencies",
+                message,
+                {
+                    "missing": missing,
+                    "packages": packages,
+                    "python": sys.executable,
+                },
+            )
 
         try:
             ams_module = importlib.import_module("ams")
@@ -462,11 +505,10 @@ def dispatch(sidecar: Sidecar, request: dict[str, Any]) -> dict[str, Any]:
             result = getattr(sidecar, attribute)(params)
         return {"id": request_id, "ok": True, "result": _jsonable(result)}
     except BridgeError as exc:
-        return {
-            "id": request_id,
-            "ok": False,
-            "error": {"code": exc.code, "message": exc.message},
-        }
+        error: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.details:
+            error["details"] = _jsonable(exc.details)
+        return {"id": request_id, "ok": False, "error": error}
     except Exception as exc:  # noqa: BLE001 - never kill the sidecar
         print(f"[ams_bridge] {method} failed:\n" + traceback.format_exc(), file=sys.stderr)
         return {

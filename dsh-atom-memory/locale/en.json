@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Atom Memory",
-    "description": "Long-term memory backed by the Agent Memory System: recalls related memories before the first turn, captures explicit preferences and constraints, and offers a Memory page in Settings. Requires the AMS Python library.",
+    "description": "Long-term memory backed by the Agent Memory System: recalls related memories before the first turn, captures explicit preferences and constraints, and offers a Memory page in Settings. Requires Python 3.11+ with jieba, sqlite-vec and PyYAML; the installable package includes the AMS sources.",
     "detail": "docs/DETAIL.md"
   }
 }

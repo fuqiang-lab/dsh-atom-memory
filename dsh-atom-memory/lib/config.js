@@ -133,6 +133,13 @@ export function normalizeConfig(raw, context) {
   }
 
   const configPath = resolvePath(cwd, asString('ams_config_path', input.ams_config_path));
+  // A package installed from the repository root carries the AMS sources in a
+  // sibling `src/`; use them unless the row names a library path explicitly.
+  const bundledLib = resolve(packageDir, '..', 'src');
+  const configuredLib = asString('ams_lib_path', input.ams_lib_path);
+  const amsLibPath = configuredLib
+    ? resolvePath(cwd, configuredLib)
+    : (existsSync(resolve(bundledLib, 'ams', '__init__.py')) ? bundledLib : '');
   const rulesDefault = resolve(packageDir, DEFAULTS.deterministic_rules_path);
   const rulesPath = input.deterministic_rules_path === undefined || input.deterministic_rules_path === null
     ? rulesDefault
@@ -144,7 +151,7 @@ export function normalizeConfig(raw, context) {
     amsEndpoint: endpoint,
     amsConfigPath: configPath,
     amsPython: asString('ams_python', input.ams_python) || 'python',
-    amsLibPath: resolvePath(cwd, asString('ams_lib_path', input.ams_lib_path)),
+    amsLibPath,
     amsDbPath: resolvePath(cwd, asString('ams_db_path', input.ams_db_path)),
     embedding: {
       endpoint: asString('ams_embedding_endpoint', input.ams_embedding_endpoint),

@@ -78,8 +78,29 @@ test('health reports scope and config', async () => {
   assert.equal(response.status, 200);
   assert.equal(body.ok, true);
   assert.equal(body.backend.available, true);
+  assert.equal(body.backend.problem, null);
   assert.equal(body.scope.tenant_id, 'dsh');
   assert.equal(body.config.graph_max_nodes, 50);
+});
+
+test('health carries the actionable backend problem', async () => {
+  const runtime = new FakeRuntime();
+  runtime.health = async () => ({
+    available: false,
+    detail: 'missing_python_dependencies: missing Python packages: jieba',
+    problem: {
+      code: 'missing_python_dependencies',
+      modules: ['jieba'],
+      packages: ['jieba'],
+      python: 'python',
+      command: 'python -m pip install jieba',
+    },
+  });
+  const { handler } = handlerWith(runtime);
+  const body = await (await handler(get('?action=health'))).json();
+  assert.equal(body.backend.available, false);
+  assert.deepEqual(body.backend.problem.packages, ['jieba']);
+  assert.equal(body.backend.problem.command, 'python -m pip install jieba');
 });
 
 test('profile lists manual memories', async () => {

@@ -22,7 +22,7 @@ docs/                    设计说明、部署、运维、插件详情页
 ## 开发
 
 ```powershell
-node --test                              # 30 项：规则、配置、运行时、真实 sidecar
+node --test                              # 规则、配置、运行时、真实 sidecar、客户端与打包检查
 python -W ignore -m pytest -q ..         # AMS 仓库测试（需要 AMS 源码）
 ```
 
@@ -31,9 +31,13 @@ sidecar 测试默认从 `../src` 找 AMS；也可设置 `AMS_LIB_PATH`，或
 
 ## 安装（概要）
 
-在 DSH 的 Plugins → Add plugin 选择本目录，或在 `plugin_manager` 中安装本目录。安装后
-`cordis.patch.yml` 会插入 `dsh-atom-memory` 行；把 `config.example.yaml` 中需要的字段合并
-到该行的 `config` 里。**需要新的会话**才能看到新注册的工具。
+仓库根的 `package.json` 是安装单元：它声明组合包、转发本目录的入口与语言资源，并把 AMS
+源码放在同级 `src/`。所以在 DSH 的 Plugins → Add plugin 里选**仓库根**（或填 GitHub 地址
+`https://github.com/fuqiang-lab/dsh-atom-memory`），插件和记忆系统会一起装好，sidecar 自动
+使用包内 `src/`，无需 `pip install -e`；只装本目录时才需要 AMS 已可 `import` 或配置
+`ams_lib_path`。安装后 `cordis.patch.yml` 会插入 `dsh-atom-memory` 行；把
+`config.example.yaml` 中需要的字段合并到该行的 `config` 里。**需要新的会话**才能看到新注册
+的工具。
 
 ## 许可证
 

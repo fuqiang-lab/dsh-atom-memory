@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "原子记忆",
+    "description": "以 Agent 记忆系统（AMS）为后端的长期记忆：首轮自动预注入相关记忆、按确定性规则捕获显式偏好与约束，并在设置页提供「记忆」管理页面。需要本机 Python 3.11+ 及 jieba、sqlite-vec、PyYAML；安装包自带 AMS 源码。",
+    "detail": "dsh-atom-memory/docs/DETAIL.md"
+  }
+}

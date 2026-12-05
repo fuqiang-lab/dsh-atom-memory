@@ -106,3 +106,45 @@ test('bridge reports a missing python executable without crashing', { skip: !pyt
     await bridge.close();
   }
 });
+
+test('the sidecar names the pip packages of missing runtime dependencies', { skip: !pythonAvailable }, () => {
+  const script = [
+    'import sys',
+    "sys.path.insert(0, 'bridge')",
+    'import ams_bridge',
+    'missing, packages = ams_bridge.missing_python_packages(lambda name: None)',
+    "print(','.join(missing) or '-')",
+    "print(','.join(packages) or '-')",
+    'missing, packages = ams_bridge.missing_python_packages()',
+    "print(','.join(missing) or '-')",
+    "print(','.join(packages) or '-')",
+  ].join('\n');
+  const result = spawnSync(python, ['-c', script], { cwd: packageDir, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const [allMissing, allPackages, realMissing, realPackages] = result.stdout.trim().split(/\r?\n/);
+  assert.equal(allMissing, 'jieba,sqlite_vec,yaml');
+  assert.equal(allPackages, 'jieba,sqlite-vec,PyYAML');
+  // The interpreter running the suite must satisfy the same preflight.
+  assert.equal(realMissing, '-');
+  assert.equal(realPackages, '-');
+});
+
+test('a sidecar without site-packages reports the missing dependencies over the wire', { skip: !pythonAvailable }, () => {
+  const request = JSON.stringify({
+    id: 1,
+    method: 'configure',
+    params: { ams_db_path: '', embedding: { dim: 64 }, side_llm: {} },
+  });
+  const result = spawnSync(python, ['-S', join(packageDir, 'bridge', 'ams_bridge.py')], {
+    cwd: packageDir,
+    encoding: 'utf8',
+    input: request + '\n',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const frame = JSON.parse(result.stdout.trim().split(/\r?\n/)[0]);
+  assert.equal(frame.ok, false);
+  assert.equal(frame.error.code, 'missing_python_dependencies');
+  assert.deepEqual(frame.error.details.missing, ['jieba', 'sqlite_vec', 'yaml']);
+  assert.deepEqual(frame.error.details.packages, ['jieba', 'sqlite-vec', 'PyYAML']);
+  assert.ok(frame.error.details.python);
+});

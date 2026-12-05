@@ -74,6 +74,34 @@ function normalizeQuery(query) {
     .trim();
 }
 
+/** Quote one command argument so the hint can be pasted into a terminal. */
+function commandArgument(value) {
+  const text = String(value ?? '');
+  return /[\s"]/u.test(text) ? `"${text}"` : text;
+}
+
+/**
+ * Turn a sidecar failure into the user-actionable problem the settings page and
+ * the composer notice render, or null for failures without a known remedy.
+ * @param {unknown} error
+ * @param {{ amsPython?: string } | undefined} config
+ */
+export function describeBackendProblem(error, config) {
+  if (error?.code !== 'missing_python_dependencies') return null;
+  const details = error.details ?? {};
+  const modules = Array.isArray(details.missing) ? details.missing.map(String) : [];
+  const packages = Array.isArray(details.packages) ? details.packages.map(String) : [];
+  if (packages.length === 0) return null;
+  const python = String(config?.amsPython ?? '').trim() || 'python';
+  return Object.freeze({
+    code: 'missing_python_dependencies',
+    modules,
+    packages,
+    python,
+    command: `${commandArgument(python)} -m pip install ${packages.join(' ')}`,
+  });
+}
+
 export class MemoryRuntime {
   constructor({ config, bridge, rules, prompts, logger }) {
     this.config = config;
@@ -87,6 +115,8 @@ export class MemoryRuntime {
     this.timer = null;
     this.ticking = false;
     this.backendError = null;
+    /** @type {null | ReturnType<typeof describeBackendProblem>} */
+    this.backendProblem = null;
     this.lastDrainAt = 0;
     this.closed = false;
   }
@@ -128,20 +158,32 @@ export class MemoryRuntime {
     try {
       const health = await this.bridge.configure(this.bridgeSettings());
       this.backendError = health?.available === false ? health.detail : null;
+      this.backendProblem = null;
       return health;
     } catch (error) {
       this.backendError = error.message;
+      this.backendProblem = describeBackendProblem(error, this.config);
       throw error;
     }
+  }
+
+  /**
+   * One sentence naming what the backend lacks and the command that fixes it.
+   * Empty when the last failure has no known remedy.
+   */
+  problemDetail() {
+    const problem = this.backendProblem;
+    if (!problem) return '';
+    return `缺少 Python 依赖 ${problem.packages.join('、')}；运行 ${problem.command} 后重启 DSH`;
   }
 
   async health() {
     try {
       await this.ensureBackend();
       const health = await this.bridge.call('health', {}, 5000);
-      return { available: health?.available !== false, detail: this.backendError ?? '', health };
+      return { available: health?.available !== false, detail: this.backendError ?? '', problem: this.backendProblem, health };
     } catch (error) {
-      return { available: false, detail: `${error.code ?? 'error'}: ${error.message}` };
+      return { available: false, detail: `${error.code ?? 'error'}: ${error.message}`, problem: this.backendProblem };
     }
   }
 
@@ -234,7 +276,13 @@ export class MemoryRuntime {
       }
     } catch (error) {
       this.logger.warn?.(`atom-memory: pre-injection degraded: ${error.message}`);
-      this.status(state, '记忆检索暂不可用，本次会话将不带预注入记忆继续。');
+      const problem = this.problemDetail();
+      this.status(
+        state,
+        problem
+          ? `记忆检索暂不可用：${problem}。本次会话将不带预注入记忆继续。`
+          : '记忆检索暂不可用，本次会话将不带预注入记忆继续。',
+      );
     }
   }
 

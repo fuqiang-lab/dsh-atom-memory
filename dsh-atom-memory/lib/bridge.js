@@ -161,6 +161,7 @@ export class AmsBridge {
           new BridgeError(
             frame.error?.code ?? 'bridge_error',
             frame.error?.message ?? 'unknown sidecar error',
+            frame.error?.details,
           ),
         );
       }

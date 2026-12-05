@@ -204,3 +204,68 @@ test('SessionState starts empty', () => {
   assert.equal(state.injectedIds.size, 0);
   assert.equal(state.bufferTurns, 0);
 });
+
+class MissingDependenciesBridge {
+  constructor() {
+    this.available = false;
+    this.health = null;
+  }
+  async configure() {
+    throw new BridgeError('missing_python_dependencies', 'missing Python packages: jieba', {
+      missing: ['jieba'],
+      packages: ['jieba'],
+    });
+  }
+  async call() {
+    throw new Error('the backend never configured');
+  }
+}
+
+test('missing Python dependencies become an actionable backend problem', async () => {
+  const { runtime } = makeRuntime(
+    { ams_python: 'C:\\Python 3.14\\python.exe' },
+    { bridge: new MissingDependenciesBridge() },
+  );
+
+  await assert.rejects(() => runtime.ensureBackend());
+  assert.deepEqual(runtime.backendProblem, {
+    code: 'missing_python_dependencies',
+    modules: ['jieba'],
+    packages: ['jieba'],
+    python: 'C:\\Python 3.14\\python.exe',
+    command: '"C:\\Python 3.14\\python.exe" -m pip install jieba',
+  });
+
+  const health = await runtime.health();
+  assert.equal(health.available, false);
+  assert.equal(health.problem.code, 'missing_python_dependencies');
+  assert.match(runtime.problemDetail(), /缺少 Python 依赖 jieba/);
+  assert.match(runtime.problemDetail(), /-m pip install jieba/);
+});
+
+test('pre-injection names the missing dependency instead of a generic failure', async () => {
+  const { runtime } = makeRuntime({ ams_python: 'python' }, { bridge: new MissingDependenciesBridge() });
+  const state = runtime.stateFor('s1', { create: true });
+  await runtime.preinject(state, '我偏好简洁的回答');
+  const last = state.statusLines.at(-1);
+  assert.match(last.text, /缺少 Python 依赖 jieba/);
+  assert.match(last.text, /python -m pip install jieba/);
+});
+
+test('a backend failure without a known remedy keeps the generic hint', async () => {
+  const { runtime } = makeRuntime({}, {
+    bridge: {
+      available: false,
+      health: null,
+      async configure() {
+        throw new BridgeError('sidecar_exited', 'AMS sidecar exited (code 1)');
+      },
+      async call() {
+        throw new Error('unreachable');
+      },
+    },
+  });
+  await assert.rejects(() => runtime.ensureBackend());
+  assert.equal(runtime.backendProblem, null);
+  assert.equal(runtime.problemDetail(), '');
+});

@@ -80,6 +80,11 @@ replace 模式在**库内**校验 `confirm=True`（UI 确认拦不住脚本）�
 规则、生命周期钩子、设置页「记忆」）。部署与运维见该目录下
 `docs/DEPLOYMENT.md` 与 `docs/OPERATIONS.md`，设计映射见 `docs/DESIGN.md`。
 
+仓库根的 `package.json` 是安装单元，安装它会连同本库（`src/ams`）一起进入 DSH profile：
+DSH → **Plugins** → **Add plugin**，填 GitHub 地址
+`https://github.com/fuqiang-lab/dsh-atom-memory`（或本地目录 `D:\Coding\dsh-atom-memory`）。
+本机仍需 Python 3.11+ 与 `jieba`、`sqlite-vec`、`PyYAML`。
+
 ## 宿主循环契约
 
 库内不内置定时器（§6.8），后台写入与访问记录都是**入队**，需要宿主驱动。周期由配置声明、

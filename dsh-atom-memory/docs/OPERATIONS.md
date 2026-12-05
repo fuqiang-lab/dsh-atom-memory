@@ -88,7 +88,7 @@ memory_add / 确定性规则 / 缓冲 flush
 
 | 场景 | 处置 |
 | :--- | :--- |
-| 后端持续不可用 | 查 Python 路径、依赖、`ams_lib_path`；重启 DSH 后新会话再试 |
+| 后端持续不可用 | 先看输入框上方与设置页的提示：缺 Python 依赖时插件会列出包名和安装命令；否则查 Python 路径、`ams_lib_path`；重启 DSH 后新会话再试 |
 | 数据库损坏/维度不符 | 先导出（若可读），再用新的 `ams_db_path` 重建；旧文件保留待排查 |
 | `pending_writes` 堆积 | 检查 drain 是否执行（Host 日志/`queue`），确认 AMS `process_tasks` 无异常 |
 | 搜索次数总是不够 | 调大 `search_max_per_session`，或让模型复用缓存查询 |

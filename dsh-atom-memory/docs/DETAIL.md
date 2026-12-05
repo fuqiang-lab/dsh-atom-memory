@@ -23,8 +23,10 @@ Long-term memory for DeepSeek Harness, backed by the Agent Memory System (AMS).
 ## Requirements
 
 - Python 3.11 or newer on the Host machine, with `jieba`, `sqlite-vec`, and
-  `PyYAML`. The AMS library itself must be importable (`pip install -e` the AMS
-  checkout, or set `ams_lib_path`).
+  `PyYAML`. Installing this package brings the AMS sources with it (`src/` beside
+  the plugin directory), so no separate `pip install -e` is needed; a directory
+  install of only the plugin folder still requires an importable AMS library or
+  `ams_lib_path`.
 - For production quality, an OpenAI-compatible embeddings endpoint and a
   side-LLM endpoint for extraction. Without them the plugin still runs with a
   deterministic local fallback: lexical hash embeddings and line-based fact
@@ -33,7 +35,8 @@ Long-term memory for DeepSeek Harness, backed by the Agent Memory System (AMS).
 
 ## Usage
 
-1. Install the bundle from this directory.
+1. Install the bundle: add the repository root as a GitHub repository or as a
+   local directory, so the plugin and the AMS sources arrive together.
 2. Start a new session. The first message triggers recall; ask something that
    refers to past context ("what do I usually prefer?") to confirm memories are
    injected.
@@ -42,8 +45,11 @@ Long-term memory for DeepSeek Harness, backed by the Agent Memory System (AMS).
 
 ## Limitations
 
-- The backend runs as a local Python sidecar; a missing Python installation means
-  memory is silently unavailable for the session (the conversation still works).
+- The backend runs as a local Python sidecar. A missing Python installation or
+  a missing `jieba` / `sqlite-vec` / `PyYAML` package keeps memory off for the
+  session; the plugin checks at startup and shows the missing package names plus
+  a ready-to-run `pip install` command above the composer and in Settings →
+  Memory, while the conversation keeps working.
 - First-turn recall waits at most `search_timeout_seconds` (3 s by default), then
   continues without memories.
 - The graph is an entity co-occurrence view, not a knowledge graph: it has no
