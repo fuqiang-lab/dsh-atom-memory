@@ -44,6 +44,9 @@ test('sidecar configures, writes, drains and searches', { skip }, async () => {
     assert.equal(health.available, true);
     assert.equal(health.providers.embedding, 'hash');
     assert.equal(health.providers.side_llm, 'heuristic');
+    const live = await bridge.call('health', {});
+    assert.equal(live.available, true);
+    assert.equal(live.providers.side_llm, 'heuristic');
 
     const receipt = await bridge.call('add_fact', {
       texts: ['我对花生过敏'],

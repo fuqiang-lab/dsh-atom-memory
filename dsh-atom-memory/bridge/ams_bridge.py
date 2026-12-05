@@ -149,7 +149,9 @@ class Sidecar:
             self.error = f"{type(exc).__name__}: {exc}"
             raise BridgeError("backend_unavailable", self.error) from exc
 
-    def close(self) -> dict[str, Any]:
+    # `dispatch` invokes every method as `method(params)`, so the methods that
+    # use no parameters still have to declare one.
+    def close(self, _params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.ams is not None:
             try:
                 self.ams.close()
@@ -184,7 +186,7 @@ class Sidecar:
         except Exception:  # noqa: BLE001 - draining is best effort
             print("[ams_bridge] drain failed:\n" + traceback.format_exc(), file=sys.stderr)
 
-    def health(self) -> dict[str, Any]:
+    def health(self, _params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.ams is None:
             return {
                 "available": False,
