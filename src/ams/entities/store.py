@@ -1,0 +1,212 @@
+"""实体集合的存取（说明书 §4.2、§4.5.3、§4.5.4、§4.5.6）。
+
+两个硬约束在此落地：
+
+- **scope 过滤必须在 SQL 里**（§4.5.6）：``candidates`` 的 WHERE 只含 tenant/user 门控，
+  不做"先全量取回再在应用层筛掉"的实现。
+- **链接更新必须原子**（§4.5.4、§11 #1）：追加与 ``mention_count`` 自增同一条 UPDATE，
+  并顺带做三件事——去重（重复链接不重复计数）、容量上限判断（超限只打
+  ``truncated_pending`` 标记，淘汰交给维护任务，ADR-0001 B4）、更新时间戳。
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from ams.clock import utc_now_iso
+from ams.config import Config
+from ams.errors import SchemaValidationError
+from ams.scope import Scope
+from ams.storage.db import Database
+from ams.storage.vectors import cosine, decode, encode
+
+AppendOutcome = Literal["appended", "duplicate", "capacity", "missing"]
+
+_APPEND_SQL = """
+UPDATE entities
+   SET linked_memory_ids = json_insert(linked_memory_ids, '$[#]', ?1),
+       mention_count     = mention_count + 1,
+       updated_at        = ?2
+ WHERE id = ?3
+   AND NOT EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE json_each.value = ?1)
+   AND json_array_length(linked_memory_ids) < ?4
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class EntityRecord:
+    id: str
+    canonical_name: str
+    entity_type: str
+    tenant_id: str
+    user_scope: str
+    linked_memory_ids: tuple[str, ...]
+    mention_count: int
+    truncated: bool
+    truncated_pending: bool
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: Any) -> "EntityRecord":
+        return cls(
+            id=row["id"],
+            canonical_name=row["canonical_name"],
+            entity_type=row["entity_type"],
+            tenant_id=row["tenant_id"],
+            user_scope=row["user_scope"],
+            linked_memory_ids=tuple(json.loads(row["linked_memory_ids"] or "[]")),
+            mention_count=int(row["mention_count"]),
+            truncated=bool(row["truncated"]),
+            truncated_pending=bool(row["truncated_pending"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EntityCandidate:
+    """实体匹配候选：记录 + 与查询实体的余弦相似度。"""
+
+    entity: EntityRecord
+    similarity: float
+
+
+class EntityStore:
+    def __init__(self, db: Database, config: Config) -> None:
+        self.db = db
+        self.config = config
+
+    # ------------------------------------------------------------ 查询
+
+    def get(self, entity_id: str) -> EntityRecord | None:
+        row = self.db.query_one("SELECT * FROM entities WHERE id = ?", (entity_id,))
+        return None if row is None else EntityRecord.from_row(row)
+
+    def get_by_name(self, scope: Scope, canonical_name: str) -> EntityRecord | None:
+        clause, params = scope.entity_filter(self.config.entity_scope_level)
+        row = self.db.query_one(
+            f"SELECT * FROM entities WHERE {clause} AND canonical_name = ?",
+            (*params, canonical_name),
+        )
+        return None if row is None else EntityRecord.from_row(row)
+
+    def list_scoped(self, scope: Scope) -> list[EntityRecord]:
+        clause, params = scope.entity_filter(self.config.entity_scope_level)
+        rows = self.db.query(f"SELECT * FROM entities WHERE {clause} ORDER BY created_at, id", params)
+        return [EntityRecord.from_row(row) for row in rows]
+
+    def candidates(self, scope: Scope, vector: list[float], top_k: int | None = None) -> list[EntityCandidate]:
+        """scope 内向量相似度搜索，返回按相似度降序的 top-k（§4.5.3）。"""
+        limit = self.config.entity_match_top_k if top_k is None else top_k
+        clause, params = scope.entity_filter(self.config.entity_scope_level)
+        rows = self.db.query(
+            f"SELECT * FROM entities WHERE {clause} AND vector IS NOT NULL", params
+        )
+        scored = [
+            EntityCandidate(entity=EntityRecord.from_row(row), similarity=cosine(vector, decode(row["vector"])))
+            for row in rows
+        ]
+        scored.sort(key=lambda candidate: (-candidate.similarity, candidate.entity.created_at, candidate.entity.id))
+        return scored[:limit]
+
+    # ------------------------------------------------------------ 写入
+
+    def create(
+        self,
+        scope: Scope,
+        canonical_name: str,
+        entity_type: str,
+        vector: list[float],
+        memory_id: str,
+    ) -> EntityRecord:
+        now = utc_now_iso()
+        entity_id = f"ent_{_short_id()}"
+        self.db.write(
+            "INSERT INTO entities (id, canonical_name, entity_type, tenant_id, user_scope, "
+            "linked_memory_ids, mention_count, vector, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            (
+                entity_id,
+                canonical_name,
+                entity_type,
+                scope.tenant_id,
+                scope.entity_user_scope(self.config.entity_scope_level),
+                json.dumps([memory_id], ensure_ascii=False),
+                encode(vector),
+                now,
+                now,
+            ),
+        )
+        record = self.get(entity_id)
+        if record is None:  # 理论不可达：刚写入即消失说明有并发删除
+            raise SchemaValidationError("实体写入后不可读", entity_id=entity_id)
+        return record
+
+    def create_or_append(
+        self,
+        scope: Scope,
+        canonical_name: str,
+        entity_type: str,
+        vector: list[float],
+        memory_id: str,
+    ) -> tuple[EntityRecord, Literal["created", "appended", "duplicate", "capacity"]]:
+        """新建实体；唯一索引冲突（并发同建）时回退为追加链接（ADR-0001 I4）。"""
+        try:
+            return self.create(scope, canonical_name, entity_type, vector, memory_id), "created"
+        except SchemaValidationError:
+            existing = self.get_by_name(scope, canonical_name)
+            if existing is None:
+                raise
+            outcome = self.append_link(existing.id, memory_id)
+            refreshed = self.get(existing.id) or existing
+            return refreshed, ("appended" if outcome == "appended" else outcome)
+
+    def append_link(self, entity_id: str, memory_id: str) -> AppendOutcome:
+        """原子追加（同语句内去重、自增、限容），返回实际结果。"""
+        cap = self.config.entity_linked_memory_cap
+        changed = self.db.write(_APPEND_SQL, (memory_id, utc_now_iso(), entity_id, cap))
+        if changed:
+            return "appended"
+
+        record = self.get(entity_id)
+        if record is None:
+            return "missing"
+        if memory_id in record.linked_memory_ids:
+            return "duplicate"
+        # 唯一剩下的原因是容量已满：只打标记，淘汰由维护任务异步执行（组 B 裁决 B4）。
+        self.db.write(
+            "UPDATE entities SET truncated_pending = 1 WHERE id = ? AND truncated_pending = 0",
+            (entity_id,),
+        )
+        return "capacity"
+
+    def remove_link(self, entity_id: str, memory_id: str) -> bool:
+        """移除链接并同步 ``mention_count``（§4.5.4，记忆删除时调用）。"""
+        record = self.get(entity_id)
+        if record is None or memory_id not in record.linked_memory_ids:
+            return False
+
+        remaining = [item for item in record.linked_memory_ids if item != memory_id]
+        self.db.write(
+            "UPDATE entities SET linked_memory_ids = ?, mention_count = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(remaining, ensure_ascii=False), len(remaining), utc_now_iso(), entity_id),
+        )
+        return True
+
+    def entities_linking(self, scope: Scope, memory_id: str) -> list[EntityRecord]:
+        """找出链接了指定记忆的实体（记忆删除时的反向清理）。"""
+        clause, params = scope.entity_filter(self.config.entity_scope_level)
+        rows = self.db.query(
+            f"SELECT * FROM entities WHERE {clause} "
+            "AND EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE json_each.value = ?)",
+            (*params, memory_id),
+        )
+        return [EntityRecord.from_row(row) for row in rows]
+
+
+def _short_id() -> str:
+    return uuid.uuid4().hex[:12]
