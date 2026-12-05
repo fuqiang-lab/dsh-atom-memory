@@ -3,7 +3,9 @@
 指标口径：
 - **A 身份检索**：查询 = episode 原文，Top-5 是否含自身（校验向量/作用域/类型过滤管道）
 - **B 关键词检索**：查询向量取"某一条相关记忆的表述"，其余含该词的记忆靠 BM25 召回；
-  分别算纯语义与其他路融合的 Recall@5，比值即 §12.3 的"相对基线提升"
+  分别算纯语义与四路融合的 Recall@5。§12.3 的"相对基线 1.2 倍"在基线
+  ≥ 1/1.2 ≈ 0.833 时数学上不可达（召回率天花板 1.0），因此同时输出规模无关的
+  ``error_reduction``（误差下降比例）
 - **C 实体链接**：以库内实体名在摘要中的出现为 ground truth，算精确率/召回率
 """
 
@@ -94,15 +96,21 @@ def keyword_metrics(bench: Bench, top_n: int = TOP_N, limit: int = 80) -> dict:
     def ratio(numerator: float, denominator: float) -> float:
         return numerator / denominator if denominator else 0.0
 
+    sem = ratio(semantic_recall, used)
+    fus = ratio(fused_recall, used)
     return {
         "query_probes": used,
         "semantic_hit_rate_at_5": ratio(semantic_hits, used),
         "fused_hit_rate_at_5": ratio(fused_hits, used),
-        "semantic_recall_at_5": ratio(semantic_recall, used),
-        "fused_recall_at_5": ratio(fused_recall, used),
+        "semantic_recall_at_5": sem,
+        "fused_recall_at_5": fus,
         "semantic_mrr": ratio(semantic_mrr, used),
         "fused_mrr": ratio(fused_mrr, used),
-        "recall_ratio_vs_semantic": ratio(ratio(fused_recall, used), ratio(semantic_recall, used)),
+        "semantic_error_at_5": 1.0 - sem,
+        "fused_error_at_5": 1.0 - fus,
+        # 误差下降 = (基线误差 - 融合误差) / 基线误差；不召回率天花板影响
+        "error_reduction": ratio(fus - sem, 1.0 - sem),
+        "recall_ratio_vs_semantic": ratio(fus, sem),
         "mrr_ratio_vs_semantic": ratio(ratio(fused_mrr, used), ratio(semantic_mrr, used)),
     }
 

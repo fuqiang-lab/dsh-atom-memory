@@ -1,6 +1,6 @@
 """用真实记忆库样本做验收（§12.3 中依赖真实数据的三项）。
 
-样本：``tests/fixtures/real_memory_sample.json``（296 条 L2 摘要 + 200 个实体 + 原库 256 维向量），
+样本：``tests/fixtures/real_memory_sample.json``（407 条 L2 摘要 + 300 个实体 + 原库 256 维向量），
 由 ``python bench/extract_real_fixture.py`` 从 ``C:\\Users\\fuqia\\.dsh\\memory\\memory.db`` 只读导出。
 
 阈值取自说明书 §12.3：
@@ -50,8 +50,8 @@ def report(bench):
 def test_fixture_shape(bench):
     fixture = load_fixture()
     assert fixture["embedding_dim"] == 256
-    assert len(bench.episodes) >= 250 and len(bench.entities) >= 150
-    assert len({episode["project_id"] for episode in bench.episodes}) >= 10
+    assert len(bench.episodes) >= 400 and len(bench.entities) >= 250
+    assert len({episode["project_id"] for episode in bench.episodes}) >= 20
     for episode in bench.episodes[:5]:
         assert len(bench.embeddings.table[episode["summary"]]) == 256
 
@@ -71,8 +71,18 @@ def test_identity_retrieval_finds_itself(bench, report):
 # ------------------------------------------------------------------ B 检索相关性
 
 def test_fused_recall_beats_semantic_baseline(bench, report):
+    """§12.3 的 1.2 倍口径只在基线低于 1/1.2≈0.833 时可达（召回率天花板是 1.0）。
+
+    基线已经很高时退化为规模无关的误差下降，两个口径二选一，避免用不可达的门槛
+    假装达标、也避免放宽到没有约束。
+    """
     assert report["query_probes"] >= 60
-    assert report["fused_recall_at_5"] >= report["semantic_recall_at_5"] * RELEVANCE_RATIO_TARGET
+    baseline = report["semantic_recall_at_5"]
+    assert report["fused_recall_at_5"] >= baseline
+    if baseline * RELEVANCE_RATIO_TARGET <= 1.0:
+        assert report["fused_recall_at_5"] >= baseline * RELEVANCE_RATIO_TARGET
+    else:
+        assert report["error_reduction"] >= 0.5
 
 
 def test_fused_recall_is_absolute_good(bench, report):
@@ -82,7 +92,7 @@ def test_fused_recall_is_absolute_good(bench, report):
 # ------------------------------------------------------------------ C 实体链接
 
 def test_entity_link_precision_meets_target(bench, report):
-    assert report["entity_episodes"] >= 40
+    assert report["entity_episodes"] >= 80
     assert report["entity_precision"] >= ENTITY_PRECISION_TARGET
 
 
