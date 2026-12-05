@@ -38,6 +38,8 @@ test('sidecar configures, writes, drains and searches', { skip }, async () => {
       embedding: { endpoint: '', model: 'hash', dim: 256, api_key: '' },
       side_llm: { endpoint: '', model: '', api_key: '' },
       fallback_mode: 'heuristic',
+      // 单测不该联网下载模型：本地向量模型关掉，走哈希。
+      local_embedding: { mode: 'off' },
       tenant_id: 'test',
       user_id: 'user',
     });
@@ -100,6 +102,8 @@ test('host-extracted facts bypass side LLM extraction and survive a restart', { 
     // No endpoint: the Host extracts with the DSH model.
     side_llm: { endpoint: '', model: '', api_key: '', host: true },
     fallback_mode: 'heuristic',
+    // 单测不该联网下载模型：本地向量模型关掉，走哈希。
+    local_embedding: { mode: 'off' },
     tenant_id: 'test',
     user_id: 'user',
   };
@@ -152,6 +156,8 @@ test('bridge reports a missing python executable without crashing', { skip: !pyt
         embedding: { dim: 64 },
         side_llm: {},
         fallback_mode: 'heuristic',
+        // 单测不该联网下载模型：本地向量模型关掉，走哈希。
+        local_embedding: { mode: 'off' },
       }),
     );
   } finally {

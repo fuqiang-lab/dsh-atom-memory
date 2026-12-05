@@ -14,10 +14,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import urllib.error
 import urllib.request
 from typing import Any, Sequence
+
+from local_embeddings import (
+    DEFAULT_CACHE_DIR,
+    DEFAULT_MODEL_ID,
+    LocalModelStore,
+    LocalModelUnavailable,
+    LocalOnnxEmbeddings,
+    spec_for,
+)
 
 _WORD_RE = re.compile(r"[a-z0-9_]+", re.IGNORECASE)
 _GREETING_RE = re.compile(
@@ -256,14 +266,68 @@ def _extract_fact_lines(user_prompt: str) -> list[str]:
     return facts
 
 
+def _has_onnxruntime() -> bool:
+    """推理后端是否可用：由插件自管的 venv 提供，缺失时只影响本地模型。"""
+    import importlib.util  # noqa: PLC0415 - 只在装配时用一次
+
+    try:
+        return importlib.util.find_spec("onnxruntime") is not None
+    except (ImportError, ValueError):  # pragma: no cover - 环境相关
+        return False
+
+
+def _local_embedding_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    local = settings.get("local_embedding") or {}
+    mode = str(local.get("mode") or "auto").strip().lower()
+    if mode not in {"auto", "off", "required"}:
+        mode = "auto"
+    return {
+        "mode": mode,
+        "model": str(local.get("model") or DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID,
+        "dir": str(local.get("dir") or "").strip(),
+        "allow_download": bool(local.get("allow_download", True)),
+    }
+
+
+def _local_or_hash(settings: dict[str, Any], dim: int) -> tuple[Any, str, str]:
+    """已安装的本地模型 → 离线哈希。
+
+    返回 ``(embeddings, kind, detail)``：``detail`` 说明为什么没用本地模型，由健康
+    检查原样展示（"降级不静默"）。``required`` 模式下不可用是启动失败，而不是悄悄
+    换成哈希向量。
+    """
+    config = _local_embedding_settings(settings)
+    if config["mode"] == "off":
+        return HashEmbeddings(dim), "hash", "本地模型已关闭"
+    cache_dir = os.path.expanduser(config["dir"]) if config["dir"] else str(DEFAULT_CACHE_DIR)
+    try:
+        spec = spec_for(config["model"])
+        store = LocalModelStore(cache_dir, allow_download=config["allow_download"])
+        if not store.installed(spec):
+            raise LocalModelUnavailable(
+                f"本地模型 {spec.model_id} 未安装",
+                f"在设置页下载，或把权重放到 {store.directory(spec)}",
+            )
+        return LocalOnnxEmbeddings(spec, store.directory(spec), dim=dim), f"local:{spec.model_id}", ""
+    except LocalModelUnavailable as exc:
+        if config["mode"] == "required":
+            raise RuntimeError(f"local embedding required but unavailable: {exc}") from exc
+        return HashEmbeddings(dim), "hash", str(exc)
+
+
 def build_providers(settings: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
-    """Build ``(side_llm, embeddings, facts)`` from the sidecar settings."""
+    """Build ``(side_llm, embeddings, facts)`` from the sidecar settings.
+
+    向量模型的优先级：显式端点 → 已安装的本地模型 → 离线哈希。每次选择都写进
+    ``facts``，设置页与健康检查据此说明"用的是哪一个、为什么降级"。
+    """
     side = settings.get("side_llm") or {}
     embedding = settings.get("embedding") or {}
     fallback_mode = str(settings.get("fallback_mode") or "heuristic").lower()
 
     embedding_endpoint = str(embedding.get("endpoint") or "").strip()
     dim = int(embedding.get("dim") or 1024)
+    embedding_detail = ""
     if embedding_endpoint:
         embeddings: Any = OpenAIEmbeddings(
             embedding_endpoint,
@@ -273,8 +337,7 @@ def build_providers(settings: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]
         )
         embedding_kind = "openai"
     else:
-        embeddings = HashEmbeddings(dim)
-        embedding_kind = "hash"
+        embeddings, embedding_kind, embedding_detail = _local_or_hash(settings, dim)
 
     side_endpoint = str(side.get("endpoint") or "").strip()
     if side_endpoint:
@@ -296,6 +359,10 @@ def build_providers(settings: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]
 
     facts = {
         "embedding": embedding_kind,
+        "embedding_dim": dim,
+        "embedding_detail": embedding_detail,
+        "local_embedding": _local_embedding_settings(settings),
+        "onnxruntime": _has_onnxruntime(),
         "side_llm": side_llm_kind,
         "degraded": [
             label

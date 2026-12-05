@@ -30,6 +30,19 @@ const DEFAULTS = Object.freeze({
   ams_side_llm_api_key: '',
   ams_fallback_mode: 'heuristic',
   ams_backend_settings_path: '',
+  // 端点留空时使用的本地 ONNX 向量模型（可选，见 bridge/local_embeddings.py）
+  ams_local_embedding_mode: 'auto',
+  ams_local_embedding_model: 'bge-small-zh-v1.5',
+  ams_local_embedding_dir: '',
+  ams_local_embedding_download: true,
+  // 插件自管的 Python 环境：缺依赖时自动装进来，用户不需要手动 pip install
+  ams_python_venv: '~/.dsh/atom-memory/pyenv',
+  ams_auto_install_deps: true,
+  ams_model_prefetch: true,
+  // 插件自管的 Python 环境：缺依赖时自动装进来，用户不需要手动 pip install
+  ams_python_venv: '~/.dsh/atom-memory/pyenv',
+  ams_auto_install_deps: true,
+  ams_model_prefetch: true,
   tenant_id: 'dsh',
   user_id: 'local',
 
@@ -115,6 +128,23 @@ function resolvePath(base, value) {
 }
 
 /**
+ * Local embedding mode: `auto` uses an installed model, `off` never does, and
+ * `required` turns "not installed" into a startup failure instead of silently
+ * falling back to hash vectors.
+ * @param {unknown} value
+ * @returns {'auto' | 'off' | 'required'}
+ */
+function localMode(value) {
+  const mode = asString('ams_local_embedding_mode', value).toLowerCase() || 'auto';
+  if (mode !== 'auto' && mode !== 'off' && mode !== 'required') {
+    throw new ConfigError(
+      'dsh-atom-memory: ams_local_embedding_mode must be "auto", "off" or "required"',
+    );
+  }
+  return mode;
+}
+
+/**
  * @param {Record<string, unknown> | undefined} raw row config
  * @param {{ packageDir: string, cwd?: string }} context
  */
@@ -171,6 +201,27 @@ export function normalizeConfig(raw, context) {
     backendSettingsPath: expandSettingsPath(
       resolvePath(cwd, asString('ams_backend_settings_path', input.ams_backend_settings_path)),
     ),
+    // Optional local ONNX model, used only when no embedding endpoint is set.
+    localEmbedding: {
+      mode: localMode(input.ams_local_embedding_mode),
+      model: asString('ams_local_embedding_model', input.ams_local_embedding_model) || 'bge-small-zh-v1.5',
+      dir:
+        resolvePath(cwd, asString('ams_local_embedding_dir', input.ams_local_embedding_dir)) ||
+        resolve(homedir(), '.dsh', 'atom-memory', 'models'),
+      allowDownload: asBool('ams_local_embedding_download', input.ams_local_embedding_download),
+    },
+    // Plugin-managed Python environment (auto-created on first use).
+    pythonVenv: asString('ams_python_venv', input.ams_python_venv).trim()
+      ? resolvePath(cwd, asString('ams_python_venv', input.ams_python_venv))
+      : '',
+    autoInstallDeps: asBool('ams_auto_install_deps', input.ams_auto_install_deps),
+    modelPrefetch: asBool('ams_model_prefetch', input.ams_model_prefetch),
+    // Plugin-managed Python environment (auto-created on first use).
+    pythonVenv: asString('ams_python_venv', input.ams_python_venv).trim()
+      ? resolvePath(cwd, asString('ams_python_venv', input.ams_python_venv))
+      : '',
+    autoInstallDeps: asBool('ams_auto_install_deps', input.ams_auto_install_deps),
+    modelPrefetch: asBool('ams_model_prefetch', input.ams_model_prefetch),
     fallbackMode,
     tenantId: asString('tenant_id', input.tenant_id) || 'dsh',
     userId: asString('user_id', input.user_id) || 'local',

@@ -48,6 +48,39 @@ window.__ModuleLoader__.load({
       backendClearHint: '留空保存即清除该项覆盖，回落到插件配置。',
       backendPluginConfig: '插件配置：{value}',
       backendPluginConfigEmpty: '插件配置：未设置',
+      backendModelsFetch: '读取模型列表',
+      backendModelsFetching: '读取中…',
+      backendModelsPlaceholder: '从列表选择模型…',
+      backendModelsSelectLabel: '选择模型',
+      backendModelsLoaded: '已读取 {count} 个模型。',
+      backendModelsEmpty: '端点没有返回任何模型。',
+      backendModelsNeedEndpoint: '先填写端点，才能读取模型列表。',
+      backendModelsError: '读取模型列表失败：{message}',
+      backendLocalHeading: '本地向量模型',
+      backendLocalExplain: '端点留空时可用内置本地模型：完全离线、不需要 API Key，质量接近在线小模型。未安装时继续用本地哈希向量。需要 onnxruntime 才能推理：pip install onnxruntime。',
+      backendLocalInstalled: '已安装：{path}（模型 {dim} 维，许可证 {license}）',
+      backendLocalMissing: '未安装，缺少：{missing}',
+      backendLocalDownload: '下载模型',
+      backendLocalDownloading: '下载中…',
+      backendLocalDownloaded: '✓ 模型已下载并通过校验，重启后端后生效。',
+      backendLocalDownloadError: '下载失败：{message}',
+      backendLocalActive: '当前向量模型：{kind}',
+      backendLocalActiveWhy: '（{detail}）',
+      backendReembed: '重算全部向量',
+      backendReembedding: '重算中…',
+      backendReembedConfirm: '确认重算',
+      backendReembedConfirmHint: '将按当前向量模型重算全部记忆与实体的向量，记忆较多时可能持续几分钟；中途不要关闭页面。',
+      backendReembedDone: '✓ 已重算 {memories} 条记忆、{entities} 个实体的向量。',
+      backendReembedError: '重算失败：{message}',
+      backendDepsHeading: 'Python 运行环境',
+      backendDepsExplain: '插件自管一个 Python 环境（默认 ~/.dsh/atom-memory/pyenv），缺 jieba / sqlite-vec / PyYAML / onnxruntime 时自动安装，不需要手动 pip install；装好后可用「检查并安装依赖」修复。',
+      backendDepsReady: '就绪：{python}（{mode}）',
+      backendDepsNoOnnx: '；onnxruntime 未装，本地向量模型不可用',
+      backendDepsMissing: '缺少：{missing}',
+      backendDepsInstall: '检查并安装依赖',
+      backendDepsInstalling: '安装中…',
+      backendDepsDone: '✓ 依赖已就绪，后端已重启。',
+      backendDepsError: '安装失败：{message}',
       loading: '加载中…',
       save: '保存',
       saving: '保存中…',
@@ -218,6 +251,39 @@ window.__ModuleLoader__.load({
       backendClearHint: 'Save an empty value to clear that override and fall back to the plugin config.',
       backendPluginConfig: 'Plugin config: {value}',
       backendPluginConfigEmpty: 'Plugin config: not set',
+      backendModelsFetch: 'Load model list',
+      backendModelsFetching: 'Loading…',
+      backendModelsPlaceholder: 'Pick a model from the list…',
+      backendModelsSelectLabel: 'Pick a model',
+      backendModelsLoaded: 'Loaded {count} models.',
+      backendModelsEmpty: 'The endpoint returned no models.',
+      backendModelsNeedEndpoint: 'Fill in the endpoint first.',
+      backendModelsError: 'Could not load the model list: {message}',
+      backendLocalHeading: 'Local embedding model',
+      backendLocalExplain: 'With no endpoint set, a bundled local model can embed offline: no API key, quality close to a small hosted model. Without it, local hash vectors are used. Inference needs onnxruntime: pip install onnxruntime.',
+      backendLocalInstalled: 'Installed: {path} ({dim}-dim model, {license} license)',
+      backendLocalMissing: 'Not installed; missing: {missing}',
+      backendLocalDownload: 'Download model',
+      backendLocalDownloading: 'Downloading…',
+      backendLocalDownloaded: '✓ The model was downloaded and verified; restart the backend to use it.',
+      backendLocalDownloadError: 'Could not download: {message}',
+      backendLocalActive: 'Active embedding model: {kind}',
+      backendLocalActiveWhy: ' ({detail})',
+      backendReembed: 'Re-embed everything',
+      backendReembedding: 'Re-embedding…',
+      backendReembedConfirm: 'Confirm re-embed',
+      backendReembedConfirmHint: 'Every memory and entity vector will be recomputed with the active model. On a large store this can take minutes; keep this page open.',
+      backendReembedDone: '✓ Re-embedded {memories} memories and {entities} entities.',
+      backendReembedError: 'Could not re-embed: {message}',
+      backendDepsHeading: 'Python runtime',
+      backendDepsExplain: 'The plugin owns a Python environment (default ~/.dsh/atom-memory/pyenv) and installs jieba / sqlite-vec / PyYAML / onnxruntime automatically — no manual pip install. Use "Check and install" to repair it.',
+      backendDepsReady: 'Ready: {python} ({mode})',
+      backendDepsNoOnnx: '; onnxruntime is missing, so the local embedding model is unavailable',
+      backendDepsMissing: 'Missing: {missing}',
+      backendDepsInstall: 'Check and install',
+      backendDepsInstalling: 'Installing…',
+      backendDepsDone: '✓ Dependencies are ready; the backend restarted.',
+      backendDepsError: 'Could not install: {message}',
       loading: 'Loading…',
       save: 'Save',
       saving: 'Saving…',
@@ -725,6 +791,8 @@ window.__ModuleLoader__.load({
         padding: '4px 7px',
       },
     };
+
+    const EMPTY_MODEL_LIST = Object.freeze({ loading: false, models: [], error: '', note: '' });
 
     function buttonStyle(primary, disabled) {
       const base = primary ? S.primaryButton : S.button;
@@ -2197,6 +2265,75 @@ window.__ModuleLoader__.load({
         embedding_api_key: '',
       });
 
+      const [modelLists, setModelLists] = React.useState({
+        side_llm: EMPTY_MODEL_LIST,
+        embedding: EMPTY_MODEL_LIST,
+      });
+
+      const [deps, setDeps] = React.useState(null);
+      const [depsBusy, setDepsBusy] = React.useState(false);
+      const [depsNote, setDepsNote] = React.useState('');
+      const [depsError, setDepsError] = React.useState('');
+      const [localModel, setLocalModel] = React.useState(null);
+      const [localBusy, setLocalBusy] = React.useState(false);
+      const [localNote, setLocalNote] = React.useState('');
+      const [localError, setLocalError] = React.useState('');
+      const [reembedArmed, setReembedArmed] = React.useState(false);
+      const [reembedding, setReembedding] = React.useState(false);
+      const [reembedNote, setReembedNote] = React.useState('');
+
+      function patchModelList(target, patch) {
+        setModelLists(function (current) {
+          const next = Object.assign({}, current);
+          next[target] = Object.assign({}, EMPTY_MODEL_LIST, current[target], patch);
+          return next;
+        });
+      }
+
+      // Draft endpoint when the user typed one, else the endpoint in effect: an
+      // empty field falls back to the plugin config on save, so probing that is
+      // the same endpoint the backend will use.
+      function targetEndpoint(target) {
+        const typed = String(draft[target + '_endpoint'] || '').trim();
+        if (typed) return typed;
+        const effective = view && view[target] ? view[target].endpoint : '';
+        return String(effective || '').trim();
+      }
+
+      function loadModels(target) {
+        const endpoint = targetEndpoint(target);
+        if (!endpoint) {
+          patchModelList(target, { error: t('backendModelsNeedEndpoint'), models: [] });
+          return;
+        }
+        patchModelList(target, { loading: true, error: '', note: '', models: [] });
+        apiPost({
+          action: 'models_list',
+          target: target,
+          endpoint: endpoint,
+          api_key: draft[target + '_api_key'] || '',
+        })
+          .then(function (data) {
+            const models = Array.isArray(data.models) ? data.models.map(String) : [];
+            patchModelList(target, {
+              loading: false,
+              error: '',
+              models: models,
+              note: models.length
+                ? t('backendModelsLoaded', { count: models.length })
+                : t('backendModelsEmpty'),
+            });
+          })
+          .catch(function (error) {
+            patchModelList(target, {
+              loading: false,
+              error: t('backendModelsError', { message: errorMessage(error) }),
+              models: [],
+              note: '',
+            });
+          });
+      }
+
       function applyView(next) {
         setView(next);
         const saved = next && next.saved ? next.saved : {};
@@ -2230,6 +2367,18 @@ window.__ModuleLoader__.load({
           .finally(function () {
             if (alive) setLoading(false);
           });
+        // The local model status is informational: a sidecar that cannot report
+        // it must not block editing the endpoints.
+        apiGet({ action: 'deps' })
+          .then(function (data) {
+            if (alive) setDeps(data && data.deps ? data.deps : null);
+          })
+          .catch(function () {});
+        apiGet({ action: 'local_model' })
+          .then(function (data) {
+            if (alive) setLocalModel(data && data.local_model ? data.local_model : null);
+          })
+          .catch(function () {});
         return function () { alive = false; };
       }, []);
 
@@ -2239,6 +2388,14 @@ window.__ModuleLoader__.load({
           next[key] = value;
           return next;
         });
+        // A list read from the previous endpoint offers ids that endpoint does
+        // not serve; drop it instead of keeping a stale dropdown around.
+        const staleList = key.endsWith('_endpoint')
+          ? key.slice(0, -'_endpoint'.length)
+          : key.endsWith('_api_key')
+            ? key.slice(0, -'_api_key'.length)
+            : '';
+        if (staleList) patchModelList(staleList, EMPTY_MODEL_LIST);
         setNote('');
         setSaveError('');
       }
@@ -2256,6 +2413,71 @@ window.__ModuleLoader__.load({
             setSaveError(t('backendSaveError', { message: errorMessage(error) }));
           })
           .finally(function () { setSaving(false); });
+      }
+
+      function installPythonDeps() {
+        setDepsBusy(true);
+        setDepsError('');
+        setDepsNote('');
+        apiPost({ action: 'deps_install' })
+          .then(function (data) {
+            setDeps(data && data.deps ? data.deps : null);
+            setDepsNote(t('backendDepsDone'));
+          })
+          .catch(function (error) {
+            setDepsError(t('backendDepsError', { message: errorMessage(error) }));
+          })
+          .finally(function () { setDepsBusy(false); });
+      }
+
+      function depsLine() {
+        if (!deps) return '';
+        if (deps.ok) {
+          return t('backendDepsReady', {
+            python: deps.python || '—',
+            mode: deps.mode || '—',
+          }) + (deps.onnxruntime ? '' : t('backendDepsNoOnnx'));
+        }
+        const missing = Array.isArray(deps.missing) ? deps.missing : [];
+        return t('backendDepsMissing', { missing: missing.length ? missing.join(', ') : '—' });
+      }
+
+      function downloadLocalModel() {
+        setLocalBusy(true);
+        setLocalError('');
+        setLocalNote('');
+        apiPost({ action: 'local_model_download' })
+          .then(function (data) {
+            setLocalModel(data && data.local_model ? data.local_model : null);
+            setLocalNote(t('backendLocalDownloaded'));
+          })
+          .catch(function (error) {
+            setLocalError(t('backendLocalDownloadError', { message: errorMessage(error) }));
+          })
+          .finally(function () { setLocalBusy(false); });
+      }
+
+      function reembed() {
+        // Two-step: re-embedding touches every row, so the first click only warns.
+        if (!reembedArmed) {
+          setReembedArmed(true);
+          setReembedNote('');
+          return;
+        }
+        setReembedArmed(false);
+        setReembedding(true);
+        apiPost({ action: 'backend_reembed' })
+          .then(function (data) {
+            const report = (data && data.report) || {};
+            setReembedNote(t('backendReembedDone', {
+              memories: String(report.memories ?? 0),
+              entities: String(report.entities ?? 0),
+            }));
+          })
+          .catch(function (error) {
+            setReembedNote(t('backendReembedError', { message: errorMessage(error) }));
+          })
+          .finally(function () { setReembedding(false); });
       }
 
       function field(key, label, placeholder, extra) {
@@ -2283,6 +2505,53 @@ window.__ModuleLoader__.load({
           : String(value);
       }
 
+      function localModelLine() {
+        if (!localModel) return '';
+        if (localModel.installed) {
+          return t('backendLocalInstalled', {
+            path: localModel.path || '—',
+            dim: String(localModel.dim || ''),
+            license: localModel.license || '—',
+          });
+        }
+        const missing = Array.isArray(localModel.missing) ? localModel.missing : [];
+        return t('backendLocalMissing', { missing: missing.length ? missing.join(', ') : '—' });
+      }
+
+      function modelPicker(target) {
+        const list = modelLists[target] || EMPTY_MODEL_LIST;
+        const hasEndpoint = Boolean(targetEndpoint(target));
+        const models = Array.isArray(list.models) ? list.models : [];
+        const modelKey = target + '_model';
+        const current = String(draft[modelKey] || '');
+        const options = [h('option', { key: '__none', value: '' }, t('backendModelsPlaceholder'))].concat(
+          models.map(function (id) { return h('option', { key: id, value: id }, id); }),
+        );
+        return h('div', { style: S.stack },
+          h('div', { style: S.toolbar },
+            h('button', {
+              type: 'button',
+              style: buttonStyle(false, list.loading || !hasEndpoint),
+              disabled: list.loading || !hasEndpoint,
+              onClick: function () { loadModels(target); },
+            }, list.loading ? t('backendModelsFetching') : t('backendModelsFetch')),
+            models.length
+              ? h('select', {
+                value: models.indexOf(current) >= 0 ? current : '',
+                'aria-label': t('backendModelsSelectLabel'),
+                onChange: function (event) {
+                  if (event.target.value) update(modelKey, event.target.value);
+                },
+                style: S.select,
+              }, options)
+              : null,
+            !hasEndpoint ? h('span', { style: S.secondary }, t('backendModelsNeedEndpoint')) : null,
+          ),
+          list.note ? h('span', { style: S.secondary }, list.note) : null,
+          list.error ? h(Banner, { kind: 'error' }, list.error) : null,
+        );
+      }
+
       function modeLine() {
         if (!view) return '';
         if (view.mode === 'endpoint') {
@@ -2307,6 +2576,21 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: S.stack },
         h('p', { style: S.paragraph }, t('backendExplainer')),
+        h('div', { style: S.card },
+          h('h3', { style: S.subheading }, t('backendDepsHeading')),
+          h('span', { style: S.secondary }, t('backendDepsExplain')),
+          h('div', { style: S.toolbar },
+            h('button', {
+              type: 'button',
+              style: buttonStyle(false, depsBusy),
+              disabled: depsBusy,
+              onClick: installPythonDeps,
+            }, depsBusy ? t('backendDepsInstalling') : t('backendDepsInstall')),
+            h('span', { style: S.secondary }, depsLine()),
+          ),
+          depsNote ? h(Banner, { kind: 'info' }, depsNote) : null,
+          depsError ? h(Banner, { kind: 'error' }, depsError) : null,
+        ),
         h(Banner, { kind: view && view.mode === 'heuristic' ? 'warn' : 'info' }, modeLine()),
         h('div', { style: S.card },
           h('h3', { style: S.subheading }, t('backendExtractionHeading')),
@@ -2314,6 +2598,7 @@ window.__ModuleLoader__.load({
             hint: t('backendEndpointHint'),
           }),
           field('side_llm_model', t('backendModelLabel'), t('backendModelPlaceholder')),
+          modelPicker('side_llm'),
           field('side_llm_api_key', t('backendApiKeyLabel'), view && view.side_llm && view.side_llm.api_key_set
             ? t('backendApiKeySet')
             : '', { type: 'password' }),
@@ -2327,6 +2612,7 @@ window.__ModuleLoader__.load({
             hint: t('backendEndpointHint'),
           }),
           field('embedding_model', t('backendModelLabel'), 'text-embedding-3-small'),
+          modelPicker('embedding'),
           field('embedding_dim', t('backendDimensionLabel'), String(
             (view && view.embedding && view.embedding.dim) || 1024,
           ), { inputMode: 'numeric', hint: t('backendDimensionHint') }),
@@ -2336,10 +2622,34 @@ window.__ModuleLoader__.load({
           h('span', { style: S.secondary }, pluginValue('embedding_endpoint')
             ? t('backendPluginConfig', { value: pluginValue('embedding_endpoint') })
             : t('backendPluginConfigEmpty')),
+          h('div', { style: S.stack },
+            h('span', { style: S.label }, t('backendLocalHeading')),
+            h('span', { style: S.secondary }, t('backendLocalExplain')),
+            h('div', { style: S.toolbar },
+              h('button', {
+                type: 'button',
+                style: buttonStyle(false, localBusy),
+                disabled: localBusy,
+                onClick: downloadLocalModel,
+              }, localBusy ? t('backendLocalDownloading') : t('backendLocalDownload')),
+              h('span', { style: S.secondary }, localModelLine()),
+            ),
+            view && view.local_embedding && view.local_embedding.active
+              ? h('span', { style: S.secondary },
+                t('backendLocalActive', { kind: view.local_embedding.active })
+                  + (view.local_embedding.detail
+                    ? t('backendLocalActiveWhy', { detail: view.local_embedding.detail })
+                    : ''))
+              : null,
+            localNote ? h(Banner, { kind: 'info' }, localNote) : null,
+            localError ? h(Banner, { kind: 'error' }, localError) : null,
+          ),
         ),
         h('p', { style: S.secondary }, t('backendClearHint')),
         saveError ? h(Banner, { kind: 'error' }, saveError) : null,
         note ? h(Banner, { kind: 'info' }, note) : null,
+        reembedArmed ? h(Banner, { kind: 'warn' }, t('backendReembedConfirmHint')) : null,
+        reembedNote ? h(Banner, { kind: 'info' }, reembedNote) : null,
         h('div', { style: S.toolbar },
           h('button', {
             type: 'button',
@@ -2347,6 +2657,14 @@ window.__ModuleLoader__.load({
             disabled: saving,
             onClick: save,
           }, saving ? t('backendSaving') : t('backendSave')),
+          h('button', {
+            type: 'button',
+            style: buttonStyle(false, reembedding || saving),
+            disabled: reembedding || saving,
+            onClick: reembed,
+          }, reembedding
+            ? t('backendReembedding')
+            : (reembedArmed ? t('backendReembedConfirm') : t('backendReembed'))),
         ),
       );
     }

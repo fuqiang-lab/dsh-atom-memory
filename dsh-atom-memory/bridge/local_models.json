@@ -1,0 +1,25 @@
+{
+  "bge-small-zh-v1.5": {
+    "label": "BGE small 中文 v1.5",
+    "dim": 512,
+    "max_tokens": 512,
+    "pooling": "cls",
+    "normalize": true,
+    "license": "MIT",
+    "source": "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+    "files": [
+      {
+        "target": "model.onnx",
+        "url": "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/onnx/model.onnx",
+        "sha256": "",
+        "artifact": "model"
+      },
+      {
+        "target": "vocab.txt",
+        "url": "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt",
+        "sha256": "",
+        "artifact": "vocab"
+      }
+    ]
+  }
+}

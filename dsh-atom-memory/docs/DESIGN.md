@@ -125,6 +125,40 @@ AMS 公开接口。页面不使用 iframe、不读 SQLite、不维护第二份�
 `AmsBridge.restart()` 重启 sidecar 让新 provider 生效——模型端点与维度只在 configure
 时读取一次，改配置必须换进程。留空即清除该项覆盖，回落到插件行。
 
+**模型列表可读**：抽取/向量两张卡片的「端点」下方都有「读取模型列表」按钮，用当前
+草稿里的端点与 API Key 探一次 `GET {endpoint}/models`（动作 `models_list`），把返回的
+id 渲染成下拉框，选中即填入同一张卡片的模型输入框；手填仍然可用。探测跑在 Host 而不是
+sidecar：sidecar 只在 `configure` 时读一次 provider 设置，为列模型而重启后端不值得。
+请求体里的 API Key 留空时回落到当前生效的密钥（与"留空保存即保持"同义），响应只回
+id 列表，密钥永不下发浏览器。换端点或改 Key 会清掉上一次的下拉，避免选到该端点并不
+提供的 id。维度仍需手填：`/models` 不返回向量维度。
+
+**内置本地向量模型**：向量模型的优先级是 端点 → 已安装的本地模型 → 离线哈希
+（`bridge/providers.py` 的 `build_providers`）。本地实现 `bridge/local_embeddings.py`
+自带 WordPiece 分词（只读 `vocab.txt`，不引 `tokenizers`），推理才 `import
+onnxruntime`；权重按 `bridge/local_models.json` 下载到 `~/.dsh/atom-memory/models/`
+（登记了 `sha256` 就强校验，否则把首见摘要写进 `manifest.json` 作为 TOFU）。模型维度与
+AMS 的 `embedding_dim` 不一致时补零对齐——补零不改变余弦/内积/L2 距离，所以换模型不必
+改库。下载是页面上的显式动作（`local_model_download`）：`configure` 里不下载，避免写入
+路径被百兆权重拖住，也让内网部署能把文件直接放进 `local_embedding.dir`。
+
+**依赖自动安装**：`lib/deps.js` 负责"装插件即可用"。顺序是 探测 `import` → 在插件自管的
+venv（`ams_python_venv`，默认 `~/.dsh/atom-memory/pyenv`）里装
+`bridge/requirements.txt` → 单独装可选的 `bridge/requirements-local.txt`
+（onnxruntime，失败只降级本地模型）→ 重新探测。全部外部命令都是「命令 + 参数数组 +
+超时」，不拼 shell。解析出的解释器通过 `AmsBridge.setPython` 交给 sidecar；
+`ams_auto_install_deps=false` 时只探测不安装，缺什么交给设置页的
+`deps_install`（动作）→ `runtime.installDeps()` → `ensurePythonEnvironment(autoInstall=true)`。
+引导失败不阻塞后端启动：sidecar 自己报的 `missing_python_dependencies` 带着可执行的 pip
+命令，比在引导层抛更具体。设置页新增「Python 运行环境」卡片显示解释器 / mode /
+缺哪些模块，并提供「检查并安装依赖」。本地模型权重默认在首次 `configure` 前预取
+（`ams_model_prefetch`），预取失败只记日志并由 `providers.embedding_detail` 说明。
+
+**换模型后的迁移**：`backend_reembed` → sidecar `reembed_all` → `Ams.reembed_all`，
+按当前 provider 重算全部记忆与实体向量（`memories.attach_vector` /
+`entities.set_vector` 同步更新 BLOB 与 vec0 索引）。旧向量与新模型不可比，没有这一步
+检索会命中一堆无关记忆；已软删/已过期的行也一起重算，否则恢复后的相似度是错的。
+
 **抽取模型的两条路径**：配了 `ams_side_llm_endpoint` 时 AMS 自己用 HTTP 调旁路 LLM；
 留空时由 Host 用 DSH 当前默认模型（`ctx.agentDefaultModel` + `ctx.llm`）抽取，再把
 成品事实经 `add_facts` 写入 AMS（跳过 AMS 抽取，去重/编码/实体链接不变）。这样账号型

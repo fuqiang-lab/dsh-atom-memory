@@ -1,0 +1,306 @@
+"""本地 ONNX 嵌入模型：分词、池化、维度对齐、下载校验与 provider 接线。
+
+这些测试不需要 onnxruntime 或真实权重：推理入口注入一个 ``session``，下载入口注入
+一个 ``fetch``，被验证的是"主机侧如何处理每一种回答"，与真实后端隔离。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from pathlib import Path
+
+import pytest
+
+BRIDGE = Path(__file__).resolve().parents[1] / "dsh-atom-memory" / "bridge"
+if str(BRIDGE) not in sys.path:
+    sys.path.insert(0, str(BRIDGE))
+
+import local_embeddings as local  # noqa: E402
+import providers  # noqa: E402
+
+# 词表下标即 id：[PAD] [UNK] [CLS] [SEP] 的,记,忆,记忆,embed,##ding,##s
+VOCAB = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "的", "记", "忆", "记忆", "embed", "##ding", "##s"]
+
+
+def vocab_text() -> str:
+    return "\n".join(VOCAB) + "\n"
+
+
+def tokenizer() -> local.WordPieceTokenizer:
+    return local.WordPieceTokenizer({token: index for index, token in enumerate(VOCAB)})
+
+
+# --------------------------------------------------------------------------- #
+# 分词
+# --------------------------------------------------------------------------- #
+
+
+def test_basic_tokenizer_splits_cjk_per_char_and_keeps_words() -> None:
+    assert local.basic_tokenize("记忆 embedding!") == ["记", "忆", "embedding", "!"]
+    assert local.basic_tokenize("  Embedding  ") == ["embedding"]
+    # 全角标点与大小写都按 BERT 的 basic tokenizer 处理
+    assert local.basic_tokenize("A，B") == ["a", "，", "b"]
+
+
+def test_wordpiece_uses_continuation_pieces() -> None:
+    wp = tokenizer()
+    assert wp.token_ids("embedding") == [8, 9]
+    assert wp.token_ids("记忆") == [5, 6]
+    assert wp.token_ids("zzz") == [1]
+    assert wp.token_ids("a" * 101) == [1]
+
+
+def test_encode_wraps_with_cls_and_sep_and_truncates() -> None:
+    wp = tokenizer()
+    assert wp.encode("记忆") == [2, 5, 6, 3]
+    assert wp.encode("记忆的记忆", max_tokens=3) == [2, 5, 3]
+
+
+def test_encode_batch_right_pads_to_the_longest_text() -> None:
+    input_ids, masks = tokenizer().encode_batch(["记忆", "记"], max_tokens=8)
+    assert len(input_ids[0]) == len(input_ids[1]) == 4
+    assert masks == [[1, 1, 1, 1], [1, 1, 1, 0]]
+    input_ids, masks = tokenizer().encode_batch(["记忆的", "记"], max_tokens=8)
+    assert masks[0] == [1, 1, 1, 1, 1]
+    assert masks[1] == [1, 1, 1, 0, 0]
+    assert input_ids[1][-1] == 0
+
+
+# --------------------------------------------------------------------------- #
+# 池化 / 归一化 / 维度对齐
+# --------------------------------------------------------------------------- #
+
+
+def test_cls_and_mean_pooling() -> None:
+    hidden = [[3.0, 4.0, 0.0], [100.0, 100.0, 100.0]]
+    assert local.pool(hidden, mode="cls") == [3.0, 4.0, 0.0]
+    assert local.pool(hidden, mode="mean") == [51.5, 52.0, 50.0]
+
+
+def test_zero_padding_preserves_similarity_against_the_ams_dimension() -> None:
+    vector = local.l2_normalize([3.0, 4.0, 0.0])
+    padded = local.fit_dim(vector, 8)
+    assert padded[:3] == vector
+    assert padded[3:] == [0.0] * 5
+    # 余弦不变：补零不改变方向，所以既能写进 float32 BLOB + vec0，也不必改库。
+    other = local.l2_normalize([1.0, 0.0, 0.0])
+    assert pytest.approx(sum(a * b for a, b in zip(padded, local.fit_dim(other, 8))), rel=1e-9) == pytest.approx(
+        sum(a * b for a, b in zip(vector, other)), rel=1e-9
+    )
+
+
+def test_truncation_renormalizes() -> None:
+    truncated = local.fit_dim([1.0, 1.0, 0.0, 0.0], 2)
+    assert pytest.approx(truncated, rel=1e-9) == [0.7071067811865475, 0.7071067811865475]
+
+
+# --------------------------------------------------------------------------- #
+# 权重下载与校验
+# --------------------------------------------------------------------------- #
+
+
+def spec(tmp_path: Path, *, model_sha: str = "") -> local.LocalModelSpec:
+    return local.LocalModelSpec(
+        model_id="tiny",
+        dim=3,
+        max_tokens=8,
+        pooling="cls",
+        normalize=True,
+        license="MIT",
+        source="https://example.test/tiny",
+        files=(
+            local.LocalFile("model.onnx", "https://example.test/model.onnx", model_sha, "model"),
+            local.LocalFile("vocab.txt", "https://example.test/vocab.txt", "", "vocab"),
+        ),
+    )
+
+
+def test_download_writes_files_and_records_first_seen_digests(tmp_path: Path) -> None:
+    payloads = {
+        "https://example.test/model.onnx": b"weights",
+        "https://example.test/vocab.txt": vocab_text().encode("utf-8"),
+    }
+    calls: list[str] = []
+
+    def fetch(url: str, _timeout: float) -> bytes:
+        calls.append(url)
+        return payloads[url]
+
+    store = local.LocalModelStore(tmp_path, fetch=fetch)
+    target = spec(tmp_path)
+    assert store.installed(target) is False
+    directory = store.ensure(target)
+    assert sorted(p.name for p in directory.iterdir()) == ["manifest.json", "model.onnx", "vocab.txt"]
+    assert store.installed(target) is True
+
+    manifest = __import__("json").loads((directory / "manifest.json").read_text("utf-8"))
+    assert manifest["model.onnx"]["sha256"] == hashlib.sha256(b"weights").hexdigest()
+
+    # 第二次不再下载，但仍按已记录的摘要校验。
+    before = len(calls)
+    store.ensure(target)
+    assert len(calls) == before
+
+
+def test_pinned_digest_mismatch_is_refused_before_the_file_lands(tmp_path: Path) -> None:
+    store = local.LocalModelStore(tmp_path, fetch=lambda url, _timeout: b"tampered")
+    target = spec(tmp_path, model_sha="0" * 64)
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        store.ensure(target)
+    assert "校验失败" in str(excinfo.value)
+    assert not (tmp_path / "tiny" / "model.onnx").exists()
+
+
+def test_disabled_download_reports_the_directory_to_fill(tmp_path: Path) -> None:
+    store = local.LocalModelStore(tmp_path, allow_download=False)
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        store.ensure(spec(tmp_path))
+    assert "已禁用下载" in excinfo.value.detail
+    assert (tmp_path / "tiny").is_dir() is False
+
+
+def test_a_corrupted_file_is_refetched(tmp_path: Path) -> None:
+    payloads = {
+        "https://example.test/model.onnx": b"weights",
+        "https://example.test/vocab.txt": vocab_text().encode("utf-8"),
+    }
+    calls: list[str] = []
+
+    def fetch(url: str, _timeout: float) -> bytes:
+        calls.append(url)
+        return payloads[url]
+
+    store = local.LocalModelStore(tmp_path, fetch=fetch)
+    target = spec(tmp_path)
+    store.ensure(target)
+    (tmp_path / "tiny" / "model.onnx").write_bytes(b"truncated")
+    assert store.installed(target) is False
+    assert store.status(target)["missing"] == ["model.onnx"]
+    store.ensure(target)
+    assert store.installed(target) is True
+    assert calls.count("https://example.test/model.onnx") == 2
+
+
+# --------------------------------------------------------------------------- #
+# provider
+# --------------------------------------------------------------------------- #
+
+
+def installed_embeddings(tmp_path: Path, session, *, dim: int = 5, pooling: str = "cls", normalize: bool = True):
+    (tmp_path / "vocab.txt").write_text(vocab_text(), encoding="utf-8")
+    (tmp_path / "model.onnx").write_bytes(b"stub")
+    target = local.LocalModelSpec(
+        model_id="tiny",
+        dim=3,
+        max_tokens=8,
+        pooling=pooling,
+        normalize=normalize,
+        license="MIT",
+        source="",
+        files=(
+            local.LocalFile("model.onnx", "https://example.test/model.onnx", "", "model"),
+            local.LocalFile("vocab.txt", "https://example.test/vocab.txt", "", "vocab"),
+        ),
+    )
+    return local.LocalOnnxEmbeddings(target, tmp_path, dim=dim, session=session)
+
+
+def test_provider_pools_cls_normalizes_and_pads_to_the_ams_dimension(tmp_path: Path) -> None:
+    seen = {}
+
+    def session(input_ids, attention_mask):
+        seen["ids"] = input_ids
+        return [[[3.0, 4.0, 0.0], [100.0, 100.0, 100.0]]]
+
+    embeddings = installed_embeddings(tmp_path, session, dim=5)
+    vectors = embeddings.embed(["记忆"])
+    assert seen["ids"] == [[2, 5, 6, 3]]
+    assert pytest.approx(vectors[0], rel=1e-9) == [0.6, 0.8, 0.0, 0.0, 0.0]
+    assert embeddings.describe()["kind"] == "local:tiny"
+
+
+def test_provider_honours_mean_pooling_and_prepooled_exports(tmp_path: Path) -> None:
+    mean = installed_embeddings(tmp_path, lambda ids, masks: [[[1.0, 1.0, 0.0], [3.0, 3.0, 0.0]]], dim=3, pooling="mean")
+    assert pytest.approx(mean.embed(["记忆"])[0], rel=1e-9) == [0.7071067811865475, 0.7071067811865475, 0.0]
+
+    prepooled = installed_embeddings(tmp_path, lambda ids, masks: [[0.0, 5.0, 0.0]], dim=3)
+    assert pytest.approx(prepooled.embed(["记忆"])[0], rel=1e-9) == [0.0, 1.0, 0.0]
+
+
+def test_provider_keeps_raw_values_when_normalization_is_off(tmp_path: Path) -> None:
+    embeddings = installed_embeddings(tmp_path, lambda ids, masks: [[[2.0, 0.0, 0.0]]], dim=4, normalize=False)
+    assert embeddings.embed(["记忆"])[0] == [2.0, 0.0, 0.0, 0.0]
+
+
+# --------------------------------------------------------------------------- #
+# build_providers 接线
+# --------------------------------------------------------------------------- #
+
+
+def installed_dir(tmp_path: Path) -> Path:
+    target = tmp_path / "bge-small-zh-v1.5"
+    target.mkdir(parents=True)
+    (target / "model.onnx").write_bytes(b"stub")
+    (target / "vocab.txt").write_text(vocab_text(), encoding="utf-8")
+    return tmp_path
+
+
+def test_endpoint_wins_over_a_local_model(tmp_path: Path) -> None:
+    _side, embeddings, facts = providers.build_providers(
+        {
+            "embedding": {"endpoint": "https://api.example.com/v1", "dim": 1024},
+            "local_embedding": {"dir": str(installed_dir(tmp_path))},
+        }
+    )
+    assert facts["embedding"] == "openai"
+    assert facts["degraded"] == ["side_llm"]
+    assert not isinstance(embeddings, local.LocalOnnxEmbeddings)
+
+
+def test_an_installed_local_model_becomes_the_default(tmp_path: Path) -> None:
+    _side, embeddings, facts = providers.build_providers(
+        {"embedding": {"dim": 1024}, "local_embedding": {"dir": str(installed_dir(tmp_path))}}
+    )
+    assert facts["embedding"] == "local:bge-small-zh-v1.5"
+    assert facts["embedding_dim"] == 1024
+    assert facts["embedding_detail"] == ""
+    assert "embedding" not in facts["degraded"]
+    assert embeddings.dim == 1024
+
+
+def test_a_missing_local_model_degrades_with_a_reason(tmp_path: Path) -> None:
+    _side, embeddings, facts = providers.build_providers(
+        {"embedding": {"dim": 1024}, "local_embedding": {"dir": str(tmp_path / "empty")}}
+    )
+    assert facts["embedding"] == "hash"
+    assert "未安装" in facts["embedding_detail"]
+    assert embeddings.dim == 1024
+
+
+def test_mode_off_skips_the_local_model_even_when_installed(tmp_path: Path) -> None:
+    _side, _embeddings, facts = providers.build_providers(
+        {
+            "embedding": {"dim": 1024},
+            "local_embedding": {"mode": "off", "dir": str(installed_dir(tmp_path))},
+        }
+    )
+    assert facts["embedding"] == "hash"
+    assert facts["embedding_detail"] == "本地模型已关闭"
+
+
+def test_required_mode_refuses_to_start_on_hash_vectors(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError) as excinfo:
+        providers.build_providers(
+            {
+                "embedding": {"dim": 1024},
+                "local_embedding": {"mode": "required", "dir": str(tmp_path / "empty")},
+            }
+        )
+    assert "local embedding required" in str(excinfo.value)
+
+
+def test_unknown_model_id_is_reported(tmp_path: Path) -> None:
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        local.spec_for("no-such-model")
+    assert "未知的本地模型" in str(excinfo.value)

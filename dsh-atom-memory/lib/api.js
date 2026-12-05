@@ -10,6 +10,7 @@
 import { Buffer } from 'node:buffer';
 
 import { BACKEND_KEYS } from './backend-settings.js';
+import { fetchModelList } from './model-list.js';
 
 const ROUTE_PATH = '/api/atom-memory';
 
@@ -81,6 +82,30 @@ export function createSettingsHandler({ runtime, config, logger }) {
       // 记忆后端（§13）: which model extracts, which model embeds, and what
       // the plugin row would provide if the page's overrides were cleared.
       return json({ ok: true, backend: await runtime.backendView() });
+    }
+
+    if (action === 'deps') {
+      // Python 运行环境：探测为主，不装东西（安装走 POST deps_install）。
+      try {
+        return json({ ok: true, deps: await runtime.depsStatus() });
+      } catch (error) {
+        return json({
+          ok: false,
+          error: { code: error.code ?? 'deps_probe_failed', message: error.message },
+        });
+      }
+    }
+
+    if (action === 'local_model') {
+      // 本地向量模型的安装状态：只探 sidecar，不读数据库。
+      try {
+        return json({ ok: true, local_model: await runtime.localModelStatus() });
+      } catch (error) {
+        return json({
+          ok: false,
+          error: { code: error.code ?? 'local_model_failed', message: error.message },
+        });
+      }
     }
 
     if (action === 'profile') {
@@ -230,6 +255,83 @@ export function createSettingsHandler({ runtime, config, logger }) {
         } catch (error) {
           return json(
             { ok: false, error: { code: error.code ?? 'save_failed', message: error.message } },
+            400,
+          );
+        }
+      }
+
+      case 'deps_install': {
+        // 显式安装：建插件自管 venv 并装依赖，装完重启 sidecar。
+        try {
+          const status = await runtime.installDeps();
+          return json({
+            ok: true,
+            deps: status,
+            note: status.ok ? 'Python 依赖已就绪，后端已重启。' : '依赖仍不完整，详见状态。',
+          });
+        } catch (error) {
+          return json(
+            { ok: false, error: { code: error.code ?? 'deps_install_failed', message: error.message }, deps: error.details ?? null },
+            400,
+          );
+        }
+      }
+
+      case 'local_model_download': {
+        // 显式下载：权重不随插件分发，首次使用联网一次；离线用户把文件放进
+        // local_embedding.dir 即可（下载被禁用时侧车会报出该目录）。
+        try {
+          const status = await runtime.downloadLocalModel();
+          return json({
+            ok: true,
+            local_model: status,
+            note: '本地模型已下载并通过校验，重启后端后生效。',
+          });
+        } catch (error) {
+          return json(
+            { ok: false, error: { code: error.code ?? 'download_failed', message: error.message } },
+            400,
+          );
+        }
+      }
+
+      case 'backend_reembed': {
+        // 换模型/改维度后的迁移：旧向量与新模型不可比，只能整体重算。
+        try {
+          const report = await runtime.reembedAll();
+          return json({
+            ok: true,
+            report,
+            note: '已按当前向量模型重算全部记忆与实体向量。',
+          });
+        } catch (error) {
+          return json(
+            { ok: false, error: { code: error.code ?? 'reembed_failed', message: error.message } },
+            400,
+          );
+        }
+      }
+
+      case 'models_list': {
+        // 读取模型列表：把草稿里的端点探一次 `GET /models`，让页面给下拉选项
+        // 而不是让人猜模型 id。端点与 API Key 都由 Host 保管，只有 id 列表回给
+        // 浏览器（§13 的既有口径：密钥不下发）。空 Key 时回落到当前生效的密钥，
+        // 等价于"留空保存即保持当前值"，所以换端点后点按钮不会莫名 401。
+        const target = body.target;
+        if (target !== 'embedding' && target !== 'side_llm') {
+          return json(
+            { ok: false, error: { code: 'bad_request', message: 'target 必须是 embedding 或 side_llm' } },
+            400,
+          );
+        }
+        const typedKey = String(body.api_key ?? '').trim();
+        const storedKey = target === 'side_llm' ? config.sideLlm.apiKey : config.embedding.apiKey;
+        try {
+          const result = await fetchModelList({ endpoint: body.endpoint, apiKey: typedKey || storedKey });
+          return json({ ok: true, target, ...result });
+        } catch (error) {
+          return json(
+            { ok: false, error: { code: error.code ?? 'model_list_failed', message: error.message } },
             400,
           );
         }

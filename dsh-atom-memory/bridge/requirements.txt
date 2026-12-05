@@ -1,0 +1,4 @@
+# sidecar 运行必需（`lib/deps.js` 会把它们装进插件自管的 venv）
+jieba>=0.42
+sqlite-vec>=0.1.9
+PyYAML>=6.0

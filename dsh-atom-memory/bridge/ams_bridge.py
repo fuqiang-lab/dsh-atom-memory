@@ -133,6 +133,10 @@ class Sidecar:
             else:
                 config = from_mapping(overrides)
 
+            local_settings = params.get("local_embedding") or {}
+            if bool(local_settings.get("prefetch", True)) and str(local_settings.get("mode") or "auto").lower() != "off":
+                self._prefetch_local_model(local_settings)
+
             from providers import build_providers  # sidecar-local module
 
             side_llm, embeddings, facts = build_providers(params)
@@ -148,6 +152,36 @@ class Sidecar:
         except Exception as exc:  # noqa: BLE001 - reported through the protocol
             self.error = f"{type(exc).__name__}: {exc}"
             raise BridgeError("backend_unavailable", self.error) from exc
+
+    def _prefetch_local_model(self, local_settings: dict[str, Any]) -> None:
+        """首次启动就把本地向量权重拉下来，省掉用户"第一次写入才等下载"。
+
+        失败只写 stderr：``build_providers`` 会据清单是否就绪决定用本地模型还是
+        退回哈希，并把原因写进 ``providers.embedding_detail``。
+        """
+        from local_embeddings import (  # noqa: PLC0415 - sidecar 本地模块
+            DEFAULT_CACHE_DIR,
+            DEFAULT_MODEL_ID,
+            LocalModelStore,
+            spec_for,
+        )
+
+        model_id = str(local_settings.get("model") or DEFAULT_MODEL_ID)
+        cache_dir = str(local_settings.get("dir") or "") or str(DEFAULT_CACHE_DIR)
+        allow_download = bool(local_settings.get("allow_download", True))
+        try:
+            spec = spec_for(model_id)
+            store = LocalModelStore(cache_dir, allow_download=allow_download, timeout_s=30.0)
+            if store.installed(spec):
+                return
+            print(
+                f"[ams_bridge] 下载本地向量模型 {model_id} 到 {store.directory(spec)}",
+                file=sys.stderr,
+            )
+            store.ensure(spec)
+            print(f"[ams_bridge] 本地向量模型已就绪：{model_id}", file=sys.stderr)
+        except Exception:  # noqa: BLE001 - 预取失败不影响后端启动
+            print("[ams_bridge] 本地向量模型预取失败：\n" + traceback.format_exc(), file=sys.stderr)
 
     # `dispatch` invokes every method as `method(params)`, so the methods that
     # use no parameters still have to declare one.
@@ -498,6 +532,56 @@ class Sidecar:
         ams = self.require_ams()
         return {"queue": dict(ams.queue_depth())}
 
+    # -- 向量模型迁移与本地模型 ---------------------------------------------
+    #
+    # 换 embedding 模型/维度后旧向量不可比，``reembed_all`` 是插件说明书 §13 的
+    # 迁移入口。本地模型的下载/状态查询不依赖 AMS，因此不走 ``require_ams``。
+
+    def _local_embedding_settings(self) -> dict[str, Any]:
+        from local_embeddings import DEFAULT_CACHE_DIR, DEFAULT_MODEL_ID  # noqa: PLC0415
+
+        local = self.settings.get("local_embedding") or {}
+        return {
+            "model": str(local.get("model") or DEFAULT_MODEL_ID),
+            "dir": str(local.get("dir") or "") or str(DEFAULT_CACHE_DIR),
+            "allow_download": bool(local.get("allow_download", True)),
+        }
+
+    def local_model_status(self, _params: dict[str, Any] | None = None) -> dict[str, Any]:
+        from local_embeddings import local_model_status  # noqa: PLC0415 - sidecar 本地模块
+
+        settings = self._local_embedding_settings()
+        return local_model_status(
+            model_id=str(settings["model"]),
+            cache_dir=str(settings["dir"]),
+            allow_download=bool(settings["allow_download"]),
+        )
+
+    def local_model_download(self, params: dict[str, Any]) -> dict[str, Any]:
+        from local_embeddings import LocalModelStore, spec_for  # noqa: PLC0415
+
+        settings = self._local_embedding_settings()
+        model_id = str(params.get("model") or settings["model"])
+        spec = spec_for(model_id)
+        store = LocalModelStore(
+            str(settings["dir"]),
+            allow_download=bool(params.get("allow_download", settings["allow_download"])),
+        )
+        store.ensure(spec)
+        return store.status(spec)
+
+    def reembed_all(self, _params: dict[str, Any] | None = None) -> dict[str, Any]:
+        ams = self.require_ams()
+        method = getattr(ams, "reembed_all", None)
+        if method is None:
+            raise BridgeError("unsupported", "AMS 尚未提供 reembed_all")
+        result = method()
+        return {
+            "memories": int(result.get("memories", 0)),
+            "entities": int(result.get("entities", 0)),
+            "providers": self.provider_facts,
+        }
+
 
 METHODS = {
     "configure": "configure",
@@ -517,6 +601,9 @@ METHODS = {
     "import_snapshot": "import_snapshot",
     "drain": "drain",
     "queue": "queue",
+    "local_model_status": "local_model_status",
+    "local_model_download": "local_model_download",
+    "reembed_all": "reembed_all",
     "ping": None,
 }
 

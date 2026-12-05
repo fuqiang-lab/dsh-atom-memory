@@ -22,7 +22,7 @@ from typing import Any, Iterable
 
 from ams.clock import utc_now
 from ams.config import Config
-from ams.embeddings import EmbeddingProvider, embed_one, entity_text
+from ams.embeddings import EmbeddingProvider, embed_one, embed_texts, entity_text, memory_text
 from ams.entities.linker import EntityLinker
 from ams.entities.store import EntityStore
 from ams.injection import InjectionBlock, build_injection, injected_memory_ids
@@ -415,6 +415,48 @@ class Ams:
             field="entity_vector",
         )
         return self.entities.set_vector(entity_id, vector)
+
+    def reembed_all(self, *, batch_size: int = 64) -> dict[str, int]:
+        """全库重算向量（换 embedding 模型 / 改维度后的迁移入口）。
+
+        与 ``reindex_entity`` 同一口径——同一 provider、同一编码文本、同一维度，
+        只是覆盖全部记忆与实体。写回走 ``memories.attach_vector`` /
+        ``entities.set_vector``，因此 float32 BLOB 与 vec0 索引同步更新，不需要再
+        单独 ``rebuild_vector_index``。
+
+        记忆包含已取代/已过期/已软删的行：它们仍在库里、也能被恢复，向量必须与
+        当前模型一致，否则恢复后的相似度是错的。返回各表重算条数。
+        """
+        size = max(1, int(batch_size))
+        memories = [
+            (str(row["id"]), str(row["data"]))
+            for row in self.db.query("SELECT id, data FROM memories ORDER BY created_at, id")
+        ]
+        entities = [
+            (str(row["id"]), str(row["canonical_name"]), str(row["entity_type"]))
+            for row in self.db.query("SELECT id, canonical_name, entity_type FROM entities ORDER BY id")
+        ]
+        for start in range(0, len(memories), size):
+            chunk = memories[start : start + size]
+            vectors = embed_texts(
+                self.embeddings,
+                [memory_text(text, self.config) for _, text in chunk],
+                self.config.embedding_dim,
+                field="memory_vector",
+            )
+            for (memory_id, _), vector in zip(chunk, vectors):
+                self.memories.attach_vector(memory_id, vector)
+        for start in range(0, len(entities), size):
+            chunk = entities[start : start + size]
+            vectors = embed_texts(
+                self.embeddings,
+                [entity_text(name, entity_type, self.config) for _, name, entity_type in chunk],
+                self.config.embedding_dim,
+                field="entity_vector",
+            )
+            for (entity_id, _, _), vector in zip(chunk, vectors):
+                self.entities.set_vector(entity_id, vector)
+        return {"memories": len(memories), "entities": len(entities)}
 
     # ------------------------------------------------------------ 记忆读取与异步
 

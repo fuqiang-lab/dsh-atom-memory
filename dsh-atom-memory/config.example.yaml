@@ -14,6 +14,17 @@ ams_embedding_endpoint: ""     # OpenAI 兼容 embeddings 端点，如 https://a
 ams_embedding_model: text-embedding-3-small
 ams_embedding_dim: 1024
 ams_embedding_api_key: ""
+# 端点留空时可改用内置本地 ONNX 向量模型：权重首次使用下载到 ams_local_embedding_dir，
+# 推理需要 `pip install onnxruntime`。auto：已安装就用；off：不用；required：未安装即启动失败。
+ams_local_embedding_mode: auto
+ams_local_embedding_model: bge-small-zh-v1.5
+ams_local_embedding_dir: ""          # 留空 = ~/.dsh/atom-memory/models
+ams_local_embedding_download: true   # false 时不联网，权重需自行放进上面的目录
+# 插件自管的 Python 环境：缺 jieba / sqlite-vec / PyYAML / onnxruntime 时自动装进这个 venv，
+# 用户不需要手动 pip install。留空 = 只用系统解释器，不自建 venv。
+ams_python_venv: "~/.dsh/atom-memory/pyenv"
+ams_auto_install_deps: true          # false：只探测不安装，交给设置页「检查并安装依赖」
+ams_model_prefetch: true             # 首次启动就把本地向量权重拉下来（需要联网一次）
 ams_side_llm_endpoint: ""      # OpenAI 兼容 chat/completions 端点；留空 = 用 DSH 默认模型抽取
 ams_backend_settings_path: ""  # 设置页「记忆后端」的持久化文件；留空 = ~/.dsh/atom-memory/backend.json
 ams_side_llm_model: ""

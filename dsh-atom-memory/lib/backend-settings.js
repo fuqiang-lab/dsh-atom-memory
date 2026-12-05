@@ -78,12 +78,14 @@ export function expandSettingsPath(path) {
 /**
  * Validate one endpoint: empty clears it, otherwise it must be an absolute
  * http(s) URL. The sidecar appends `/chat/completions` or `/embeddings`, so a
- * value carrying that path is rejected instead of silently doubling it.
+ * value carrying that path is rejected instead of silently doubling it. It is
+ * exported so the model-list probe (lib/model-list.js) accepts and rejects the
+ * same strings the page is allowed to save.
  * @param {string} key
  * @param {unknown} value
  * @returns {string}
  */
-function endpoint(key, value) {
+export function normalizeEndpoint(key, value) {
   const text = String(value ?? '').trim().replace(/\/+$/, '');
   if (!text) return '';
   let url;
@@ -132,10 +134,10 @@ export function normalizeBackendPatch(raw) {
   for (const key of Object.keys(raw)) {
     if (!BACKEND_KEYS.includes(key)) throw new BackendSettingsError(`未知设置项：${key}`);
   }
-  if (Object.hasOwn(raw, 'side_llm_endpoint')) patch.side_llm_endpoint = endpoint('side_llm_endpoint', raw.side_llm_endpoint);
+  if (Object.hasOwn(raw, 'side_llm_endpoint')) patch.side_llm_endpoint = normalizeEndpoint('side_llm_endpoint', raw.side_llm_endpoint);
   if (Object.hasOwn(raw, 'side_llm_model')) patch.side_llm_model = text('side_llm_model', raw.side_llm_model);
   if (Object.hasOwn(raw, 'side_llm_api_key')) patch.side_llm_api_key = text('side_llm_api_key', raw.side_llm_api_key, 4096);
-  if (Object.hasOwn(raw, 'embedding_endpoint')) patch.embedding_endpoint = endpoint('embedding_endpoint', raw.embedding_endpoint);
+  if (Object.hasOwn(raw, 'embedding_endpoint')) patch.embedding_endpoint = normalizeEndpoint('embedding_endpoint', raw.embedding_endpoint);
   if (Object.hasOwn(raw, 'embedding_model')) patch.embedding_model = text('embedding_model', raw.embedding_model);
   if (Object.hasOwn(raw, 'embedding_dim')) patch.embedding_dim = dimension(raw.embedding_dim);
   if (Object.hasOwn(raw, 'embedding_api_key')) patch.embedding_api_key = text('embedding_api_key', raw.embedding_api_key, 4096);

@@ -13,7 +13,10 @@ import {
   maskBackendSettings,
   saveBackendSettings,
 } from './backend-settings.js';
+import { join } from 'node:path';
+
 import { BridgeError } from './bridge.js';
+import { ensurePythonEnvironment } from './deps.js';
 import { conversationOf } from './dsh-model.js';
 import { normalizeConfig } from './config.js';
 
@@ -131,6 +134,11 @@ export class MemoryRuntime {
     this.backendProblem = null;
     this.lastDrainAt = 0;
     this.closed = false;
+    /** @type {null | object} dependency bootstrap result */
+    this.pythonStatus = null;
+    this.pythonPromise = null;
+    /** @type {Error | null} last bootstrap failure, surfaced by the settings page */
+    this.pythonError = null;
   }
 
   // -- backend ------------------------------------------------------------
@@ -154,6 +162,14 @@ export class MemoryRuntime {
         dim: this.config.embedding.dim,
         api_key: this.config.embedding.apiKey,
       },
+      local_embedding: {
+        mode: this.config.localEmbedding.mode,
+        model: this.config.localEmbedding.model,
+        dir: this.config.localEmbedding.dir,
+        allow_download: this.config.localEmbedding.allowDownload,
+        // 首次启动就把权重拉下来，免得用户以后第一次写入才等下载。
+        prefetch: this.config.modelPrefetch,
+      },
       side_llm: {
         endpoint: this.config.sideLlm.endpoint,
         model: this.config.sideLlm.model,
@@ -168,8 +184,85 @@ export class MemoryRuntime {
     };
   }
 
+  /**
+   * Options for the dependency bootstrap (shared by the lazy path and the button).
+   * @param {boolean} autoInstall
+   */
+  pythonOptions(autoInstall) {
+    return {
+      python: this.config.amsPython,
+      venvDir: this.config.pythonVenv,
+      autoInstall,
+      bridgeDir: join(this.config.packageDir, 'bridge'),
+      logger: this.logger,
+    };
+  }
+
+  /**
+   * Resolve the interpreter the sidecar runs on, installing dependencies into the
+   * plugin's own venv when they are missing.
+   *
+   * `ams_auto_install_deps=false` keeps the old behaviour: probe only, and let the
+   * settings page report what is missing.
+   * @returns {Promise<object>} dependency status
+   */
+  async ensurePython() {
+    if (this.pythonPromise) return this.pythonPromise;
+    this.bridge.setStartTimeoutMs?.(
+      this.config.modelPrefetch
+        ? Math.max(this.config.bridgeStartTimeoutMs, 900000)
+        : this.config.bridgeStartTimeoutMs,
+    );
+    this.pythonPromise = ensurePythonEnvironment(this.pythonOptions(this.config.autoInstallDeps))
+      .then(status => {
+        this.pythonStatus = status;
+        this.pythonError = null;
+        this.bridge.setPython?.(status.python);
+        if (status.installed.length) {
+          this.logger.info?.(`atom-memory: python environment ready (${status.mode}: ${status.python})`);
+        }
+        if (!status.ok) {
+          this.logger.warn?.(`atom-memory: ${status.detail || 'python dependencies are incomplete'}`);
+        }
+        return status;
+      })
+      .catch(error => {
+        // 引导失败不阻塞后端：sidecar 自己报出的 `missing_python_dependencies` 里带着
+        // 可执行的 pip 命令，比这里抛更具体；安装细节留给设置页的「安装依赖」。
+        this.pythonError = error;
+        this.pythonPromise = null;
+        this.logger.warn?.(`atom-memory: python dependency bootstrap failed: ${error.message}`);
+        return null;
+      });
+    return this.pythonPromise;
+  }
+
+  /** Dependency status for the settings page: probe only, never install. */
+  async depsStatus() {
+    const status = this.pythonStatus ?? (await ensurePythonEnvironment(this.pythonOptions(false)));
+    return { ...status, error: this.pythonError?.message ?? '' };
+  }
+
+  /** 显式安装/修复依赖，然后重启 sidecar 让它用上新环境。 */
+  async installDeps() {
+    this.pythonPromise = null;
+    this.pythonStatus = null;
+    const status = await ensurePythonEnvironment(this.pythonOptions(true));
+    this.pythonStatus = status;
+    this.pythonError = null;
+    this.bridge.setPython?.(status.python);
+    this.logger.info?.(`atom-memory: python environment ready (${status.mode}: ${status.python})`);
+    try {
+      await this.bridge.restart(this.bridgeSettings());
+    } catch (error) {
+      this.logger.warn?.(`atom-memory: sidecar restart after dependency install failed: ${error.message}`);
+    }
+    return status;
+  }
+
   async ensureBackend() {
     if (this.bridge.available) return this.bridge.health;
+    await this.ensurePython();
     try {
       const health = await this.bridge.configure(this.bridgeSettings());
       this.backendError = health?.available === false ? health.detail : null;
@@ -242,6 +335,14 @@ export class MemoryRuntime {
         dim: this.config.embedding.dim,
         api_key_set: Boolean(this.config.embedding.apiKey),
       },
+      local_embedding: {
+        mode: this.config.localEmbedding.mode,
+        model: this.config.localEmbedding.model,
+        dir: this.config.localEmbedding.dir,
+        // 健康检查里由 sidecar 报回：用的是哪个实现、为什么降级。
+        active: this.bridge.health?.providers?.embedding ?? null,
+        detail: this.bridge.health?.providers?.embedding_detail ?? '',
+      },
       saved: maskBackendSettings(saved),
       plugin_config: {
         side_llm_endpoint: String(row.ams_side_llm_endpoint ?? ''),
@@ -280,6 +381,30 @@ export class MemoryRuntime {
       this.logger.warn?.(`atom-memory: backend restart failed after a settings change: ${error.message}`);
     }
     return this.backendView();
+  }
+
+  /** 本地向量模型的安装状态（设置页显示"已安装 / 缺少哪些文件"）。 */
+  async localModelStatus() {
+    return this.bridge.call('local_model_status', {}, 20000);
+  }
+
+  /**
+   * 下载并校验本地模型权重。
+   *
+   * 下载是页面上的显式动作，不是 `configure` 的副作用：权重 ~100 MB，写入链路
+   * 不该被它拖住；内网/离线场景把文件放进 `localEmbedding.dir` 即可，不需要联网。
+   */
+  async downloadLocalModel() {
+    return this.bridge.call('local_model_download', {}, 900000);
+  }
+
+  /**
+   * 换向量模型或改维度后的全库重算（AMS `reembed_all`）。
+   * 旧模型产出的向量与新模型不可比，没有这一步就会检索出一堆无关记忆。
+   */
+  async reembedAll() {
+    await this.ensureBackend();
+    return this.bridge.call('reembed_all', {}, Math.max(this.config.bridgeRequestTimeoutMs, 900000));
   }
 
   // -- sessions -----------------------------------------------------------

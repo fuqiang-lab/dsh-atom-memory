@@ -52,6 +52,53 @@ ams_side_llm_api_key: sk-...
 以上两项也可以不改配置，直接在 **Settings → 记忆 → 记忆后端** 里填写：页面写入
 `~/.dsh/atom-memory/backend.json`，保存后自动重启 sidecar 生效，优先级高于插件行。
 
+### 2.1 不配端点：用内置本地向量模型
+
+`ams_embedding_endpoint` 留空时，sidecar 会尝试用**本地 ONNX 模型**（默认
+`bge-small-zh-v1.5`，512 维、MIT 许可），而不是直接退回哈希向量：
+
+```yaml
+ams_local_embedding_mode: auto       # auto | off | required
+ams_local_embedding_model: bge-small-zh-v1.5
+ams_local_embedding_dir: ""          # 留空 = ~/.dsh/atom-memory/models
+ams_local_embedding_download: true
+```
+
+- **推理依赖自动安装**：`onnxruntime` 由插件自己装（见 §2.2），用户不需要 `pip install`。
+  它确实装不上时（平台没有 wheel）`providers.embedding` 回落 `hash`，
+  `providers.embedding_detail` 写明原因，健康面板与设置页都会显示，不是静默降级。
+- **权重**：约 100 MB（`onnx/model.onnx` + `vocab.txt`），首次在设置页点「下载模型」
+  才下载，或把两个文件放进 `<dir>/bge-small-zh-v1.5/`（离线/内网安装就这么做）。
+- **校验**：`bridge/local_models.json` 里登记了 `sha256` 就强校验；留空时把首次下载
+  到的摘要记进 `<dir>/<model>/manifest.json`（TOFU），之后每次启动都按它校验。想固定
+  供应链，把 manifest 里的摘要回填到 `local_models.json`。
+- **维度不用改**：模型输出按 `ams_embedding_dim` 补零对齐（余弦与 L2 距离不变），所以
+  默认的 1024 维数据库可以继续用；设成 512 则省一半向量存储。
+- **切换要重算**：换模型或改维度后，到 设置 → 记忆 → 记忆后端 点「重算全部向量」
+  （AMS `reembed_all`），否则旧向量与新模型不可比。
+
+### 2.2 依赖自动安装（不需要手动 pip install）
+
+插件背后是 Python sidecar，它需要 jieba / sqlite-vec / PyYAML，本地向量模型还需要
+onnxruntime。这三步由插件自己做（`lib/deps.js`）：
+
+1. 用配置的解释器（`ams_python`）探一次 `import`，缺什么一目了然；
+2. 缺依赖时在**插件自管的 venv**（`ams_python_venv`，默认 `~/.dsh/atom-memory/pyenv`）
+   里按 `bridge/requirements.txt` 安装；`python -m venv` 不可用时退回
+   `python -m pip install --user`，两条路都不改用户已有环境；
+3. `onnxruntime` 走 `bridge/requirements-local.txt` 单独装，**失败只警告**：它缺失只影响
+   「内置本地模型」，不影响记忆后端本身。
+
+```yaml
+ams_python_venv: "~/.dsh/atom-memory/pyenv"   # 留空 = 只用系统解释器
+ams_auto_install_deps: true                  # false = 只探测，用设置页按钮安装
+```
+
+设置页 → 记忆 → 记忆后端 → 「Python 运行环境」显示当前解释器、缺什么，以及
+「检查并安装依赖」按钮（装完自动重启 sidecar）。首次安装需要联网一次，之后离线可用；
+内网/无网络环境可以把 `ams_auto_install_deps` 关掉，先在有网机器上装好并复制整个
+`ams_python_venv` 目录（或直接用端点配置向量模型，见 §2）。
+
 ## 3. 安装插件
 
 仓库根的 [`package.json`](../../package.json) 本身就是组合包：它声明 `dsh.bundle.patch`、把插件入口与语言资源转发到 `dsh-atom-memory/`，并把 AMS 源码放进 `src/`。因此安装仓库根会**连同记忆系统一起安装**，sidecar 会自动使用包内的 `src/`（无需 `pip install -e`）。

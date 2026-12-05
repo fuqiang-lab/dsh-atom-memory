@@ -282,3 +282,152 @@ test('tool definitions satisfy the DSH tool contract', () => {
     assert.ok(text.every(block => block.type === 'text' && typeof block.text === 'string'));
   }
 });
+
+test('dependency status and install are forwarded to the runtime', async () => {
+  const runtime = new FakeRuntime();
+  runtime.depsStatus = async () => ({
+    ok: true,
+    python: '/venv/bin/python',
+    mode: 'venv',
+    missing: [],
+    onnxruntime: true,
+    installed: [],
+  });
+  runtime.installDeps = async () => ({
+    ok: true,
+    python: '/venv/bin/python',
+    mode: 'venv',
+    missing: [],
+    onnxruntime: false,
+    installed: ['venv', 'requirements.txt'],
+    detail: 'onnxruntime 安装失败',
+  });
+  const { handler } = handlerWith(runtime);
+  const status = await (await handler(get('?action=deps'))).json();
+  assert.equal(status.ok, true);
+  assert.equal(status.deps.mode, 'venv');
+  const installed = await (await handler(post({ action: 'deps_install' }))).json();
+  assert.equal(installed.ok, true);
+  assert.deepEqual(installed.deps.installed, ['venv', 'requirements.txt']);
+  assert.equal(installed.deps.onnxruntime, false);
+});
+
+test('a failed dependency install keeps the pip log for the page', async () => {
+  const runtime = new FakeRuntime();
+  runtime.installDeps = async () => {
+    const error = new Error('安装 Python 依赖失败');
+    error.code = 'deps_install_failed';
+    error.details = { log: 'ERROR: Could not find a version that satisfies jieba' };
+    throw error;
+  };
+  const { handler } = handlerWith(runtime);
+  const response = await handler(post({ action: 'deps_install' }));
+  const body = await response.json();
+  assert.equal(response.status, 400);
+  assert.equal(body.error.code, 'deps_install_failed');
+  assert.match(body.deps.log, /Could not find a version/);
+});
+
+test('local model status and download are forwarded to the sidecar', async () => {
+  const runtime = new FakeRuntime();
+  runtime.localModelStatus = async () => ({
+    model_id: 'bge-small-zh-v1.5',
+    installed: false,
+    missing: ['model.onnx', 'vocab.txt'],
+    dim: 512,
+  });
+  runtime.downloadLocalModel = async () => ({ model_id: 'bge-small-zh-v1.5', installed: true, missing: [], dim: 512 });
+  const { handler } = handlerWith(runtime);
+  const status = await (await handler(get('?action=local_model'))).json();
+  assert.equal(status.ok, true);
+  assert.deepEqual(status.local_model.missing, ['model.onnx', 'vocab.txt']);
+  const downloaded = await (await handler(post({ action: 'local_model_download' }))).json();
+  assert.equal(downloaded.ok, true);
+  assert.equal(downloaded.local_model.installed, true);
+});
+
+test('a failed download surfaces the sidecar reason instead of a generic error', async () => {
+  const runtime = new FakeRuntime();
+  runtime.downloadLocalModel = async () => {
+    const error = new Error('本地模型文件 model.onnx 校验失败');
+    error.code = 'download_failed';
+    throw error;
+  };
+  const { handler } = handlerWith(runtime);
+  const response = await handler(post({ action: 'local_model_download' }));
+  const body = await response.json();
+  assert.equal(response.status, 400);
+  assert.equal(body.error.code, 'download_failed');
+  assert.match(body.error.message, /校验失败/);
+});
+
+test('backend_reembed reports how much was re-encoded', async () => {
+  const runtime = new FakeRuntime();
+  runtime.reembedAll = async () => ({
+    memories: 12,
+    entities: 3,
+    providers: { embedding: 'local:bge-small-zh-v1.5' },
+  });
+  const { handler } = handlerWith(runtime);
+  const body = await (await handler(post({ action: 'backend_reembed' }))).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.report.memories, 12);
+  assert.equal(body.report.providers.embedding, 'local:bge-small-zh-v1.5');
+});
+test('models_list probes the draft endpoint and keeps the key server-side', async () => {
+  // The saved key stands in for an empty draft field, exactly like saving does,
+  // so re-pointing the endpoint and pressing the button does not 401.
+  const keyedConfig = normalizeConfig(
+    { ams_lib_path: '/tmp/ams', ams_embedding_api_key: 'sk-config' },
+    { packageDir },
+  );
+  const handler = createSettingsHandler({
+    runtime: new FakeRuntime(),
+    config: keyedConfig,
+    logger: { error() {} },
+  });
+  const seen = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, init });
+    return {
+      status: 200,
+      ok: true,
+      json: async () => ({ data: [{ id: 'bge-m3' }, { id: 'text-embedding-v3' }] }),
+    };
+  };
+  try {
+    const body = await (
+      await handler(post({ action: 'models_list', target: 'embedding', endpoint: 'https://api.example.com/v1', api_key: '' }))
+    ).json();
+    assert.equal(body.ok, true);
+    assert.equal(body.target, 'embedding');
+    assert.deepEqual(body.models, ['bge-m3', 'text-embedding-v3']);
+    assert.equal(seen[0].url, 'https://api.example.com/v1/models');
+    assert.equal(seen[0].init.headers.authorization, 'Bearer sk-config');
+    assert.equal(JSON.stringify(body).includes('sk-config'), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('models_list refuses an unknown target and reports probe failures', async () => {
+  const { handler } = handlerWith();
+  const unsupported = await handler(
+    post({ action: 'models_list', target: 'both', endpoint: 'https://api.example.com/v1' }),
+  );
+  assert.equal(unsupported.status, 400);
+  assert.equal((await unsupported.json()).error.code, 'bad_request');
+
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({ status: 401, ok: false, json: async () => ({}) });
+  try {
+    const body = await (
+      await handler(post({ action: 'models_list', target: 'side_llm', endpoint: 'https://api.example.com/v1' }))
+    ).json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, 'unauthorized');
+  } finally {
+    globalThis.fetch = original;
+  }
+});

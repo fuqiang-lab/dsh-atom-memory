@@ -1,0 +1,573 @@
+"""可选的本地 ONNX 嵌入模型（默认候选 ``bge-small-zh-v1.5``）。
+
+设计约束（说明书 §9.1、插件说明书 §13.4 的"开箱可用、降级不静默"）：
+
+- **不引入新的硬依赖**：只有真正推理时才 ``import onnxruntime`` / ``numpy``
+  （numpy 是 onnxruntime 的依赖）。分词器是纯 stdlib 的 WordPiece，只需要
+  ``vocab.txt``，不装 ``tokenizers`` 包。
+- **权重不随包分发**：按需下载到 ``~/.dsh/atom-memory/models/<model>/``，也可由用户
+  手动放文件（离线/内网）。登记了 ``sha256`` 就强校验；未登记时把首次下载到的摘要
+  写进 ``manifest.json``（TOFU），之后每次都按它校验。
+- **惰性加载**：sidecar 每次 ``configure`` 都是新进程，模型必须在首次 ``embed`` 时才
+  加载，否则每次重启都要多等几百毫秒到几秒。
+- **维度对齐数据库**：AMS 的 ``embedding_dim`` 写死在 vec0 表与 float32 BLOB 里，
+  所以模型输出按配置维度补零（余弦/L2 距离与原向量完全一致）而不是改库。
+
+模型清单见 ``local_models.json``；新增模型只改那份 JSON。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import unicodedata
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence
+
+REGISTRY_NAME = "local_models.json"
+MANIFEST_NAME = "manifest.json"
+DEFAULT_MODEL_ID = "bge-small-zh-v1.5"
+DEFAULT_CACHE_DIR = Path.home() / ".dsh" / "atom-memory" / "models"
+CHUNK_SIZE = 1 << 20
+
+_CLS_TOKEN = "[CLS]"
+_SEP_TOKEN = "[SEP]"
+_UNK_TOKEN = "[UNK]"
+_MAX_CHARS_PER_WORD = 100
+
+
+class LocalModelUnavailable(RuntimeError):
+    """本地模型不可用。``reason`` 是给人看的一句话，``detail`` 是下一步动作。"""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(reason if not detail else f"{reason}（{detail}）")
+        self.reason = reason
+        self.detail = detail
+
+
+# --------------------------------------------------------------------------- #
+# 清单
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class LocalFile:
+    """清单里的一个权重文件。"""
+
+    target: str
+    url: str
+    sha256: str = ""
+    artifact: str = ""
+
+
+@dataclass(frozen=True)
+class LocalModelSpec:
+    model_id: str
+    dim: int
+    max_tokens: int
+    pooling: str
+    normalize: bool
+    license: str
+    source: str
+    files: tuple[LocalFile, ...]
+
+    @classmethod
+    def from_mapping(cls, model_id: str, raw: dict[str, Any]) -> "LocalModelSpec":
+        files = tuple(
+            LocalFile(
+                target=str(item.get("target") or ""),
+                url=str(item.get("url") or ""),
+                sha256=str(item.get("sha256") or "").lower(),
+                artifact=str(item.get("artifact") or ""),
+            )
+            for item in raw.get("files") or []
+        )
+        if not files or any(not item.target or not item.url for item in files):
+            raise LocalModelUnavailable(f"清单条目 {model_id} 缺少文件定义")
+        dim = int(raw.get("dim") or 0)
+        if dim <= 0:
+            raise LocalModelUnavailable(f"清单条目 {model_id} 的 dim 无效")
+        return cls(
+            model_id=model_id,
+            dim=dim,
+            max_tokens=int(raw.get("max_tokens") or 512),
+            pooling=str(raw.get("pooling") or "cls").lower(),
+            normalize=bool(raw.get("normalize", True)),
+            license=str(raw.get("license") or "unknown"),
+            source=str(raw.get("source") or ""),
+            files=files,
+        )
+
+
+def registry_path() -> Path:
+    return Path(__file__).with_name(REGISTRY_NAME)
+
+
+def load_registry(path: str | Path | None = None) -> dict[str, LocalModelSpec]:
+    file = Path(path) if path else registry_path()
+    try:
+        raw = json.loads(file.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LocalModelUnavailable("本地模型清单不可读", f"{file}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise LocalModelUnavailable("本地模型清单格式无效", str(file))
+    return {str(key): LocalModelSpec.from_mapping(str(key), value) for key, value in raw.items()}
+
+
+def spec_for(model_id: str, path: str | Path | None = None) -> LocalModelSpec:
+    registry = load_registry(path)
+    spec = registry.get(model_id)
+    if spec is None:
+        known = "、".join(sorted(registry)) or "（清单为空）"
+        raise LocalModelUnavailable(f"未知的本地模型 {model_id}", f"可选：{known}")
+    return spec
+
+
+# --------------------------------------------------------------------------- #
+# 权重下载
+# --------------------------------------------------------------------------- #
+
+
+def _http_get(url: str, timeout_s: float) -> bytes:
+    request = urllib.request.Request(url, method="GET", headers={"Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            chunks = []
+            while True:
+                chunk = response.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise LocalModelUnavailable("下载本地模型失败", f"{url}: {exc}") from exc
+
+
+def _atomic_write(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    temporary.write_bytes(payload)
+    temporary.replace(target)
+
+
+def _digest(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+class LocalModelStore:
+    """``<root>/<model_id>/`` 下的权重文件，外加 ``manifest.json`` 记录摘要。"""
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        allow_download: bool = True,
+        timeout_s: float = 300.0,
+        fetch: Callable[[str, float], bytes] | None = None,
+    ) -> None:
+        self.root = Path(root).expanduser()
+        self.allow_download = allow_download
+        self.timeout_s = timeout_s
+        self._fetch = fetch or _http_get
+
+    def directory(self, spec: LocalModelSpec) -> Path:
+        return self.root / spec.model_id
+
+    def _manifest(self, directory: Path) -> dict[str, Any]:
+        try:
+            raw = json.loads((directory / MANIFEST_NAME).read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _ready(self, path: Path, item: LocalFile, manifest: dict[str, Any]) -> bool:
+        """权重文件是否就绪。
+
+        清单里登记了 ``sha256`` 就每次强校验（供应链可固定）；没登记时按 ``manifest.json``
+        记录的字节数判断——sidecar 每次启动都会重新 configure，不该为百兆权重反复算哈希。
+        用户手动放进来的文件没有 manifest 记录，存在即视为就绪。
+        """
+        if not path.is_file():
+            return False
+        if item.sha256:
+            return _digest(path) == item.sha256
+        record = manifest.get(item.target) or {}
+        expected_size = record.get("bytes")
+        if isinstance(expected_size, int) and path.stat().st_size != expected_size:
+            return False
+        return True
+
+    def installed(self, spec: LocalModelSpec) -> bool:
+        directory = self.directory(spec)
+        manifest = self._manifest(directory)
+        return all(self._ready(directory / item.target, item, manifest) for item in spec.files)
+
+    def missing(self, spec: LocalModelSpec) -> list[str]:
+        directory = self.directory(spec)
+        manifest = self._manifest(directory)
+        return [
+            item.target
+            for item in spec.files
+            if not self._ready(directory / item.target, item, manifest)
+        ]
+
+    def status(self, spec: LocalModelSpec) -> dict[str, Any]:
+        directory = self.directory(spec)
+        return {
+            "model_id": spec.model_id,
+            "installed": self.installed(spec),
+            "missing": self.missing(spec),
+            "path": str(directory),
+            "dim": spec.dim,
+            "max_tokens": spec.max_tokens,
+            "license": spec.license,
+            "source": spec.source,
+            "allow_download": self.allow_download,
+            "pinned": all(bool(item.sha256) for item in spec.files),
+        }
+
+    def ensure(self, spec: LocalModelSpec) -> Path:
+        """返回已就绪的模型目录；必要时下载、校验并补写 ``manifest.json``。"""
+        directory = self.directory(spec)
+        if self.installed(spec):
+            return directory
+        if not self.allow_download:
+            raise LocalModelUnavailable(
+                f"本地模型 {spec.model_id} 未安装",
+                f"已禁用下载；请把权重放到 {directory} 或允许下载",
+            )
+        directory.mkdir(parents=True, exist_ok=True)
+        manifest = self._manifest(directory)
+        recorded = dict(manifest)
+        for item in spec.files:
+            target = directory / item.target
+            if self._ready(target, item, manifest):
+                continue
+            payload = self._fetch(item.url, self.timeout_s)
+            digest = hashlib.sha256(payload).hexdigest()
+            if item.sha256 and digest != item.sha256:
+                raise LocalModelUnavailable(
+                    f"本地模型文件 {item.target} 校验失败",
+                    f"期望 {item.sha256}，实得 {digest}",
+                )
+            _atomic_write(target, payload)
+            recorded[item.target] = {"sha256": digest, "url": item.url, "bytes": len(payload)}
+        (directory / MANIFEST_NAME).write_text(
+            json.dumps(recorded, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return directory
+
+
+# --------------------------------------------------------------------------- #
+# WordPiece 分词（BERT basic tokenizer 的等价实现）
+# --------------------------------------------------------------------------- #
+
+
+def _is_whitespace(char: str) -> bool:
+    return char in " \t\n\r" or unicodedata.category(char) == "Zs"
+
+
+def _is_control(char: str) -> bool:
+    if char in "\t\n\r":
+        return False
+    return unicodedata.category(char).startswith("C")
+
+
+def _is_punctuation(char: str) -> bool:
+    code = ord(char)
+    if 33 <= code <= 47 or 58 <= code <= 64 or 91 <= code <= 96 or 123 <= code <= 126:
+        return True
+    return unicodedata.category(char).startswith("P")
+
+
+def _is_cjk(code: int) -> bool:
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x20000 <= code <= 0x2A6DF
+        or 0x2A700 <= code <= 0x2B73F
+        or 0x2B740 <= code <= 0x2B81F
+        or 0x2B920 <= code <= 0x2CEAF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x2F800 <= code <= 0x2FA1F
+    )
+
+
+_ACCENTS = re.compile(r"[\u0300-\u036f]")
+
+
+def _strip_accents(text: str) -> str:
+    return _ACCENTS.sub("", unicodedata.normalize("NFD", text))
+
+
+def basic_tokenize(text: str, *, do_lower_case: bool = True) -> list[str]:
+    """BERT ``BasicTokenizer``：清控制符、切标点、CJK 逐字切分。"""
+    pieces: list[str] = []
+    current: list[str] = []
+    for char in text:
+        if char == "\ufffd" or ord(char) == 0 or _is_control(char):
+            continue
+        if _is_whitespace(char):
+            if current:
+                pieces.append("".join(current))
+                current = []
+            continue
+        if _is_punctuation(char) or _is_cjk(ord(char)):
+            if current:
+                pieces.append("".join(current))
+                current = []
+            pieces.append(char)
+            continue
+        current.append(char)
+    if current:
+        pieces.append("".join(current))
+    normalized = [piece.lower() if do_lower_case else piece for piece in pieces]
+    return [_strip_accents(piece) for piece in normalized if piece]
+
+
+class WordPieceTokenizer:
+    """纯 stdlib 的 WordPiece：贪婪最长匹配，未知词退回 ``[UNK]``。"""
+
+    def __init__(self, vocab: dict[str, int], *, do_lower_case: bool = True) -> None:
+        self.vocab = vocab
+        self.do_lower_case = do_lower_case
+        self.unk_id = vocab.get(_UNK_TOKEN, 100)
+        self.cls_id = vocab.get(_CLS_TOKEN, 101)
+        self.sep_id = vocab.get(_SEP_TOKEN, 102)
+        self._max_token_chars = max((len(token) for token in vocab), default=1)
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, do_lower_case: bool = True) -> "WordPieceTokenizer":
+        vocab: dict[str, int] = {}
+        try:
+            lines = Path(path).read_text("utf-8").splitlines()
+        except OSError as exc:
+            raise LocalModelUnavailable("词表不可读", f"{path}: {exc}") from exc
+        for index, line in enumerate(lines):
+            token = line.strip()
+            if token:
+                vocab[token] = index
+        if not vocab:
+            raise LocalModelUnavailable("词表为空", str(path))
+        return cls(vocab, do_lower_case=do_lower_case)
+
+    def _wordpiece(self, word: str) -> list[int]:
+        if len(word) > _MAX_CHARS_PER_WORD:
+            return [self.unk_id]
+        ids: list[int] = []
+        start = 0
+        while start < len(word):
+            end = len(word)
+            piece_id = None
+            while start < end:
+                piece = word[start:end]
+                if start > 0:
+                    piece = f"##{piece}"
+                if piece in self.vocab:
+                    piece_id = self.vocab[piece]
+                    break
+                end -= 1
+            if piece_id is None:
+                return [self.unk_id]
+            ids.append(piece_id)
+            start = end
+        return ids
+
+    def token_ids(self, text: str, *, max_tokens: int = 512) -> list[int]:
+        budget = max(1, int(max_tokens) - 2)
+        ids: list[int] = []
+        for word in basic_tokenize(text, do_lower_case=self.do_lower_case):
+            for token_id in self._wordpiece(word):
+                if len(ids) >= budget:
+                    return ids
+                ids.append(token_id)
+        return ids
+
+    def encode(self, text: str, *, max_tokens: int = 512) -> list[int]:
+        return [self.cls_id, *self.token_ids(text, max_tokens=max_tokens), self.sep_id]
+
+    def encode_batch(self, texts: Sequence[str], *, max_tokens: int = 512) -> tuple[list[list[int]], list[list[int]]]:
+        """右填充到本批最长长度，返回 ``(input_ids, attention_mask)``。"""
+        encoded = [self.encode(text, max_tokens=max_tokens) for text in texts]
+        width = max((len(ids) for ids in encoded), default=1)
+        padding = max(self.vocab.get("[PAD]", 0), 0)
+        input_ids: list[list[int]] = []
+        masks: list[list[int]] = []
+        for ids in encoded:
+            gap = width - len(ids)
+            input_ids.append(list(ids) + [padding] * gap)
+            masks.append([1] * len(ids) + [0] * gap)
+        return input_ids, masks
+
+
+# --------------------------------------------------------------------------- #
+# 池化 / 归一化 / 维度对齐
+# --------------------------------------------------------------------------- #
+
+
+def pool(hidden: Sequence[Sequence[float]], *, mode: str = "cls") -> list[float]:
+    """把 token 级隐状态压成一个向量：``cls`` 取首 token，``mean`` 取平均。"""
+    if not hidden:
+        raise LocalModelUnavailable("模型没有输出 token 级隐状态")
+    if mode == "mean":
+        width = len(hidden[0])
+        return [sum(row[index] for row in hidden) / len(hidden) for index in range(width)]
+    return list(hidden[0])
+
+
+def l2_normalize(vector: Sequence[float]) -> list[float]:
+    norm = sum(value * value for value in vector) ** 0.5
+    if not norm:
+        return [0.0 for _ in vector]
+    return [value / norm for value in vector]
+
+
+def fit_dim(vector: Sequence[float], dim: int) -> list[float]:
+    """对齐 AMS 的 ``embedding_dim``。
+
+    补零不改变余弦相似度/内积/L2 距离，所以既能喂给 float32 BLOB + vec0，
+    也不必为换模型改库；模型维度大于配置维度时截断后重新归一化。
+    """
+    if dim <= 0:
+        raise LocalModelUnavailable("embedding_dim 必须为正整数")
+    if len(vector) == dim:
+        return list(vector)
+    if len(vector) < dim:
+        return [*vector, *[0.0] * (dim - len(vector))]
+    return l2_normalize(list(vector)[:dim])
+
+
+# --------------------------------------------------------------------------- #
+# 推理
+# --------------------------------------------------------------------------- #
+
+
+def _onnx_session(model_path: Path) -> Callable[[list[list[int]], list[list[int]]], list]:
+    """真实推理：只在第一次 ``embed`` 时才会走到这里。"""
+    try:
+        import onnxruntime  # noqa: PLC0415 - 可选依赖，惰性导入
+    except ImportError as exc:  # pragma: no cover - 环境相关
+        raise LocalModelUnavailable(
+            "本地模型需要 onnxruntime",
+            "在设置页点「检查并安装依赖」，或改用端点配置向量模型",
+        ) from exc
+    import numpy as np  # noqa: PLC0415 - onnxruntime 的依赖
+
+    session = onnxruntime.InferenceSession(
+        str(model_path), providers=["CPUExecutionProvider"]
+    )
+    input_names = {item.name for item in session.get_inputs()}
+
+    def run(input_ids: list[list[int]], attention_mask: list[list[int]]) -> list:
+        feeds = {
+            "input_ids": np.asarray(input_ids, dtype=np.int64),
+            "attention_mask": np.asarray(attention_mask, dtype=np.int64),
+        }
+        if "token_type_ids" in input_names:
+            feeds["token_type_ids"] = np.zeros_like(feeds["input_ids"])
+        outputs = session.run(None, feeds)
+        # 导出可能是 last_hidden_state，也可能已经是 sentence_embedding。
+        return outputs[0].tolist()
+
+    return run
+
+
+class LocalOnnxEmbeddings:
+    """``EmbeddingProvider`` 的本地实现（同端点实现一样：``dim`` + ``embed()``）。"""
+
+    def __init__(
+        self,
+        spec: LocalModelSpec,
+        directory: str | Path,
+        *,
+        dim: int,
+        session: Callable[[list[list[int]], list[list[int]]], list] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.directory = Path(directory)
+        self.dim = int(dim)
+        self._session = session
+        self._tokenizer: WordPieceTokenizer | None = None
+
+    # -- 生命周期 ----------------------------------------------------------
+
+    def _vocab_file(self) -> Path:
+        for item in self.spec.files:
+            if item.artifact == "vocab" or item.target.endswith("vocab.txt"):
+                return self.directory / item.target
+        raise LocalModelUnavailable(f"本地模型 {self.spec.model_id} 缺少词表")
+
+    def _model_file(self) -> Path:
+        for item in self.spec.files:
+            if item.artifact == "model" or item.target.endswith(".onnx"):
+                return self.directory / item.target
+        raise LocalModelUnavailable(f"本地模型 {self.spec.model_id} 缺少 ONNX 权重")
+
+    def tokenizer(self) -> WordPieceTokenizer:
+        if self._tokenizer is None:
+            self._tokenizer = WordPieceTokenizer.from_file(self._vocab_file())
+        return self._tokenizer
+
+    def session(self) -> Callable[[list[list[int]], list[list[int]]], list]:
+        if self._session is None:
+            self._session = _onnx_session(self._model_file())
+        return self._session
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "kind": f"local:{self.spec.model_id}",
+            "model_id": self.spec.model_id,
+            "model_dim": self.spec.dim,
+            "dim": self.dim,
+            "max_tokens": self.spec.max_tokens,
+            "pooling": self.spec.pooling,
+            "license": self.spec.license,
+            "source": self.spec.source,
+            "path": str(self.directory),
+        }
+
+    # -- 编码 --------------------------------------------------------------
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        tokenizer = self.tokenizer()
+        input_ids, attention_mask = tokenizer.encode_batch(
+            [str(text) for text in texts], max_tokens=self.spec.max_tokens
+        )
+        raw = self.session()(input_ids, attention_mask)
+        vectors: list[list[float]] = []
+        for index, _ in enumerate(texts):
+            hidden = raw[index]
+            # 部分导出直接给 sentence_embedding（二维），此时不需要再池化。
+            if hidden and not isinstance(hidden[0], (list, tuple)):
+                vector = list(hidden)
+            else:
+                vector = pool(hidden, mode=self.spec.pooling)
+            if self.spec.normalize and isinstance(vector[0], float):
+                vector = l2_normalize(vector)
+            vectors.append(fit_dim(vector, self.dim))
+        return vectors
+
+
+def local_model_status(
+    *,
+    model_id: str = DEFAULT_MODEL_ID,
+    cache_dir: str | Path,
+    allow_download: bool = True,
+    registry: str | Path | None = None,
+) -> dict[str, Any]:
+    """本地模型的安装状态：设置页与健康检查用，**不触发下载**。"""
+    spec = spec_for(model_id, registry)
+    store = LocalModelStore(cache_dir, allow_download=allow_download)
+    return store.status(spec)

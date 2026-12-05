@@ -98,6 +98,10 @@ memory_add / 确定性规则 / 缓冲 flush
 | 搜索次数总是不够 | 调大 `search_max_per_session`，或让模型复用缓存查询 |
 | 记忆过多导致上下文压力 | 降低 `preinject_max_results`；清理过期/被取代记忆（设置页删除） |
 | 设置页操作无响应 | 看 Host 日志 `settings request failed`；确认 `/api/atom-memory` 返回体 |
+| 依赖装不上 / `deps_install_failed` | 设置页「Python 运行环境」里有 pip 日志尾部：常见是没网、平台没有 onnxruntime wheel（只影响本地模型）、或 `python -m venv` 缺 ensurepip（会退回 `--user`）。内网可关掉 `ams_auto_install_deps`，把 `ams_python_venv` 目录整体拷贝过来 |
+| 本地模型没用上（`providers.embedding = hash`） | 看 `providers.embedding_detail`：未安装 → 设置页点「下载模型」或把 `model.onnx`/`vocab.txt` 放进 `local_embedding.dir`；缺 onnxruntime → `pip install onnxruntime`；`mode: off` → 改回 `auto` |
+| 换向量模型后检索变差 | 点「重算全部向量」（`backend_reembed`）：旧模型产出的向量与新模型不可比，必须整体重算 |
+| 「读取模型列表」失败 | `HTTP 401/403` 是密钥问题（草稿里留空的 Key 会回落到已保存的 Key）；超时说明 Host 无法直连该端点；「端点返回的不是 JSON」或 `404` 说明该服务不提供 OpenAI 兼容的 `/models`，直接手填模型 id 即可 |
 
 ## 8. 重置
 

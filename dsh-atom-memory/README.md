@@ -35,7 +35,8 @@ sidecar 测试默认从 `../src` 找 AMS；也可设置 `AMS_LIB_PATH`，或
 源码放在同级 `src/`。所以在 DSH 的 Plugins → Add plugin 里选**仓库根**（或填 GitHub 地址
 `https://github.com/fuqiang-lab/dsh-atom-memory`），插件和记忆系统会一起装好，sidecar 自动
 使用包内 `src/`，无需 `pip install -e`；只装本目录时才需要 AMS 已可 `import` 或配置
-`ams_lib_path`。安装后 `cordis.patch.yml` 会插入 `dsh-atom-memory` 行；把
+`ams_lib_path`。运行期依赖（jieba / sqlite-vec / PyYAML / onnxruntime）由插件首次使用时
+自动装进 `~/.dsh/atom-memory/pyenv`，**不需要手动 pip install**。安装后 `cordis.patch.yml` 会插入 `dsh-atom-memory` 行；把
 `config.example.yaml` 中需要的字段合并到该行的 `config` 里。**需要新的会话**才能看到新注册
 的工具。
 
