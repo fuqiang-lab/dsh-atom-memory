@@ -35,6 +35,17 @@ ON CONFLICT (tenant_id, user_id, agent_id, project_id, data_hash) DO NOTHING
 """
 
 
+_INSERT_LESSON_SQL = """
+INSERT INTO memories (id, memory_type, data, data_hash, text_lemmatized,
+                      tenant_id, user_id, agent_id, project_id, attributed_to,
+                      lesson_kind, task_type, severity, outcome, tags_json,
+                      source_memory_ids, source_episode_ids,
+                      entity_link_status, vector, created_at)
+VALUES (?, 'lesson', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?, ?)
+ON CONFLICT (tenant_id, user_id, agent_id, project_id, data_hash) DO NOTHING
+"""
+
+
 def memory_hash(text: str) -> str:
     """写入去重用的文本 MD5（§4.1）。归一化只做空白折叠，不改写内容。"""
     normalized = " ".join(text.split())
@@ -174,6 +185,64 @@ class MemoryStore:
                 columns["agent_id"],
                 columns["project_id"],
                 attributed_to,
+                encode(vector),
+                utc_now_iso(),
+            ),
+        )
+        if not changed:
+            return None
+        vec_index.upsert_memory(self.db, new_id, columns["tenant_id"], vector)
+        return new_id
+
+    def insert_lesson(
+        self,
+        *,
+        scope: Scope,
+        text: str,
+        text_lemmatized: str,
+        data_hash: str,
+        vector: Sequence[float],
+        lesson_kind: str,
+        task_type: str,
+        severity: str,
+        outcome: str,
+        tags: Sequence[str] = (),
+        source_memory_ids: Sequence[str] = (),
+        attributed_to: str = "agent",
+        memory_id: str | None = None,
+    ) -> str | None:
+        """插入一条**全局**经验教训（§5.2：项目级教训落文件，不进 memories）。"""
+        if not scope.is_global:
+            raise SchemaValidationError(
+                "全局教训的 scope 不能带 project_id", project_id=scope.project_id
+            )
+        if attributed_to not in ATTRIBUTED_TO_VALUES:
+            raise SchemaValidationError(
+                "attributed_to 不在枚举内", value=attributed_to, allowed=list(ATTRIBUTED_TO_VALUES)
+            )
+        if len(vector) != self.config.embedding_dim:
+            raise SchemaValidationError(
+                "记忆向量维度不符", expected=self.config.embedding_dim, actual=len(vector)
+            )
+        columns = scope.columns()
+        new_id = memory_id or f"les_{uuid.uuid4().hex[:12]}"
+        changed = self.db.write(
+            _INSERT_LESSON_SQL,
+            (
+                new_id,
+                text,
+                data_hash,
+                text_lemmatized,
+                columns["tenant_id"],
+                columns["user_id"],
+                columns["agent_id"],
+                attributed_to,
+                lesson_kind,
+                task_type,
+                severity,
+                outcome,
+                json.dumps(list(tags), ensure_ascii=False),
+                json.dumps(list(source_memory_ids), ensure_ascii=False),
                 encode(vector),
                 utc_now_iso(),
             ),
