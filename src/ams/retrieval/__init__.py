@@ -1,15 +1,22 @@
 """检索与融合（说明书 §7）。"""
 
-from ams.retrieval import entity_path, semantic
+from ams.retrieval.bm25 import Bm25Index
 from ams.retrieval.fusion import path_weight, rrf_fuse
+from ams.retrieval.pipeline import MemoryHit, RuleHit, SearchResult, search
+from ams.retrieval.query_models import QuerySignals, extract_signals
 from ams.retrieval.types import FusedHit, PathName, RankedPath
 
 __all__ = [
+    "Bm25Index",
     "FusedHit",
+    "MemoryHit",
     "PathName",
+    "QuerySignals",
     "RankedPath",
-    "entity_path",
+    "RuleHit",
+    "SearchResult",
+    "extract_signals",
     "path_weight",
     "rrf_fuse",
-    "semantic",
+    "search",
 ]
