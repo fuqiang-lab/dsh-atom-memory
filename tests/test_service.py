@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 import pytest
 
+from ams.clock import utc_now
 from ams.config import Config
 from ams.errors import ApprovalNotFoundError, SchemaValidationError
 from ams.injection import as_messages, build_injection, injected_memory_ids
@@ -324,10 +326,25 @@ def test_configure_returns_new_instance_sharing_db(ams):
     assert ams.db.conn is not None  # 关闭 clone 不应断开共享连接
 
 
-def test_delete_memory_cleans_links(ams):
+def test_purge_memory_cleans_links(ams):
     memory_id = ams.add_fact("kubectl 排查故障", SCOPE).ids[0]
     assert ams.get_memory(memory_id) is not None
-    assert ams.delete_memory(memory_id) is True
+    assert ams.purge_memory(memory_id, SCOPE, confirm=True).ok is True
     assert ams.get_memory(memory_id) is None
     entity = ams.entities.list_scoped(SCOPE)[0]
     assert entity.linked_memory_ids == ()
+
+
+def test_drain_due_follows_configured_interval(config):
+    """宿主循环按 config.task_drain_interval_s 判断是否该驱动队列（库内无定时器）。"""
+    service = Ams(config, FakeLLM(), FakeEmbeddings())
+    try:
+        assert service.drain_due() is True  # 从未驱动过 → 立即到期
+
+        service.process_tasks()
+        assert service.drain_due() is False  # 刚驱动过 → 未到周期
+
+        later = utc_now() + timedelta(seconds=config.task_drain_interval_s + 1)
+        assert service.drain_due(now=later) is True
+    finally:
+        service.close()

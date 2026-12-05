@@ -77,12 +77,14 @@ class LessonWriter:
         task_context: TaskContext,
         scope: Scope,
         project_root: str | Path | None = None,
+        *,
+        source: str = "auto",
     ) -> LessonWriteResult:
         draft = extract_lesson(self.side_llm, task_context, self.config)
         level = decide_scope(draft, scope, project_root)
         if level == "project":
             return self._write_project(draft, scope, project_root)
-        return self._write_global(draft, scope)
+        return self._write_global(draft, scope, source)
 
     # ------------------------------------------------------------ 项目级
 
@@ -110,7 +112,7 @@ class LessonWriter:
 
     # ------------------------------------------------------------ 全局
 
-    def _write_global(self, draft: LessonDraft, scope: Scope) -> LessonWriteResult:
+    def _write_global(self, draft: LessonDraft, scope: Scope, source: str = "auto") -> LessonWriteResult:
         global_scope = Scope(
             tenant_id=scope.tenant_id, user_id=scope.user_id, agent_id=scope.agent_id
         )
@@ -140,6 +142,7 @@ class LessonWriter:
             severity=draft.severity,
             outcome=draft.outcome,
             tags=draft.tags,
+            source=source,
         )
         if memory_id is None:  # 并发写入抢先落库
             again = self.store.find_by_hash(global_scope, data_hash)

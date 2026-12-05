@@ -259,7 +259,7 @@ def test_deleting_memories_leaves_no_dangling_links(ams):
         store.append_link(entity.id, memory_id)
 
     for memory_id in ids:
-        assert ams.delete_memory(memory_id) is True
+        assert ams.purge_memory(memory_id, SCOPE, confirm=True).ok is True
 
     refreshed = store.get(entity.id)
     assert refreshed.linked_memory_ids == ()

@@ -18,6 +18,7 @@ from typing import Sequence
 from ams.config import Config
 from ams.embeddings import EmbeddingProvider, embed_one, memory_text
 from ams.retrieval.types import RankedPath
+from ams.retrieval.visibility import visible_filter
 from ams.scope import Scope
 from ams.storage import vec_index
 from ams.storage.db import Database
@@ -35,6 +36,9 @@ def search(
     scope: Scope,
     query: str,
     top_n: int | None = None,
+    *,
+    now: str | None = None,
+    include_forgotten: bool = False,
 ) -> RankedPath:
     limit = config.top_n_semantic if top_n is None else top_n
     if limit <= 0 or not query.strip():
@@ -43,25 +47,36 @@ def search(
     vector = embed_one(embeddings, memory_text(query, config), config.embedding_dim, field="query_vector")
 
     if vec_index.index_available(db) and vec_index.memory_index_size(db) > 0:
-        ids, scores = _search_index(db, scope, vector, limit)
+        ids, scores = _search_index(
+            db, scope, vector, limit, now=now, include_forgotten=include_forgotten
+        )
     else:
-        ids, scores = _search_scan(db, scope, vector, limit)
+        ids, scores = _search_scan(
+            db, scope, vector, limit, now=now, include_forgotten=include_forgotten
+        )
     return RankedPath(name="sem", ids=tuple(ids), scores=scores)
 
 
 def _search_index(
-    db: Database, scope: Scope, vector: Sequence[float], limit: int
+    db: Database,
+    scope: Scope,
+    vector: Sequence[float],
+    limit: int,
+    *,
+    now: str | None = None,
+    include_forgotten: bool = False,
 ) -> tuple[list[str], dict[str, float]]:
     neighbours = vec_index.knn_memories(db, scope.tenant_id, vector, limit * KNN_OVERSAMPLE)
     if not neighbours:
         return [], {}
     clause, params = scope.memory_filter()
+    visible, visible_params = visible_filter(now, include_forgotten=include_forgotten)
     placeholders = ", ".join("?" for _ in neighbours)
     type_placeholders = ", ".join("?" for _ in RETRIEVABLE_TYPES)
     rows = db.query(
         f"SELECT id FROM memories WHERE {clause} AND id IN ({placeholders}) "
-        f"AND memory_type IN ({type_placeholders})",
-        (*params, *(memory_id for memory_id, _ in neighbours), *RETRIEVABLE_TYPES),
+        f"AND memory_type IN ({type_placeholders}) AND {visible}",
+        (*params, *(memory_id for memory_id, _ in neighbours), *RETRIEVABLE_TYPES, *visible_params),
     )
     allowed = {row["id"] for row in rows}
     ids: list[str] = []
@@ -77,14 +92,21 @@ def _search_index(
 
 
 def _search_scan(
-    db: Database, scope: Scope, vector: Sequence[float], limit: int
+    db: Database,
+    scope: Scope,
+    vector: Sequence[float],
+    limit: int,
+    *,
+    now: str | None = None,
+    include_forgotten: bool = False,
 ) -> tuple[list[str], dict[str, float]]:
     clause, params = scope.memory_filter()
+    visible, visible_params = visible_filter(now, include_forgotten=include_forgotten)
     type_placeholders = ", ".join("?" for _ in RETRIEVABLE_TYPES)
     rows = db.query(
         f"SELECT id, vector FROM memories WHERE {clause} "
-        f"AND memory_type IN ({type_placeholders}) AND vector IS NOT NULL",
-        (*params, *RETRIEVABLE_TYPES),
+        f"AND memory_type IN ({type_placeholders}) AND vector IS NOT NULL AND {visible}",
+        (*params, *RETRIEVABLE_TYPES, *visible_params),
     )
     scored = [(row["id"], cosine(vector, decode(row["vector"]))) for row in rows]
     scored.sort(key=lambda item: (-item[1], item[0]))

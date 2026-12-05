@@ -6,9 +6,13 @@
 | 一致性校验     | 每 7 天  | 全量扫描，生成报告/废弃标记             |
 | 源记忆变更监听 | 事件驱动 | 由写入路径触发（本模块不轮询）          |
 | 废弃清理提醒   | 每 30 天 | 列出废弃超过 60 天的 Skill              |
+| 遗忘五任务     | 每日     | 过期转软删 / 保留期清除 / 取代链压缩 / 孤实体清理 / 溯源告警（§2.4） |
 
 所有任务都可手动触发，调度器**不持久化任务历史**，只维护当前待决事项（§6.8）。
 频率由外部 cron / 事件循环驱动，本类不内置定时器。
+
+遗忘五任务各自可独立调用，也能一次性跑（``run_forgetting``）；其中任何一个失败都只会
+记进 ``ForgettingSummary.failures``，不影响其余任务，也不会让 ``run_all`` 整轮失败。
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from pathlib import Path
 
 from ams.config import Config
 from ams.maintenance.consistency import ConsistencyChecker, ConsistencyReport
+from ams.maintenance.forgetting import ForgettingMaintainer, ForgettingSummary
 from ams.skills.paths import skills_root
 from ams.skills.pending import ApprovalStore
 from ams.storage.db import Database
@@ -33,6 +38,7 @@ class MaintenanceSummary:
     evicted_links: int = 0
     consistency: tuple[ConsistencyReport, ...] = ()
     deprecation_reminders: tuple[str, ...] = ()
+    forgetting: ForgettingSummary = field(default_factory=ForgettingSummary)
 
     @property
     def inconsistent(self) -> tuple[ConsistencyReport, ...]:
@@ -45,11 +51,13 @@ class Scheduler:
     config: Config
     checker: ConsistencyChecker | None = None
     approvals: ApprovalStore | None = None
+    forgetting: ForgettingMaintainer | None = None
     summary: MaintenanceSummary = field(default_factory=MaintenanceSummary)
 
     def __post_init__(self) -> None:
         self.checker = self.checker or ConsistencyChecker(self.db, self.config)
         self.approvals = self.approvals or ApprovalStore(self.config, self.db)
+        self.forgetting = self.forgetting or ForgettingMaintainer(self.db, self.config)
 
     # ------------------------------------------------------------ 单项任务
 
@@ -97,6 +105,45 @@ class Scheduler:
             removed += store.evict_overflow(row["id"])
         return removed
 
+    # ------------------------------------------------------------ 遗忘五任务
+
+    def run_expiry(self, *, now: str | None = None, limit: int = 500) -> int:
+        """过期清理：转软删除而非直接删除，给用户留恢复窗口。"""
+        assert self.forgetting is not None
+        return self.forgetting.run_expiry(now=now, limit=limit)
+
+    def run_retention_purge(self, *, now: str | None = None, limit: int = 500) -> int:
+        """保留期清理：物理清除过期软删除；隐私请求的保留期为零，当次即清。"""
+        assert self.forgetting is not None
+        return self.forgetting.run_retention_purge(now=now, limit=limit)
+
+    def run_supersede_compaction(self) -> int:
+        """取代链压缩：A→B、B→C 压成 A→C。"""
+        assert self.forgetting is not None
+        return self.forgetting.run_supersede_compaction()
+
+    def run_orphan_entities(self, *, now: str | None = None, limit: int = 500) -> int:
+        """孤实体清理：无有效链接、无已遗忘链接、且超过孤实体保留期。"""
+        assert self.forgetting is not None
+        return self.forgetting.run_orphan_entities(now=now, limit=limit)
+
+    def run_provenance_check(
+        self, project_root: str | Path | None = None, *, now: str | None = None
+    ) -> tuple[str, ...]:
+        """溯源一致性：溯源全部已遗忘时告警，不级联删除。"""
+        assert self.forgetting is not None
+        return self.forgetting.check_provenance(project_root, now=now)
+
+    def run_forgetting(
+        self,
+        project_root: str | Path | None = None,
+        *,
+        now: str | None = None,
+        limit: int = 500,
+    ) -> ForgettingSummary:
+        assert self.forgetting is not None
+        return self.forgetting.run_all(project_root, now=now, limit=limit)
+
     # ------------------------------------------------------------ 组合
 
     def run_all(self, project_root: str | Path | None = None, *, force_timeout: bool = False) -> MaintenanceSummary:
@@ -105,6 +152,7 @@ class Scheduler:
             evicted_links=self.run_entity_eviction(),
             consistency=self.run_consistency(project_root),
             deprecation_reminders=self.run_deprecation_reminder(),
+            forgetting=self.run_forgetting(project_root),
         )
         self.summary = summary
         return summary

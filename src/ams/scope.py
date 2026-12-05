@@ -76,6 +76,22 @@ class Scope:
             "project_id": self.project_id,
         }
 
+    @classmethod
+    def from_columns(
+        cls,
+        tenant_id: str,
+        user_id: str = EMPTY,
+        agent_id: str = EMPTY,
+        project_id: str = EMPTY,
+    ) -> "Scope":
+        """从落库的 4 个分量复原 Scope（空串还原为 None，与 ``columns()`` 互逆）。"""
+        return cls(
+            tenant_id=tenant_id,
+            user_id=_optional(user_id),
+            agent_id=_optional(agent_id),
+            project_id=_optional(project_id),
+        )
+
     def columns(self) -> dict[str, str]:
         """落库用的 4 个 scope 分量，None 归一为空串。"""
         return {

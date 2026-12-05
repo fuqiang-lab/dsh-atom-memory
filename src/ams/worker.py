@@ -8,7 +8,7 @@ worker 调用（服务运行），不需要两套代码。
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from ams.config import Config
 from ams.errors import LLMUnavailableError
@@ -18,6 +18,7 @@ from ams.storage.db import Database
 TASK_ADD_FACT = "add_fact"
 TASK_ADD_LESSON = "add_lesson"
 TASK_ADD_PROCEDURAL = "add_procedural"
+TASK_RECORD_ACCESS = "record_access"
 
 Handler = Callable[[dict[str, Any]], None]
 
@@ -87,15 +88,32 @@ class Worker:
         return outcomes
 
 
-def enqueue_fact(queue: TaskQueue, messages: Any, scope: Any, attributed_to: str = "user") -> int:
+def enqueue_fact(
+    queue: TaskQueue,
+    messages: Any,
+    scope: Any,
+    attributed_to: str = "user",
+    source: str = "auto",
+) -> int:
     """§10.1 ``add_fact`` 的异步入口：入队后由 worker 执行。"""
     return queue.enqueue(
         TASK_ADD_FACT,
-        {"messages": messages, "scope": scope.as_dict(), "attributed_to": attributed_to},
+        {
+            "messages": messages,
+            "scope": scope.as_dict(),
+            "attributed_to": attributed_to,
+            "source": source,
+        },
     )
 
 
-def enqueue_lesson(queue: TaskQueue, context: Any, scope: Any, project_root: Any = None) -> int:
+def enqueue_lesson(
+    queue: TaskQueue,
+    context: Any,
+    scope: Any,
+    project_root: Any = None,
+    source: str = "auto",
+) -> int:
     """§10.1 ``add_lesson`` 的异步入口。"""
     payload = {
         "task_id": context.task_id,
@@ -109,6 +127,7 @@ def enqueue_lesson(queue: TaskQueue, context: Any, scope: Any, project_root: Any
         ],
         "scope": scope.as_dict(),
         "project_root": str(project_root) if project_root is not None else None,
+        "source": source,
     }
     return queue.enqueue(TASK_ADD_LESSON, payload)
 
@@ -131,6 +150,20 @@ def enqueue_procedural(
     return queue.enqueue(TASK_ADD_PROCEDURAL, payload)
 
 
+def enqueue_access_recording(
+    queue: TaskQueue, memory_ids: Iterable[str], *, now: str | None = None
+) -> int | None:
+    """访问记录的异步入口（增量指令 §2.1：异步、不阻塞检索返回）。
+
+    库内没有后台线程，所以"异步"= 入队后立刻返回，真正的自增发生在宿主调用
+    ``process_tasks()`` 时。相对以"天"为单位的半衰期，延迟几秒完全无害。
+    """
+    ids = [str(memory_id) for memory_id in memory_ids]
+    if not ids:
+        return None
+    return queue.enqueue(TASK_RECORD_ACCESS, {"memory_ids": ids, "now": now})
+
+
 def _describe(exc: BaseException) -> str:
     if isinstance(exc, LLMUnavailableError):
         return f"llm_unavailable: {exc}"
@@ -149,6 +182,7 @@ def default_worker(
     from ams.lessons.context import TaskContext, ToolCall
     from ams.lessons.writer import LessonWriter
     from ams.memories.procedural import ProceduralWriter
+    from ams.memories.store import MemoryStore
     from ams.memories.writer import FactWriter
     from ams.scope import Scope
 
@@ -161,6 +195,7 @@ def default_worker(
             payload["messages"],
             Scope.from_dict(payload["scope"]),
             payload.get("attributed_to", "user"),
+            payload.get("source", "auto"),
         )
 
     def handle_add_lesson(payload: dict[str, Any]) -> None:
@@ -175,7 +210,12 @@ def default_worker(
             ),
             error_summary=payload.get("error_summary"),
         )
-        lesson_writer.add_lesson(context, Scope.from_dict(payload["scope"]), payload.get("project_root"))
+        lesson_writer.add_lesson(
+            context,
+            Scope.from_dict(payload["scope"]),
+            payload.get("project_root"),
+            source=payload.get("source", "auto"),
+        )
 
     def handle_add_procedural(payload: dict[str, Any]) -> None:
         procedural_writer.add_procedural(
@@ -186,12 +226,16 @@ def default_worker(
             task_type=payload.get("task_type"),
         )
 
+    def handle_record_access(payload: dict[str, Any]) -> None:
+        MemoryStore(db, config).record_access(payload.get("memory_ids") or (), now=payload.get("now"))
+
     return Worker(
         TaskQueue(db),
         {
             TASK_ADD_FACT: handle_add_fact,
             TASK_ADD_LESSON: handle_add_lesson,
             TASK_ADD_PROCEDURAL: handle_add_procedural,
+            TASK_RECORD_ACCESS: handle_record_access,
         },
         retry_after_s=retry_after_s,
     )

@@ -82,6 +82,23 @@
 | I28 | 启动时只做 `.pending/` → `approvals` 索引重建，不做全量一致性校验 | §6.5 要求启动校验，但校验可能调用旁路 LLM；库不擅自把启动延迟交给 LLM，改为暴露 `Ams.verify_consistency()` 由宿主决定时机 |
 | I29 | 废弃 Skill 的过滤责任在 Agent 运行时：库只保证 `status=deprecated` 写入 frontmatter 且文件保留 | §11 #15 的应对是"文档明确要求 Agent 侧过滤"，运行时不归本库管（§1.2 非目标） |
 | I30 | 实体链接容量淘汰由维护任务执行（`Scheduler.run_entity_eviction`），淘汰按 `created_at` 保留最新、已删除记忆的链接优先淘汰 | §4.5.4 的容量上限 + B4 的"写入只打标记"；把淘汰放进写入路径会引入一次全量排序，写放大一个数量级 |
+| I31 | 遗忘四形态用 `memories` 列表达：`expires_at` / `superseded_by`+`superseded_at` / `forgotten_at`+`forget_reason`+`retention_until` / 物理 `DELETE`，不建独立表 | 四者的可逆性与触发者不同，但都是单条记忆的可见性属性；独立表会把"这行能不能返回"变成四路检索都要加的 JOIN |
+| I32 | 软删除时把 `retention_until` 一次算好（普通 = 遗忘时刻 + `soft_delete_retention_days`；隐私请求 = 遗忘时刻） | 保留期清理退化为 `retention_until <= now` 的索引扫描；每次现算的话，改配置会追溯影响已遗忘的记忆 |
+| I33 | `source` 与 `attributed_to` 正交，新列默认 `'auto'`，只有 Agent 运行时明确传 `'manual'` 才记 `manual` | 取代检测只保护"用户显式要求记住"的记忆；默认值让现有调用方行为零变化（P0 裁决 B①） |
+| I34 | down 迁移与 up 脚本同序号存于 `migrations_down/`，回滚只把 `user_version` 改小 | 不引入迁移框架；回滚前先校验全部 down 脚本齐备，拒绝对半回滚（比拒绝回滚更危险） |
+| I35 | `MemoryRecord` / `EntityRecord` 读新增列走 `row_field`（缺列返回默认值） | 迁移前的结果集（只含旧列）仍要能读成记录，"老数据可读"是 P1 验收项 |
+| I36 | 衰减参数进 `Config`：`decay_*`、`soft_delete_retention_days`、`orphan_entity_retention_days`、`forget_batch_preview_threshold`；默认 `decay_enabled=False`、`decay_scale_min=0.6` | 关闭时检索逐条不变；温和下界保证"最冷记忆不被压到接近零"，且启动期校验拦住错配 |
+| I37 | 链接迁移三条 SQL 都写成单条 UPDATE：`forget_link`（移除+追加+递减）、`restore_link`（反向，超容量只打 `truncated_pending`）、`purge_link`（两列表都清，只在有效列表命中时才递减）。数组为空的边界用 `COALESCE(json_group_array(...), '[]')` | 单语句才不需要"先读后写"，也不会被并发的 `append_link` 覆盖；`json_group_array` 对空集返回 NULL 会破 `CHECK(json_valid)`，必须兜底 |
+| I38 | 恢复时若链接数超过容量上限，仍然恢复并打 `truncated_pending`，交给既有淘汰任务 | "有效记忆一定有链接"比"链接数组不超限"更重要：后者靠维护任务兜，前者破了就是检索漏召 |
+| I39 | 物理删除只有一条路径：`hard_delete(memory_id, scope, confirm=True)`，**不保留**任何免确认入口（历史 `delete_memory` 已删除）；硬删除同时清空两个链接列表 | 系统未上线，兼容代价为零；留一条免确认入口等于 §2.5 的防线可被脚本绕过，而"两条删除路径"是长期维护里最容易腐化的地方 |
+| I40 | 批量遗忘：`hard=True` 或影响行数 > `forget_batch_preview_threshold` 时，首次调用返回 `status='preview'` 且零副作用；单条硬删除缺 `confirm` 直接抛 `SchemaValidationError` | UI 确认拦不住脚本，确认标志必须在后端校验；预览与执行分成两次调用才可能让人真的看一眼 |
+| I41 | 单条遗忘操作强制作用域归属校验（4 分量全等，不一致抛 `InvalidScopeError`）；维护任务用 `Scope.from_columns` 从行复原 Scope 再调用 | 跨作用域遗忘必须是权限错误而不是"没找到"；维护路径天然全等，不需要第二条旁路 |
+| I42 | `Bm25Index` 的文档集指纹加入"已遗忘/已取代/有过期时间 的行数 + 最晚过期时间" | 遗忘改写已有行而不改行数，只用 `count(*)` 会让内存索引继续把已遗忘文档当可见 |
+| I43 | 衰减公式 `scale = min + (max-min) × (w×recency + (1-w)×usage)`；`max` 只在冷热与频次都饱和时取到 | 一个公式同时表达"陈旧降权""常用加权""衰减强度""最冷下限"；新写入但从未使用 ≠ 满分 |
+| I44 | 访问记录默认**不从读路径写库**：`inject(record_access=False)`；需要时显式开启，或调 `record_access(ids, background=False)` 同步落库。入队模式下同类待办超过 `access_record_queue_cap`（默认 1000）即跳过本次记录 | 读路径偷偷写库是最容易在半夜咬人的行为；本库没有后台线程，队列没人驱动时宁可暂停记录也不能让写量无限增长 |
+| I46 | 不留"以后可能用到"的接口：本轮写完即删掉未使用的工具函数与兼容转发方法，接口调整直接替换而非叠加别名 | 系统尚未上线，死代码是最贵的一类维护成本；等到上线后再收紧就得付迁移代价 |
+| I45 | 溯源处置按 P0 裁决 A 分层：软删/过期/取代造成的"不可见"只在维护任务里**告警**（`check_provenance`），物理删除后仍走 §6.5 的"源全部失效 → deprecated" | 事实失效不代表派生结论失效；但行已被物理删除时源不可恢复，说明书的原行为仍然成立 |
+| I47 | 队列驱动周期进配置（`task_drain_interval_s`，默认 5 秒），由 `Ams.drain_due()` 判定；库内仍不建定时器 | 写死周期是宿主与库之间的隐式契约，最容易改了一边忘了另一边；有默认值 + 有判定点才叫"可配置" |
 
 ## 7. 遗留待定（不阻塞当前开发）
 

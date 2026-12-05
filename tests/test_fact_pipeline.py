@@ -261,7 +261,7 @@ def test_deleting_memory_removes_entity_links(db, writer_factory):
     assert entity is not None
     assert entity.mention_count == 1
 
-    assert store.delete(memory_id) is True
+    assert store.hard_delete(memory_id, SCOPE, confirm=True).ok is True
     refreshed = entity_store.get(entity.id)
     assert refreshed is not None
     assert refreshed.linked_memory_ids == ()

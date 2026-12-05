@@ -11,6 +11,9 @@
 向量索引：``sqlite-vec`` 可用时维护 ``vec_memories`` / ``vec_entities`` 虚拟表，
 扩展不可用时降级为应用层余弦（``ams.storage.vectors``）。
 主表的 ``vector`` BLOB 列始终写入，是向量索引的重建来源。
+
+迁移与回滚：``migrations/*.sql`` 前向、``migrations_down/*.sql`` 反向，两侧都用
+``PRAGMA user_version`` 计序，因此回滚只是把版本号改小，不需要第二套版本表。
 """
 
 from __future__ import annotations
@@ -27,6 +30,9 @@ from ams.config import Config
 from ams.errors import SchemaValidationError, StorageUnavailableError
 
 _LOCKED_MARKERS = ("database is locked", "database table is locked", "busy")
+
+MIGRATIONS_DIR = "migrations"
+DOWN_MIGRATIONS_DIR = "migrations_down"
 
 
 class Database:
@@ -162,19 +168,50 @@ class Database:
 
     # ---------------------------------------------------------------- 迁移
 
+    def schema_version(self) -> int:
+        """当前 schema 版本（``PRAGMA user_version``，与迁移文件序号一一对应）。"""
+        return int(self.scalar("PRAGMA user_version") or 0)
+
     def migrate(self) -> None:
         """按文件名顺序应用 ``migrations/*.sql``，用 ``PRAGMA user_version`` 记录进度。
 
         ``executescript`` 会先隐式提交，因此不能包在显式事务里；
         脚本自身用 ``IF NOT EXISTS`` 保证可重入。
         """
-        applied = self.scalar("PRAGMA user_version") or 0
+        applied = self.schema_version()
         with self._lock:
-            for index, script in enumerate(_migration_scripts(), start=1):
-                if index <= applied:
+            for version, script in sorted(_migration_scripts().items()):
+                if version <= applied:
                     continue
                 self.conn.executescript(script)
-                self.conn.execute(f"PRAGMA user_version = {index}")
+                self.conn.execute(f"PRAGMA user_version = {version}")
+
+    def rollback(self, target_version: int) -> int:
+        """按倒序应用 ``migrations_down/*.sql``，把 schema 回退到 ``target_version``。
+
+        只回退**有 down 脚本**的版本：缺脚本直接报错，不猜"大概能删"。
+        版本号只靠 ``PRAGMA user_version`` 改小，不引入第二套版本表或迁移框架。
+        """
+        current = self.schema_version()
+        if target_version < 0 or target_version > current:
+            raise SchemaValidationError(
+                "回滚目标版本越界", target=target_version, current=current
+            )
+        down_scripts = _migration_scripts(dirname=DOWN_MIGRATIONS_DIR)
+        # 先校验全部 down 脚本齐备再动手：半途失败会把 schema 停在"回滚了一半"的版本上，
+        # 比拒绝回滚危险得多。
+        missing = [
+            version
+            for version in range(current, target_version, -1)
+            if version not in down_scripts
+        ]
+        if missing:
+            raise SchemaValidationError("缺少 down 迁移脚本，拒绝回滚", versions=missing)
+        with self._lock:
+            for version in range(current, target_version, -1):
+                self.conn.executescript(down_scripts[version])
+                self.conn.execute(f"PRAGMA user_version = {version - 1}")
+        return self.schema_version()
 
     # ---------------------------------------------------------------- 向量索引
 
@@ -216,10 +253,36 @@ class Database:
         )
 
 
-def _migration_scripts() -> list[str]:
-    migrations = resources.files("ams.storage").joinpath("migrations")
-    return [
-        entry.read_text(encoding="utf-8")
-        for entry in sorted(migrations.iterdir(), key=lambda item: item.name)
-        if entry.name.endswith(".sql")
-    ]
+def row_field(row: Any, name: str, default: Any = None) -> Any:
+    """读 ``sqlite3.Row`` 的一列，列不存在时返回默认值。
+
+    迁移新增的列对"迁移前的行快照"（只含旧列的结果集）不存在，
+    这样老数据依然能被读成记录，而不是抛 ``IndexError``。
+    """
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return default
+
+
+def _migration_scripts(dirname: str = MIGRATIONS_DIR) -> dict[int, str]:
+    """按文件名序号读取迁移脚本：``002_forgetting.sql`` → ``{2: sql}``。
+
+    用**文件名前缀**而不是数组下标对齐 up / down 两侧：down 目录允许缺早期版本的
+    回滚脚本（老版本没写），下标对齐会把缺脚本错配成"回滚了别的版本"。
+    """
+    base = resources.files("ams.storage").joinpath(dirname)
+    if not base.is_dir():
+        return {}
+    scripts: dict[int, str] = {}
+    for entry in sorted(base.iterdir(), key=lambda item: item.name):
+        if not entry.name.endswith(".sql"):
+            continue
+        prefix = entry.name.split("_", 1)[0]
+        if not prefix.isdigit():
+            raise SchemaValidationError("迁移脚本缺少序号前缀", file=entry.name)
+        version = int(prefix)
+        if version in scripts:
+            raise SchemaValidationError("迁移脚本序号重复", file=entry.name, version=version)
+        scripts[version] = entry.read_text(encoding="utf-8")
+    return scripts

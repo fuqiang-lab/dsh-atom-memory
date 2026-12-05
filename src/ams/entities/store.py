@@ -7,6 +7,10 @@
 - **链接更新必须原子**（§4.5.4、§11 #1）：追加与 ``mention_count`` 自增同一条 UPDATE，
   并顺带做三件事——去重（重复链接不重复计数）、容量上限判断（超限只打
   ``truncated_pending`` 标记，淘汰交给维护任务，ADR-0001 B4）、更新时间戳。
+
+遗忘功能依赖同一套原子性：软删除把链接**迁到** ``forgotten_memory_ids``
+（``forget_link`` / ``restore_link``），硬删除把链接从两个列表**都移除**
+（``purge_link``）。三者都是单条 UPDATE，因此与并发的 ``append_link`` 不会互相覆盖。
 """
 
 from __future__ import annotations
@@ -21,10 +25,12 @@ from ams.config import Config
 from ams.errors import SchemaValidationError
 from ams.scope import Scope
 from ams.storage import vec_index
-from ams.storage.db import Database
+from ams.storage.db import Database, row_field
 from ams.storage.vectors import cosine, decode, encode
 
 AppendOutcome = Literal["appended", "duplicate", "capacity", "missing"]
+LinkMoveOutcome = Literal["moved", "already_forgotten", "absent"]
+RestoreLinkOutcome = Literal["restored", "already_active", "absent"]
 
 _APPEND_SQL = """
 UPDATE entities
@@ -34,6 +40,59 @@ UPDATE entities
  WHERE id = ?3
    AND NOT EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE json_each.value = ?1)
    AND json_array_length(linked_memory_ids) < ?4
+"""
+
+# 软删除的链接迁移：有效列表移除 + 已遗忘列表追加 + 计数递减，**同一条 UPDATE**。
+# 三重守卫让它幂等：不在有效列表里（已迁过 / 本就没链）不动、已在已遗忘列表里不动。
+_FORGET_LINK_SQL = """
+UPDATE entities
+   SET linked_memory_ids    = COALESCE(
+         (SELECT json_group_array(value) FROM json_each(entities.linked_memory_ids)
+           WHERE value != ?1), '[]'),
+       forgotten_memory_ids = json_insert(forgotten_memory_ids, '$[#]', ?1),
+       mention_count        = mention_count - 1,
+       updated_at           = ?2
+ WHERE id = ?3
+   AND mention_count > 0
+   AND EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE value = ?1)
+   AND NOT EXISTS (SELECT 1 FROM json_each(entities.forgotten_memory_ids) WHERE value = ?1)
+"""
+
+# 恢复：反向迁移，计数加回。容量只在恢复时才可能重新超限，超限就回到 B4 的
+# "打 truncated_pending 标记、淘汰交给维护任务"路径，而不是拒绝恢复。
+_RESTORE_LINK_SQL = """
+UPDATE entities
+   SET linked_memory_ids    = json_insert(linked_memory_ids, '$[#]', ?1),
+       forgotten_memory_ids = COALESCE(
+         (SELECT json_group_array(value) FROM json_each(entities.forgotten_memory_ids)
+           WHERE value != ?1), '[]'),
+       mention_count        = mention_count + 1,
+       truncated_pending    = CASE WHEN json_array_length(linked_memory_ids) + 1 > ?4
+                                   THEN 1 ELSE truncated_pending END,
+       updated_at           = ?2
+ WHERE id = ?3
+   AND EXISTS (SELECT 1 FROM json_each(entities.forgotten_memory_ids) WHERE value = ?1)
+   AND NOT EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE value = ?1)
+"""
+
+# 硬删除：两个列表都要清干净，不留悬空引用。只在有效列表里出现时才递减计数，
+# 已遗忘的链接早已减过一次，不能减两遍。
+_PURGE_LINK_SQL = """
+UPDATE entities
+   SET linked_memory_ids    = COALESCE(
+         (SELECT json_group_array(value) FROM json_each(entities.linked_memory_ids)
+           WHERE value != ?1), '[]'),
+       forgotten_memory_ids = COALESCE(
+         (SELECT json_group_array(value) FROM json_each(entities.forgotten_memory_ids)
+           WHERE value != ?1), '[]'),
+       mention_count        = mention_count - (CASE
+         WHEN mention_count > 0
+          AND EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE value = ?1)
+         THEN 1 ELSE 0 END),
+       updated_at           = ?2
+ WHERE id = ?3
+   AND (EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE value = ?1)
+        OR EXISTS (SELECT 1 FROM json_each(entities.forgotten_memory_ids) WHERE value = ?1))
 """
 
 
@@ -50,6 +109,8 @@ class EntityRecord:
     truncated_pending: bool
     created_at: str
     updated_at: str
+    # 软删除迁出的记忆 ID（002 迁移新增）；恢复时从这里迁回 linked_memory_ids。
+    forgotten_memory_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_row(cls, row: Any) -> "EntityRecord":
@@ -65,6 +126,9 @@ class EntityRecord:
             truncated_pending=bool(row["truncated_pending"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            forgotten_memory_ids=tuple(
+                json.loads(row_field(row, "forgotten_memory_ids", "[]") or "[]")
+            ),
         )
 
 
@@ -199,6 +263,45 @@ class EntityStore:
         )
         return True
 
+    # ------------------------------------------------------------ 遗忘链接迁移
+    #
+    # 三个方法都是**单条 UPDATE**：有效列表删除、已遗忘列表增删、mention_count
+    # 增减在同一语句内完成，因此不需要先读后写，也不会被并发的 append_link 覆盖。
+    # ``conn`` 非空时加入调用方事务（记忆标记 + 多实体迁移必须同一事务）。
+
+    def forget_link(self, entity_id: str, memory_id: str, *, conn: Any = None) -> LinkMoveOutcome:
+        """软删除：有效链接 → 已遗忘链接，计数递减。重复调用返回 ``already_forgotten``。"""
+        changed = self._execute(_FORGET_LINK_SQL, (memory_id, utc_now_iso(), entity_id), conn)
+        if changed:
+            return "moved"
+        record = self.get(entity_id)
+        if record is not None and memory_id in record.forgotten_memory_ids:
+            return "already_forgotten"
+        return "absent"
+
+    def restore_link(self, entity_id: str, memory_id: str, *, conn: Any = None) -> RestoreLinkOutcome:
+        """恢复：已遗忘链接 → 有效链接，计数加回。重复调用返回 ``already_active``。"""
+        changed = self._execute(
+            _RESTORE_LINK_SQL,
+            (memory_id, utc_now_iso(), entity_id, self.config.entity_linked_memory_cap),
+            conn,
+        )
+        if changed:
+            return "restored"
+        record = self.get(entity_id)
+        if record is not None and memory_id in record.linked_memory_ids:
+            return "already_active"
+        return "absent"
+
+    def purge_link(self, entity_id: str, memory_id: str, *, conn: Any = None) -> bool:
+        """硬删除：从**两个**列表中都移除，有效链接被移除时才递减计数。"""
+        return bool(self._execute(_PURGE_LINK_SQL, (memory_id, utc_now_iso(), entity_id), conn))
+
+    def _execute(self, sql: str, params: tuple[Any, ...], conn: Any) -> int:
+        if conn is not None:
+            return int(conn.execute(sql, params).rowcount or 0)
+        return int(self.db.write(sql, params) or 0)
+
     def set_vector(self, entity_id: str, vector: list[float]) -> bool:
         """重算实体向量（§10.5 ``reindex_entity`` 的落库部分）。"""
         record = self.get(entity_id)
@@ -271,6 +374,17 @@ class EntityStore:
             f"SELECT * FROM entities WHERE {clause} "
             "AND EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE json_each.value = ?)",
             (*params, memory_id),
+        )
+        return [EntityRecord.from_row(row) for row in rows]
+
+    def entities_referencing(self, scope: Scope, memory_id: str) -> list[EntityRecord]:
+        """找出在**有效或已遗忘**任一列表里提到该记忆的实体（硬删除必须两个都清）。"""
+        clause, params = scope.entity_filter(self.config.entity_scope_level)
+        rows = self.db.query(
+            f"SELECT * FROM entities WHERE {clause} AND ("
+            "EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids) WHERE value = ?) OR "
+            "EXISTS (SELECT 1 FROM json_each(entities.forgotten_memory_ids) WHERE value = ?))",
+            (*params, memory_id, memory_id),
         )
         return [EntityRecord.from_row(row) for row in rows]
 

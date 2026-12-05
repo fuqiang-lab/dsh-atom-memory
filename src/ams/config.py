@@ -65,6 +65,27 @@ class Config:
     consistency_check_interval: int = 7
     deprecation_retention_days: int = 90
 
+    # ---- 遗忘与衰减（增量改造指令 §2.1、§2.2、§2.4）----
+    # 衰减只乘在融合后的最终分数上、只改排序不改召回集；关闭时检索行为与改造前一致。
+    decay_enabled: bool = False
+    decay_half_life_days: float = 30.0
+    decay_access_saturation: float = 5.0
+    decay_weight: float = 0.35
+    decay_scale_min: float = 0.6
+    decay_scale_max: float = 1.0
+    # 软删除保留期：超过后物理清除；隐私请求触发的软删除跳过保留期。
+    soft_delete_retention_days: int = 30
+    # 孤实体保留期必须远大于软删除保留期，否则会误删"即将被恢复"的实体。
+    orphan_entity_retention_days: int = 180
+    # 批量遗忘影响行数超过该阈值时，首次调用只返回预览，需二次调用确认。
+    forget_batch_preview_threshold: int = 50
+    # 访问记录入队的自我限流：队列里同类任务到这个数就跳过本次记录，
+    # 避免"宿主没有驱动队列"变成"数据库无限增长"。
+    access_record_queue_cap: int = 1000
+    # 宿主循环的驱动周期：Ams.drain_due() 用它判断"该不该 process_tasks() 了"。
+    # 库内不内置定时器，周期由这里声明、由宿主执行。
+    task_drain_interval_s: float = 5.0
+
     # ---- 旁路 LLM（§9.1.4、§13.5）----
     side_llm_endpoint: str = ""
     side_llm_model: str = ""
@@ -106,6 +127,27 @@ class Config:
             problems.append("approval_timeout_days 与 consistency_check_interval 必须为正")
         if self.query_extraction_timeout_ms <= 0:
             problems.append("query_extraction_timeout_ms 必须为正")
+        # 遗忘与衰减：参数错配会让"温和衰减"变成"把冷记忆压成零"或"永远不清理"。
+        if self.decay_half_life_days <= 0:
+            problems.append("decay_half_life_days 必须为正")
+        if self.decay_access_saturation <= 0:
+            problems.append("decay_access_saturation 必须为正")
+        if not 0.0 <= self.decay_weight <= 1.0:
+            problems.append("decay_weight 必须落在 [0, 1]")
+        if not 0.0 < self.decay_scale_min <= self.decay_scale_max <= 1.0:
+            problems.append("decay_scale 必须满足 0 < min <= max <= 1")
+        if self.soft_delete_retention_days < 0:
+            problems.append("soft_delete_retention_days 不得为负")
+        if self.orphan_entity_retention_days < 2 * self.soft_delete_retention_days:
+            problems.append(
+                "orphan_entity_retention_days 必须远大于 soft_delete_retention_days（至少 2 倍）"
+            )
+        if self.forget_batch_preview_threshold <= 0:
+            problems.append("forget_batch_preview_threshold 必须为正")
+        if self.access_record_queue_cap <= 0:
+            problems.append("access_record_queue_cap 必须为正（0 会让访问记录永远跳过）")
+        if self.task_drain_interval_s <= 0:
+            problems.append("task_drain_interval_s 必须为正（0 会让宿主每次都判为到期）")
         if self.query_entity_extractor == "llm" and not self.query_llm_endpoint.strip():
             problems.append("query_entity_extractor=llm 时必须配置 query_llm_endpoint")
         # §9.1.3 / §11 #22：旁路与查询侧都不得指向会话 LLM 端点。

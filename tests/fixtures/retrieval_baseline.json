@@ -1,0 +1,111 @@
+{
+  "default_budget": {
+    "degraded": [],
+    "memory_ids": [
+      "m_lesson",
+      "m_k8s",
+      "m_long",
+      "m_helm"
+    ],
+    "memory_ranks": {
+      "m_helm": {
+        "ent": 1,
+        "sem": 2
+      },
+      "m_k8s": {
+        "bm25": 1,
+        "ent": 2,
+        "sem": 1
+      },
+      "m_lesson": {
+        "bm25": 2,
+        "sem": 3
+      },
+      "m_long": {
+        "bm25": 3,
+        "sem": 4
+      }
+    },
+    "rule_errors": [],
+    "rule_ids": [
+      "deploy-rule"
+    ],
+    "scores": {
+      "deploy-rule": 0.02459016393442623,
+      "m_helm": 0.021047065044949763,
+      "m_k8s": 0.037625594923320994,
+      "m_lesson": 0.03200204813108039,
+      "m_long": 0.03149801587301587
+    }
+  },
+  "tight_budget": {
+    "degraded": [],
+    "memory_ids": [
+      "m_lesson",
+      "m_k8s",
+      "m_helm"
+    ],
+    "memory_ranks": {
+      "m_helm": {
+        "ent": 1,
+        "sem": 2
+      },
+      "m_k8s": {
+        "bm25": 1,
+        "ent": 2,
+        "sem": 1
+      },
+      "m_lesson": {
+        "bm25": 2,
+        "sem": 3
+      }
+    },
+    "rule_errors": [],
+    "rule_ids": [
+      "deploy-rule"
+    ],
+    "scores": {
+      "deploy-rule": 0.02459016393442623,
+      "m_helm": 0.021047065044949763,
+      "m_k8s": 0.037625594923320994,
+      "m_lesson": 0.03200204813108039,
+      "m_long": 0.03149801587301587
+    }
+  },
+  "without_project": {
+    "degraded": [],
+    "memory_ids": [
+      "m_lesson",
+      "m_k8s",
+      "m_long",
+      "m_helm"
+    ],
+    "memory_ranks": {
+      "m_helm": {
+        "ent": 1,
+        "sem": 2
+      },
+      "m_k8s": {
+        "bm25": 1,
+        "ent": 2,
+        "sem": 1
+      },
+      "m_lesson": {
+        "bm25": 2,
+        "sem": 3
+      },
+      "m_long": {
+        "bm25": 3,
+        "sem": 4
+      }
+    },
+    "rule_errors": [],
+    "rule_ids": [],
+    "scores": {
+      "m_helm": 0.021047065044949763,
+      "m_k8s": 0.037625594923320994,
+      "m_lesson": 0.03200204813108039,
+      "m_long": 0.03149801587301587
+    }
+  }
+}

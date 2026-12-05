@@ -16,21 +16,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from ams.clock import utc_now
 from ams.config import Config
 from ams.embeddings import EmbeddingProvider, embed_one, entity_text
 from ams.entities.linker import EntityLinker
 from ams.entities.store import EntityStore
-from ams.injection import InjectionBlock, build_injection
+from ams.injection import InjectionBlock, build_injection, injected_memory_ids
 from ams.lessons.context import TaskContext, ToolCall
 from ams.lessons.writer import LessonWriter, LessonWriteResult
 from ams.llm.provider import SideLLM
 from ams.maintenance.consistency import ConsistencyChecker, ConsistencyReport
+from ams.maintenance.forgetting import ForgettingSummary
 from ams.maintenance.scheduler import MaintenanceSummary, Scheduler
 from ams.memories.procedural import ProceduralWriter, ProceduralWriteResult
-from ams.memories.store import MemoryRecord, MemoryStore
+from ams.memories.store import (
+    BatchForgetOutcome,
+    ForgetOutcome,
+    MemoryRecord,
+    MemoryStore,
+)
 from ams.memories.writer import FactWriteResult, FactWriter
 from ams.queue import TaskQueue
 from ams.retrieval import Bm25Index, SearchResult
@@ -45,8 +53,10 @@ from ams.worker import (
     TASK_ADD_FACT,
     TASK_ADD_LESSON,
     TASK_ADD_PROCEDURAL,
+    TASK_RECORD_ACCESS,
     TaskOutcome,
     Worker,
+    enqueue_access_recording,
     enqueue_fact,
     enqueue_lesson,
     enqueue_procedural,
@@ -105,6 +115,7 @@ class Ams:
         self.queue = TaskQueue(self.db)
         self.bm25 = Bm25Index(config)
         self.worker = self._build_worker()
+        self._last_drain_at: datetime | None = None
 
     # ------------------------------------------------------------ 生命周期
 
@@ -135,6 +146,7 @@ class Ams:
                 payload["messages"],
                 Scope.from_dict(payload["scope"]),
                 payload.get("attributed_to", "user"),
+                payload.get("source", "auto"),
             )
 
         def handle_lesson(payload: dict[str, Any]) -> None:
@@ -142,6 +154,7 @@ class Ams:
                 _context_from_payload(payload),
                 Scope.from_dict(payload["scope"]),
                 payload.get("project_root"),
+                source=payload.get("source", "auto"),
             )
 
         def handle_procedural(payload: dict[str, Any]) -> None:
@@ -153,12 +166,18 @@ class Ams:
                 task_type=payload.get("task_type"),
             )
 
+        def handle_record_access(payload: dict[str, Any]) -> None:
+            self.memories.record_access(
+                payload.get("memory_ids") or (), now=payload.get("now")
+            )
+
         return Worker(
             self.queue,
             {
                 TASK_ADD_FACT: handle_fact,
                 TASK_ADD_LESSON: handle_lesson,
                 TASK_ADD_PROCEDURAL: handle_procedural,
+                TASK_RECORD_ACCESS: handle_record_access,
             },
         )
 
@@ -171,10 +190,18 @@ class Ams:
         attributed_to: str = "user",
         *,
         background: bool = False,
+        source: str = "auto",
     ) -> WriteReceipt:
+        """写入原子事实。
+
+        ``source='manual'`` 表示"用户显式要求记住"，只有这种记忆不会被自动取代；
+        默认 ``auto``（系统抽取），Agent 运行时判定为人工写入时必须显式传入。
+        """
         if background:
-            return WriteReceipt(task_id=enqueue_fact(self.queue, messages, scope, attributed_to))
-        result: FactWriteResult = self.facts.write(messages, scope, attributed_to)
+            return WriteReceipt(
+                task_id=enqueue_fact(self.queue, messages, scope, attributed_to, source)
+            )
+        result: FactWriteResult = self.facts.write(messages, scope, attributed_to, source)
         return WriteReceipt(ids=tuple(result.memory_ids), result=result)
 
     def add_lesson(
@@ -184,10 +211,15 @@ class Ams:
         project_root: str | Path | None = None,
         *,
         background: bool = False,
+        source: str = "auto",
     ) -> WriteReceipt:
         if background:
-            return WriteReceipt(task_id=enqueue_lesson(self.queue, task_context, scope, project_root))
-        result: LessonWriteResult = self.lessons.add_lesson(task_context, scope, project_root)
+            return WriteReceipt(
+                task_id=enqueue_lesson(self.queue, task_context, scope, project_root, source)
+            )
+        result: LessonWriteResult = self.lessons.add_lesson(
+            task_context, scope, project_root, source=source
+        )
         identifier = result.memory_id or (str(result.path) if result.path else None)
         return WriteReceipt(ids=(identifier,) if identifier else (), result=result)
 
@@ -230,6 +262,8 @@ class Ams:
         budget: int | None = None,
         project_root: str | Path | None = None,
         top_n: int | None = None,
+        *,
+        include_forgotten: bool = False,
     ) -> SearchResult:
         return retrieval_search(
             db=self.db,
@@ -242,6 +276,7 @@ class Ams:
             bm25_index=self.bm25,
             budget=budget,
             top_n=top_n,
+            include_forgotten=include_forgotten,
         )
 
     def inject(
@@ -250,8 +285,30 @@ class Ams:
         scope: Scope,
         budget: int | None = None,
         project_root: str | Path | None = None,
+        *,
+        include_forgotten: bool = False,
+        record_access: bool = False,
     ) -> InjectionBlock:
-        return build_injection(self.search(query, scope, budget, project_root), self.config)
+        """构建注入块。**读路径默认不写库**。
+
+        ``record_access=True`` 时把真正进入预算的记忆入队记一次访问（增量指令 §2.1），
+        代价是宿主必须周期性调用 ``process_tasks()`` 才会落库——与 ``background=True``
+        的写入任务同一个契约。需要即时生效就关掉它、改用 ``record_access(ids,
+        background=False)``。
+        """
+        block = build_injection(
+            self.search(
+                query,
+                scope,
+                budget,
+                project_root,
+                include_forgotten=include_forgotten,
+            ),
+            self.config,
+        )
+        if record_access:
+            self.record_access(injected_memory_ids(block))
+        return block
 
     # ------------------------------------------------------------ §10.3 审批
 
@@ -342,14 +399,117 @@ class Ams:
     def get_memory(self, memory_id: str) -> MemoryRecord | None:
         return self.memories.get(memory_id)
 
-    def delete_memory(self, memory_id: str) -> bool:
-        return self.memories.delete(memory_id)
+    def record_access(self, memory_ids: Iterable[str], *, background: bool = True) -> int | None:
+        """记录访问（衰减因子用），只对**进入注入预算**的记忆调用。
+
+        - ``background=False``：同步单条 UPDATE，返回受影响行数。宿主自己决定何时写；
+        - ``background=True``：入 ``task_queue``，返回任务 ID，需要宿主周期性调用
+          ``process_tasks()``。队列里同类任务超过 ``access_record_queue_cap`` 时**跳过**
+          （返回 ``None``）——队列没人驱动时宁可暂停记录，也不让写量无限增长。
+        """
+        ids = [str(memory_id) for memory_id in memory_ids]
+        if not ids:
+            return 0
+        if not background:
+            return self.memories.record_access(ids)
+        if self.queue.pending_count(TASK_RECORD_ACCESS) >= self.config.access_record_queue_cap:
+            return None
+        return enqueue_access_recording(self.queue, ids)
+
+    # ------------------------------------------------------------ §10 遗忘四形态
+
+    def forget_memory(
+        self,
+        memory_id: str,
+        scope: Scope,
+        reason: str = "user",
+        *,
+        retention_days: int | None = None,
+    ) -> ForgetOutcome:
+        """单条软删除：默认不返回，保留期内可恢复，实体链接迁到"已遗忘"列表。
+
+        ``reason='privacy'``（隐私请求）跳过保留期，维护任务下次直接物理清除。
+        """
+        return self.memories.soft_delete(
+            memory_id, scope, reason=reason, retention_days=retention_days
+        )
+
+    def purge_memory(self, memory_id: str, scope: Scope, *, confirm: bool = False) -> ForgetOutcome:
+        """单条硬删除：不可恢复，两个链接列表都清空。
+
+        ``confirm`` 必须在后端校验——UI 确认拦不住脚本。
+        """
+        return self.memories.hard_delete(memory_id, scope, confirm=confirm)
+
+    def restore_memory(self, memory_id: str, scope: Scope) -> ForgetOutcome:
+        """恢复软删除：链接移回有效列表并恢复引用计数；已物理清除的记忆返回 ``not_found``。"""
+        return self.memories.restore(memory_id, scope)
+
+    def set_memory_expiry(
+        self, memory_id: str, scope: Scope, expires_at: str | None
+    ) -> ForgetOutcome:
+        """设置/清除过期时间；``None`` 表示永不过期。不触碰实体链接。"""
+        return self.memories.set_expiry(memory_id, scope, expires_at)
+
+    def supersede_memory(
+        self,
+        memory_id: str,
+        scope: Scope,
+        *,
+        by_memory_id: str,
+        allow_manual: bool = False,
+    ) -> ForgetOutcome:
+        """用 ``by_memory_id`` 取代 ``memory_id``；``source='manual'`` 的记忆需 ``allow_manual=True``。"""
+        return self.memories.supersede(
+            memory_id, scope, by_memory_id=by_memory_id, allow_manual=allow_manual
+        )
+
+    def forget_scope(
+        self,
+        scope: Scope,
+        *,
+        reason: str = "user",
+        memory_ids: Iterable[str] | None = None,
+        memory_type: str | None = None,
+        older_than: str | None = None,
+        hard: bool = False,
+        retention_days: int | None = None,
+        confirm: bool = False,
+    ) -> BatchForgetOutcome:
+        """按作用域批量遗忘。
+
+        影响行数超过 ``forget_batch_preview_threshold``（或 ``hard=True``）时，首次调用
+        返回 ``status='preview'`` 且**不修改任何数据**，需带 ``confirm=True`` 再调一次。
+        """
+        return self.memories.batch_forget(
+            scope,
+            reason=reason,
+            memory_ids=None if memory_ids is None else tuple(memory_ids),
+            memory_type=memory_type,
+            older_than=older_than,
+            hard=hard,
+            retention_days=retention_days,
+            confirm=confirm,
+        )
 
     def replay_tasks(self) -> int:
         return self.queue.replay()
 
+    def drain_due(self, *, now: datetime | None = None) -> bool:
+        """宿主循环问"该驱动队列了吗"，周期来自 ``config.task_drain_interval_s``。
+
+        库内不内置定时器（§6.8），但"多久驱动一次"不该散落在宿主代码里，
+        所以周期由配置声明、由这个判定执行。从未驱动过一律返回 ``True``。
+        """
+        if self._last_drain_at is None:
+            return True
+        moment = now or utc_now()
+        return (moment - self._last_drain_at).total_seconds() >= self.config.task_drain_interval_s
+
     def process_tasks(self, max_tasks: int = 100) -> list[TaskOutcome]:
-        return self.worker.drain(max_tasks)
+        outcomes = self.worker.drain(max_tasks)
+        self._last_drain_at = utc_now()
+        return outcomes
 
     def queue_depth(self) -> dict[str, int]:
         return self.queue.depth()
@@ -360,6 +520,12 @@ class Ams:
         self, project_root: str | Path | None = None, *, force_timeout: bool = False
     ) -> MaintenanceSummary:
         return self.scheduler.run_all(project_root, force_timeout=force_timeout)
+
+    def run_forgetting_maintenance(
+        self, project_root: str | Path | None = None, *, now: str | None = None
+    ) -> ForgettingSummary:
+        """单独跑遗忘五任务（过期转软删 / 保留期清除 / 取代链压缩 / 孤实体 / 溯源告警）。"""
+        return self.scheduler.run_forgetting(project_root, now=now)
 
     def rebuild_vector_index(self) -> dict[str, int]:
         from ams.storage import vec_index

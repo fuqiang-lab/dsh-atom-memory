@@ -25,6 +25,7 @@ from ams.llm.provider import SideLLM
 from ams.memories.extract import conversation_text, extract_facts
 from ams.memories.store import (
     ATTRIBUTED_TO_VALUES,
+    MEMORY_SOURCES,
     MemoryStore,
     memory_hash,
 )
@@ -71,9 +72,10 @@ class FactWriter:
         messages: str | Iterable[Any],
         scope: Scope,
         attributed_to: str = "user",
+        source: str = "auto",
     ) -> list[str]:
         """§10.1 ``add_fact``：返回本次写入的记忆 ID 列表。"""
-        return self.write(messages, scope, attributed_to).memory_ids
+        return self.write(messages, scope, attributed_to, source).memory_ids
 
     # ------------------------------------------------------------ 内部实现
 
@@ -82,12 +84,17 @@ class FactWriter:
         messages: str | Iterable[Any],
         scope: Scope,
         attributed_to: str = "user",
+        source: str = "auto",
     ) -> FactWriteResult:
         if attributed_to not in ATTRIBUTED_TO_VALUES:
             raise SchemaValidationError(
                 "attributed_to 不在枚举内",
                 value=attributed_to,
                 allowed=list(ATTRIBUTED_TO_VALUES),
+            )
+        if source not in MEMORY_SOURCES:
+            raise SchemaValidationError(
+                "source 不在枚举内", value=source, allowed=list(MEMORY_SOURCES)
             )
         if not isinstance(scope, Scope):
             raise SchemaValidationError("scope 必须是 Scope 实例", got=type(scope).__name__)
@@ -129,6 +136,7 @@ class FactWriter:
                 data_hash=data_hash,
                 vector=vector,
                 attributed_to=attributed_to,
+                source=source,
             )
             if memory_id is None:  # 并发写入抢先落库
                 result.duplicates += 1

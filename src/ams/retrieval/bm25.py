@@ -16,6 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from ams.clock import utc_now_iso
 from ams.config import Config
 from ams.retrieval.semantic import RETRIEVABLE_TYPES
 from ams.retrieval.types import RankedPath
@@ -35,6 +36,18 @@ class _Doc:
     agent_id: str
     project_id: str
     memory_type: str
+    # 可见性三列：过期会在不改行的情况下"到点"，所以过滤必须发生在查询时，
+    # 不能在建索引时就把文档丢掉。
+    expires_at: str | None = None
+    superseded_by: str | None = None
+    forgotten_at: str | None = None
+
+    def visible(self, now: str, include_forgotten: bool) -> bool:
+        if include_forgotten:
+            return True
+        if self.forgotten_at is not None or self.superseded_by is not None:
+            return False
+        return self.expires_at is None or self.expires_at > now
 
 
 @dataclass(slots=True)
@@ -43,7 +56,7 @@ class Bm25Index:
 
     config: Config
     _docs: dict[str, _Doc] = field(default_factory=dict)
-    _snapshot: tuple[int, str | None] = (0, None)
+    _snapshot: tuple = (0, None, 0, 0, 0, None)
     _loaded: bool = False
 
     # ------------------------------------------------------------ 生命周期
@@ -59,7 +72,8 @@ class Bm25Index:
         self._docs.clear()
         placeholders = ", ".join("?" for _ in RETRIEVABLE_TYPES)
         rows = db.query(
-            "SELECT id, text_lemmatized, tenant_id, user_id, agent_id, project_id, memory_type "
+            "SELECT id, text_lemmatized, tenant_id, user_id, agent_id, project_id, memory_type, "
+            f"expires_at, superseded_by, forgotten_at "
             f"FROM memories WHERE memory_type IN ({placeholders})",
             RETRIEVABLE_TYPES,
         )
@@ -72,6 +86,9 @@ class Bm25Index:
                 agent_id=row["agent_id"],
                 project_id=row["project_id"],
                 memory_type=row["memory_type"],
+                expires_at=row["expires_at"],
+                superseded_by=row["superseded_by"],
+                forgotten_at=row["forgotten_at"],
             )
         self._snapshot = self._current_snapshot(db)
         self._loaded = True
@@ -82,6 +99,10 @@ class Bm25Index:
         text_lemmatized: str,
         scope: Scope,
         memory_type: str = "atomic_fact",
+        *,
+        expires_at: str | None = None,
+        superseded_by: str | None = None,
+        forgotten_at: str | None = None,
     ) -> None:
         columns = scope.columns()
         tokens = text_lemmatized.split()
@@ -93,6 +114,9 @@ class Bm25Index:
             agent_id=columns["agent_id"],
             project_id=columns["project_id"],
             memory_type=memory_type,
+            expires_at=expires_at,
+            superseded_by=superseded_by,
+            forgotten_at=forgotten_at,
         )
 
     def remove(self, memory_id: str) -> None:
@@ -103,8 +127,15 @@ class Bm25Index:
 
     # ------------------------------------------------------------ 打分
 
-    def score(self, scope: Scope, query_tokens: Sequence[str]) -> list[tuple[str, float]]:
-        subset = self._scoped(scope)
+    def score(
+        self,
+        scope: Scope,
+        query_tokens: Sequence[str],
+        *,
+        now: str | None = None,
+        include_forgotten: bool = False,
+    ) -> list[tuple[str, float]]:
+        subset = self._scoped(scope, now=now, include_forgotten=include_forgotten)
         if not subset or not query_tokens:
             return []
         total = len(subset)
@@ -126,13 +157,22 @@ class Bm25Index:
         return results
 
     def search(
-        self, db: Database, scope: Scope, query_tokens: Sequence[str], top_n: int | None = None
+        self,
+        db: Database,
+        scope: Scope,
+        query_tokens: Sequence[str],
+        top_n: int | None = None,
+        *,
+        now: str | None = None,
+        include_forgotten: bool = False,
     ) -> RankedPath:
         limit = self.config.top_n_bm25 if top_n is None else top_n
         self.ensure_fresh(db)
         if limit <= 0:
             return RankedPath(name="bm25", ids=())
-        scored = self.score(scope, query_tokens)[:limit]
+        scored = self.score(
+            scope, query_tokens, now=now, include_forgotten=include_forgotten
+        )[:limit]
         return RankedPath(
             name="bm25",
             ids=tuple(memory_id for memory_id, _ in scored),
@@ -141,8 +181,15 @@ class Bm25Index:
 
     # ------------------------------------------------------------ 内部
 
-    def _scoped(self, scope: Scope) -> dict[str, _Doc]:
+    def _scoped(
+        self,
+        scope: Scope,
+        *,
+        now: str | None = None,
+        include_forgotten: bool = False,
+    ) -> dict[str, _Doc]:
         columns = scope.columns()
+        moment = now or utc_now_iso()
         return {
             memory_id: doc
             for memory_id, doc in self._docs.items()
@@ -151,17 +198,37 @@ class Bm25Index:
             and doc.user_id == columns["user_id"]
             and doc.agent_id == columns["agent_id"]
             and doc.project_id == columns["project_id"]
+            and doc.visible(moment, include_forgotten)
         }
 
     @staticmethod
-    def _current_snapshot(db: Database) -> tuple[int, str | None]:
+    def _current_snapshot(db: Database) -> tuple[int, str | None, int, int, int, str | None]:
+        """文档集指纹：行数、最新创建时间、三种"不可见"状态的计数与最晚过期时间。
+
+        遗忘会**改写已有行**而不改变行数，只用 ``count(*)`` 会让内存索引停留在
+        "这些记忆仍然可见"的旧状态上；把三个状态计数纳入指纹，任何遗忘/恢复都会
+        在下次检索时触发重建。``expires_at`` 的取值也进指纹：改过期时间同样要重建。
+        """
         placeholders = ", ".join("?" for _ in RETRIEVABLE_TYPES)
         row = db.query_one(
-            f"SELECT count(*) AS total, max(created_at) AS latest FROM memories "
-            f"WHERE memory_type IN ({placeholders})",
+            "SELECT count(*) AS total, max(created_at) AS latest, "
+            "sum(forgotten_at IS NOT NULL) AS forgotten, "
+            "sum(superseded_by IS NOT NULL) AS superseded, "
+            "sum(expires_at IS NOT NULL) AS expiring, "
+            f"max(expires_at) AS latest_expiry "
+            f"FROM memories WHERE memory_type IN ({placeholders})",
             RETRIEVABLE_TYPES,
         )
-        return (int(row["total"]), row["latest"]) if row is not None else (0, None)
+        if row is None:
+            return (0, None, 0, 0, 0, None)
+        return (
+            int(row["total"]),
+            row["latest"],
+            int(row["forgotten"] or 0),
+            int(row["superseded"] or 0),
+            int(row["expiring"] or 0),
+            row["latest_expiry"],
+        )
 
 
 def tokens_of(text: str) -> list[str]:

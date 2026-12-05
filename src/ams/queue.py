@@ -149,8 +149,17 @@ class TaskQueue:
             )
             return int(cursor.rowcount or 0)
 
-    def pending_count(self) -> int:
-        return int(self.db.scalar("SELECT count(*) FROM task_queue WHERE status = 'queued'") or 0)
+    def pending_count(self, task_type: str | None = None) -> int:
+        """待办任务数；给 ``task_type`` 时只数该类（用于入队的自我限流）。"""
+        if task_type is None:
+            return int(self.db.scalar("SELECT count(*) FROM task_queue WHERE status = 'queued'") or 0)
+        return int(
+            self.db.scalar(
+                "SELECT count(*) FROM task_queue WHERE status = 'queued' AND task_type = ?",
+                (task_type,),
+            )
+            or 0
+        )
 
     def depth(self) -> dict[str, int]:
         rows = self.db.query("SELECT status, count(*) AS total FROM task_queue GROUP BY status")

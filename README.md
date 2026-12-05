@@ -8,7 +8,7 @@
 ```bash
 pip install jieba sqlite-vec PyYAML      # 运行时依赖
 pip install -e .                          # 可选：安装本包
-python -W ignore -m pytest -q             # 237 个测试（含真实数据评测 8 项）
+python -W ignore -m pytest -q             # 321 个测试（含真实数据评测 8 项）
 ```
 
 ## 快速开始
@@ -23,11 +23,13 @@ config = Config(
     side_llm_endpoint="http://side-llm.local/v1",   # 旁路 LLM，与会话 LLM 分开
     side_llm_model="side-model",
     session_llm_endpoint="http://main.local/v1",    # 仅用于启动校验：两者不得相同
+    decay_enabled=False,                            # 衰减默认关闭，关闭时排序与未实现前逐条一致
 )
 scope = Scope(tenant_id="t1", user_id="u1")
 
 with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
     ams.add_fact("我花生过敏", scope)                        # §5.1 原子事实
+    ams.add_fact("我花生过敏", scope, source="manual")        # 用户显式要求记住 → 不被自动取代
     ams.add_lesson(task_context, scope, project_root=P)      # §5.2 经验教训（双轨）
     ams.add_procedural(trace, scope, success=True)           # §5.1.5 程序性记忆
     ams.record_procedural_outcome(memory_id, True)           # C2 命中回写
@@ -35,6 +37,16 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 
     result = ams.search("部署 故障", scope, project_root=P)     # §7 四路 + RRF
     block = ams.inject("部署 故障", scope, project_root=P)      # §8 上下文注入（role=system）
+    ams.record_access([memory_id], background=False)          # 衰减要用的访问记录（显式）
+
+    ams.forget_memory(memory_id, scope, reason="user")       # 遗忘：软删除（可恢复）
+    ams.restore_memory(memory_id, scope)                     # 保留期内恢复
+    ams.set_memory_expiry(memory_id, scope, "2027-01-01T00:00:00Z")
+    ams.supersede_memory(old_id, scope, by_memory_id=new_id) # 系统自动取代（manual 受保护）
+    ams.forget_scope(scope, hard=True)                       # 批量：首次只返回预览
+    ams.forget_scope(scope, hard=True, confirm=True)         # 二次调用才真正执行
+    ams.purge_memory(memory_id, scope, confirm=True)         # 硬删除：后端校验 confirm
+    ams.run_forgetting_maintenance()                         # §2.4 五类清理与校验
 
     ams.list_pending_approvals()                             # §10.3
     ams.resolve_approval(approval_id, "approved")            # §6.1 状态机
@@ -44,11 +56,44 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 `Ams` 只依赖两个注入点：`side_llm`（旁路 LLM）与 `embeddings`（嵌入模型）。
 会话 LLM 从不进入本库——§9.1.3 的硬约束由"只有这两个注入点"结构性保证。
 
+## 宿主循环契约
+
+库内不内置定时器（§6.8），后台写入与访问记录都是**入队**，需要宿主驱动。周期由配置声明、
+由 `drain_due()` 判定，不散落在宿主代码里：
+
+```python
+while running:
+    if ams.drain_due():        # config.task_drain_interval_s，默认 5 秒
+        ams.process_tasks()    # 领取 → 执行 → 完成即物理删除
+```
+
+- `add_fact/add_lesson(background=True)`、`inject(..., record_access=True)` 都只是入队；
+- 访问记录入队超过 `access_record_queue_cap` 时**跳过**本次记录——宁可少记，也不让写量无限增长；
+- 要即时生效就用 `ams.record_access(ids, background=False)`：同步单条 UPDATE，不经过队列。
+
+## 遗忘与衰减配置默认值
+
+| 配置项 | 默认值 | 含义 |
+| :--- | :--- | :--- |
+| `decay_enabled` | `False` | 衰减总开关；关闭时排序与未实现衰减前逐条一致 |
+| `decay_half_life_days` | `30.0` | 冷热权重的半衰期：一个月不用，冷热分减半 |
+| `decay_access_saturation` | `5.0` | 访问频次的饱和点：再多的次数也不再加分 |
+| `decay_weight` | `0.35` | 冷热与频次的混合权重（冷热占比） |
+| `decay_scale_min` / `decay_scale_max` | `0.6` / `1.0` | 乘子上/下界；最冷记忆只降到 0.6 倍，不会接近零 |
+
+| 配置项 | 默认值 | 含义 |
+| :--- | :--- | :--- |
+| `soft_delete_retention_days` | `30` | 软删除保留期；隐私请求跳过它，下次清理直接物理删除 |
+| `orphan_entity_retention_days` | `180` | 孤实体保留期，必须 ≥ 软删除保留期的 2 倍（启动期校验） |
+| `forget_batch_preview_threshold` | `50` | 批量遗忘影响行数超过它时，首次调用只返回预览 |
+| `access_record_queue_cap` | `1000` | 访问记录入队上限，超限即跳过记录 |
+| `task_drain_interval_s` | `5.0` | 宿主驱动队列的建议周期（`drain_due()` 用它判定） |
+
 ## 模块地图
 
 | 说明书章节 | 实现 |
 | :--- | :--- |
-| §4.1–4.4 数据模型 | `storage/migrations/001_init.sql`、`memories/store.py`、`skills/model.py` |
+| §4.1–4.4 数据模型 | `storage/migrations/001_init.sql`、`storage/migrations/002_forgetting.sql`、`memories/store.py`、`skills/model.py` |
 | §4.5 实体链接 | `entities/{extract,store,linker}.py` |
 | §5.1 原子事实 | `memories/{extract,store,writer}.py` |
 | §5.1.5 程序性记忆 | `memories/procedural.py` |
@@ -64,10 +109,11 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 | §10 接口 | `service.py`（门面）、`queue.py` + `worker.py`（异步） |
 | §11 工程注意 | 原子追加 SQL、临时文件 + rename、审批门禁、索引双写、启动时 `.pending/` 重建、容量淘汰维护任务 |
 | §12 验收 | `tests/test_acceptance.py` |
+| 遗忘与衰减（增量指令） | `memories/store.py`（四形态）、`entities/store.py`（链接迁移）、`retrieval/{visibility,decay}.py`、`maintenance/forgetting.py` |
 
 ## 关键设计决定
 
-全部实现层判断记录在 `docs/adr/0001-foundation.md`（I1–I26）。最需要先读的几条：
+全部实现层判断记录在 `docs/adr/0001-foundation.md`（I1–I46）。最需要先读的几条：
 
 - **I1** scope 缺省分量落库为空串（SQLite 唯一索引把 NULL 视为互不相等）。
 - **I6** vec0 索引用 `tenant_id` 分区键 + cosine 距离（aux 列在 KNN 上不可过滤）。
@@ -75,6 +121,15 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 - **I16** 已决审批写 DB 索引、`.pending/` 只留待决事项。
 - **I17** 审批门禁只拦 `global` + `status=active` 的写入。
 - **I22** 队列失败退避重排，5 次后清理并把记录交还调用方。
+- **I33** `source`（manual/auto）与 `attributed_to` 正交：取代只保护用户显式写入的记忆。
+- **I37** 软删除的链接迁移是单条 UPDATE（移除 + 追加 + 计数递减 + 幂等守卫）。
+- **I39** 物理删除只有 `hard_delete(confirm=True)` 一条路径，没有免确认入口。
+- **I42** BM25 索引指纹含"不可见状态计数"，否则软删后内存索引会残留已遗忘文档。
+- **I43** 衰减只乘在融合后的最终分数上，`rrf_fuse` 不动；默认关闭且最冷不低于 0.6 倍。
+- **I44** 读路径默认不写库：访问记录要显式开启，入队还有上限兜底。
+
+**兼容策略**：系统尚未上线，因此不做兼容层——接口调整直接替换，不保留转发方法或别名（I39、I46）。
+上线之后才需要开始考虑弃用周期。
 
 ## 真实数据评测
 
@@ -107,3 +162,8 @@ python -W ignore -m pytest tests/test_real_data_eval.py -q
 
 1. **源记忆变更的自动监听**（§6.3 触发条件 1）：`update_skill(trigger="source_changed")` 已实现，但没有任何接口修改既有记忆的内容，因此还没有触发点。
 2. **启动时全量一致性校验**（§6.5）：能力在 `Ams.verify_consistency()`，是否在启动时调用由宿主决定——因为校验可能触发旁路 LLM，库不擅自增加启动延迟。
+3. **遗忘维护的定时驱动**：`maintenance/forgetting.py` 的五个任务可独立或一次性触发，但库内不内置定时器（与 §6.8 既有约定一致），周期由宿主 cron / 事件循环负责。
+4. **访问记录的落库时机**：默认不记录（读路径只读）。要给衰减喂数据，用
+   `ams.record_access(ids, background=False)` 同步写，或 `inject(..., record_access=True)`
+   入队后由宿主调用 `process_tasks()`——队列同类待办超过 `access_record_queue_cap` 时会跳过记录。
+5. **衰减参数的调参依据**：默认值（半衰期 30 天 / 饱和点 5 / 最冷 0.6 倍）是保守取值，没有离线评测支撑——`bench/` 目前只评测召回与实体链接，没有“顺序合理性”的标注数据。
