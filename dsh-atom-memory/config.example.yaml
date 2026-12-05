@@ -1,0 +1,61 @@
+# dsh-atom-memory 插件配置示例
+#
+# 这份文件展示 cordis.patch.yml 中 `dsh-atom-memory` 行的 config 支持的全部字段。
+# 实际生效的配置写在 profile 的 cordis.patch.yml（或 plugin_manager 安装后的行内），
+# 本文件仅作为模板；字段名与《DSH-Memory Plugin 设计说明书》§8 保持一致。
+
+# ---- 后端连接 ---------------------------------------------------------------
+ams_endpoint: sidecar          # 目前只支持 sidecar（进程内 Python 桥）。http 预留给远程 AMS。
+ams_config_path: ""            # AMS 自己的 YAML 配置文件；为空则用下方字段构造 Config
+ams_python: python             # Python 可执行文件（需要已安装 jieba / sqlite-vec / PyYAML）
+ams_lib_path: ""               # `ams` 包所在目录（如 D:\Coding\dsh-atom-memory\src）；为空则要求已 pip install -e .
+ams_db_path: ""                # 覆盖 AMS config 的 db_path；为空时使用 AMS 默认 ams.sqlite3
+ams_embedding_endpoint: ""     # OpenAI 兼容 embeddings 端点，如 https://api.openai.com/v1
+ams_embedding_model: text-embedding-3-small
+ams_embedding_dim: 1024
+ams_embedding_api_key: ""
+ams_side_llm_endpoint: ""      # OpenAI 兼容 chat/completions 端点，旁路 LLM（不得与 DSH 会话 LLM 相同）
+ams_side_llm_model: ""
+ams_side_llm_api_key: ""
+ams_fallback_mode: heuristic   # heuristic：无旁路 LLM 时用确定性启发式抽取；strict：写入直接失败
+tenant_id: dsh                 # AMS scope：本机单用户部署的租户
+user_id: local                 # AMS scope：当前用户
+
+# ---- 读取调度（§4） ---------------------------------------------------------
+first_turn_preinject: true
+search_cache_ttl_seconds: 60
+search_max_per_session: 10
+search_timeout_seconds: 3
+preinject_max_results: 5
+
+# ---- 写入调度（§5） ---------------------------------------------------------
+fact_buffer_max_turns: 10
+fact_buffer_max_messages: 20
+fact_buffer_idle_minutes: 5
+forced_flush_on_session_end: true
+deterministic_rules_enabled: true
+deterministic_rules_path: ./rules.yaml
+
+# ---- 生命周期钩子（§6） -----------------------------------------------------
+# DSH 不提供 TaskContext（outcome + trace），因此教训/程序性记忆管道默认关闭；
+# 打开后使用"回合推导"的 TaskContext（task_type=chat，outcome=success）。
+enable_task_end_hook: false
+enable_procedural_on_success: false
+
+# ---- 提示词（§3.3） ---------------------------------------------------------
+prompt_fragments_enabled: true
+prompt_version: v1             # 对应 prompts/strategy_<version>.md / dynamic_<version>.md
+prompts_dir: ""                # 覆盖提示词目录
+
+# ---- 设置页面（§13） --------------------------------------------------------
+settings_tab_enabled: true
+graph_max_nodes: 200
+export_include_vectors_default: true
+import_max_file_size_mb: 2048
+
+# ---- 降级（§7） -------------------------------------------------------------
+retry_queue_max_size: 100
+retry_max_attempts: 3
+bridge_request_timeout_ms: 15000
+bridge_start_timeout_ms: 20000
+bridge_drain_interval_ms: 5000

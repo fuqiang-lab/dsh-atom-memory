@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Atom Memory",
+    "description": "Long-term memory backed by the Agent Memory System: recalls related memories before the first turn, captures explicit preferences and constraints, and offers a Memory page in Settings. Requires the AMS Python library.",
+    "detail": "docs/DETAIL.md"
+  }
+}

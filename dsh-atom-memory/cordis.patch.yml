@@ -1,0 +1,40 @@
+# dsh-atom-memory bundle layer.
+#
+# Inserts the Host half (tools, prompt layers, lifecycle hooks) and the Client
+# half (Settings → Memory section) of the DSH memory plugin. The backend is the
+# AMS Python library, reached through `bridge/ams_bridge.py` as a stdio
+# JSON-RPC sidecar; see docs/DESIGN.md for the mapping of the design
+# specification onto DSH extension points.
+
+- insert:
+    - id: dsh-atom-memory
+      name: dsh-atom-memory
+      config:
+        ams_endpoint: sidecar
+        tenant_id: dsh
+        user_id: local
+
+        first_turn_preinject: true
+        search_cache_ttl_seconds: 60
+        search_max_per_session: 10
+        search_timeout_seconds: 3
+
+        fact_buffer_max_turns: 10
+        fact_buffer_max_messages: 20
+        fact_buffer_idle_minutes: 5
+        forced_flush_on_session_end: true
+        deterministic_rules_path: ./rules.yaml
+        deterministic_rules_enabled: true
+
+        # DSH does not expose a TaskContext (outcome + trace); keep the
+        # lesson/procedural pipeline off unless a deployment opts in.
+        enable_task_end_hook: false
+        enable_procedural_on_success: false
+
+        prompt_fragments_enabled: true
+        prompt_version: v1
+
+        settings_tab_enabled: true
+        graph_max_nodes: 200
+        export_include_vectors_default: true
+        import_max_file_size_mb: 2048

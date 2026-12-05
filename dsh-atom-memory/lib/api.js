@@ -1,0 +1,247 @@
+/**
+ * Settings page transport (design §13).
+ *
+ * The Client half fetches this exact route. It lives on the authenticated
+ * `/api` bridge (`ctx.connection.fetch`), so the page's signed cookie is the
+ * only credential and no cross-origin surface is opened. The Host never reads
+ * the AMS database: every action is forwarded to the sidecar.
+ */
+
+import { Buffer } from 'node:buffer';
+
+const ROUTE_PATH = '/api/atom-memory';
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function fail(error, code = 'error', status = 200) {
+  return json(
+    {
+      ok: false,
+      error: { code, message: error instanceof Error ? error.message : String(error) },
+    },
+    status,
+  );
+}
+
+function flag(value) {
+  return value === '1' || value === 'true';
+}
+
+function intParam(params, name, fallback, min, max) {
+  const raw = params.get(name);
+  if (raw === null || raw === '') return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+function allowed(value, set) {
+  return typeof value === 'string' && set.has(value) ? value : null;
+}
+
+const TYPES = new Set(['atomic_fact', 'lesson', 'procedural']);
+const SOURCES = new Set(['manual', 'auto', 'user_manual', 'auto_extracted']);
+const STATUSES = new Set(['normal', 'superseded', 'expired', 'forgotten']);
+
+/**
+ * @param {{ runtime: import('./runtime.js').MemoryRuntime, config: object, logger: object }} deps
+ */
+export function createSettingsHandler({ runtime, config, logger }) {
+  async function handleGet(request) {
+    const url = new URL(request.url);
+    const params = url.searchParams;
+    const action = params.get('action') ?? 'health';
+
+    if (action === 'health') {
+      const status = await runtime.health();
+      return json({
+        ok: true,
+        backend: { available: status.available, detail: status.detail },
+        scope: { tenant_id: config.tenantId, user_id: config.userId },
+        config: {
+          graph_max_nodes: config.graphMaxNodes,
+          export_include_vectors_default: config.exportIncludeVectorsDefault,
+          import_max_file_size_mb: config.importMaxFileSizeMb,
+        },
+        providers: status.health?.providers ?? null,
+      });
+    }
+
+    if (action === 'profile') {
+      const result = await runtime.listMemories({
+        page: 1,
+        page_size: 20,
+        source: 'manual',
+        status: 'normal',
+        memory_type: null,
+        query: null,
+      });
+      return json({ ok: true, memories: result.items, total: result.total });
+    }
+
+    if (action === 'list') {
+      const result = await runtime.listMemories({
+        page: intParam(params, 'page', 1, 1, 100000),
+        page_size: intParam(params, 'page_size', 20, 1, 100),
+        query: params.get('query')?.trim() || null,
+        memory_type: allowed(params.get('type'), TYPES),
+        source: allowed(params.get('source'), SOURCES),
+        status: allowed(params.get('status'), STATUSES),
+      });
+      return json({ ok: true, ...result });
+    }
+
+    if (action === 'graph') {
+      const maxNodes = intParam(params, 'max_nodes', config.graphMaxNodes, 1, 200);
+      const result = await runtime.exportGraph(maxNodes);
+      return json({ ok: true, ...result });
+    }
+
+    if (action === 'export') {
+      const includeVectors = params.has('include_vectors')
+        ? flag(params.get('include_vectors'))
+        : config.exportIncludeVectorsDefault;
+      const snapshot = await runtime.exportSnapshot(includeVectors);
+      const bytes = Buffer.from(snapshot.bytes ?? '', 'base64');
+      const stamp = new Date().toISOString().slice(0, 10);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'content-disposition': `attachment; filename="atom-memory-snapshot-${stamp}.json"`,
+          'cache-control': 'no-store',
+        },
+      });
+    }
+
+    return json({ ok: false, error: { code: 'bad_request', message: `unknown action: ${action}` } }, 400);
+  }
+
+  async function handlePost(request) {
+    const url = new URL(request.url);
+    const params = url.searchParams;
+    const action = params.get('action') ?? '';
+
+    if (action === 'import') {
+      const mode = params.get('mode') ?? '';
+      if (mode !== 'merge' && mode !== 'replace') {
+        return json({ ok: false, error: { code: 'bad_request', message: 'mode must be merge or replace' } }, 400);
+      }
+      const buffer = Buffer.from(await request.arrayBuffer());
+      const limit = config.importMaxFileSizeMb * 1024 * 1024;
+      if (buffer.length > limit) {
+        return json(
+          {
+            ok: false,
+            error: {
+              code: 'file_too_large',
+              message: `快照 ${(buffer.length / 1024 / 1024).toFixed(1)} MB 超过上限 ${config.importMaxFileSizeMb} MB`,
+            },
+          },
+          413,
+        );
+      }
+      const confirm = flag(params.get('confirm'));
+      const report = await runtime.importSnapshot(buffer.toString('base64'), mode, confirm);
+      return json({ ok: true, report });
+    }
+
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, error: { code: 'bad_request', message: 'body must be JSON' } }, 400);
+    }
+
+    switch (body?.action) {
+      case 'profile_save': {
+        const text = String(body.text ?? '').trim();
+        if (!text) {
+          return json({ ok: false, error: { code: 'bad_request', message: '画像内容不得为空' } }, 400);
+        }
+        if (text.length > 4000) {
+          return json({ ok: false, error: { code: 'bad_request', message: '画像内容过长（上限 4000 字）' } }, 400);
+        }
+        await runtime.ensureBackend();
+        const receipt = await runtime.bridge.call(
+          'add_fact',
+          {
+            texts: [text],
+            attributed_to: 'user',
+            source: 'manual',
+            background: false,
+            scope: runtime.scope,
+          },
+          Math.max(config.bridgeRequestTimeoutMs, 60000),
+        );
+        return json({
+          ok: true,
+          accepted: true,
+          count: Array.isArray(receipt.memory_ids) ? receipt.memory_ids.length : 0,
+          duplicates: receipt.duplicates ?? 0,
+          note: '记忆将在数秒内生效，可稍后在「记忆管理」查看和编辑。',
+        });
+      }
+
+      case 'update': {
+        const id = String(body.id ?? '').trim();
+        const data = String(body.data ?? '').trim();
+        if (!id || !data) {
+          return json({ ok: false, error: { code: 'bad_request', message: 'id 与 data 均为必填' } }, 400);
+        }
+        try {
+          const result = await runtime.updateMemory(id, data);
+          return json({ ok: true, ...result });
+        } catch (error) {
+          const code =
+            error.code === 'DuplicateMemoryError'
+              ? 'duplicate'
+              : error.code === 'InvalidScopeError'
+                ? 'invalid_scope'
+                : 'update_failed';
+          return json({ ok: false, error: { code, message: error.message } });
+        }
+      }
+
+      case 'delete': {
+        const id = String(body.id ?? '').trim();
+        if (!id) {
+          return json({ ok: false, error: { code: 'bad_request', message: 'id 为必填' } }, 400);
+        }
+        try {
+          const result = await runtime.forget(null, id);
+          return json({ ok: true, ...result });
+        } catch (error) {
+          return json({
+            ok: false,
+            error: { code: error.code === 'InvalidScopeError' ? 'invalid_scope' : 'delete_failed', message: error.message },
+          });
+        }
+      }
+
+      default:
+        return json({ ok: false, error: { code: 'bad_request', message: `unknown action: ${body?.action}` } }, 400);
+    }
+  }
+
+  return async function atomMemoryHandler(request) {
+    try {
+      if (request.method === 'GET' || request.method === 'HEAD') return await handleGet(request);
+      if (request.method === 'POST') return await handlePost(request);
+      return json({ ok: false, error: { code: 'method_not_allowed', message: request.method } }, 405);
+    } catch (error) {
+      logger.error?.(`atom-memory: settings request failed: ${error.stack ?? error.message}`);
+      return fail(error);
+    }
+  };
+}
+
+export { ROUTE_PATH };

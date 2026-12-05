@@ -1,0 +1,2030 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-atom-memory',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+
+    const API_BASE = '/api/atom-memory';
+    const CONFIRM_PHRASE = '确认替换';
+
+    const ZH_DICT = {
+      nav: '记忆',
+      title: '原子记忆',
+      scopeLabel: '作用域',
+      scopeLoading: '读取中…',
+      scopeUnavailable: '不可用',
+      backendUnavailable: '记忆后端当前不可用。',
+      backendDetailFallback: '后端未提供详细信息。',
+      healthError: '无法读取后端状态：{message}',
+      tabsLabel: '记忆页面切换',
+      tabProfile: '画像',
+      tabMemories: '记忆管理',
+      tabGraph: '图谱',
+      tabBackup: '保存与恢复',
+      loading: '加载中…',
+      save: '保存',
+      saving: '保存中…',
+      cancel: '取消',
+      edit: '编辑',
+      delete: '删除',
+      search: '搜索',
+      previous: '上一页',
+      next: '下一页',
+      pageInfo: '第 {page} / {pages} 页 · 共 {total} 条',
+      count: '共 {total} 条',
+      close: '关闭',
+
+      profileExplainer: '在这里写下你的身份、偏好、约束和背景。保存后，系统会在后台把它拆解为原子事实；画像记忆默认全局生效。',
+      profileAria: '用户画像内容',
+      profilePlaceholder: '我叫张三，是后端工程师，偏好简洁回答。我对花生过敏，不要推荐含花生的食物。',
+      profileQuickAdd: '快捷添加：',
+      profileChipIdentity: '身份',
+      profileChipPreference: '偏好',
+      profileChipConstraint: '约束',
+      profileChipBackground: '背景',
+      profileTemplateIdentity: '身份：我是……',
+      profileTemplatePreference: '偏好：我希望……',
+      profileTemplateConstraint: '约束：不要……',
+      profileTemplateBackground: '背景：……',
+      profileSave: '保存到记忆',
+      profileSaving: '保存中…',
+      profileSaved: '✓ 已保存',
+      profileAsyncNote: '记忆将在数秒内生效，可稍后在「记忆管理」查看和编辑',
+      profileNote: '后端提示：{note}',
+      profileSaveError: '保存失败：{message}',
+      profileListTitle: '已有画像',
+      profileListRefresh: '刷新画像',
+      profileEmpty: '还没有画像记忆。',
+      profileLoadError: '画像加载失败：{message}',
+
+      manageSearchPlaceholder: '搜索记忆内容',
+      manageSearchAria: '搜索记忆',
+      manageTypeFilter: '按类型筛选',
+      manageSourceFilter: '按来源筛选',
+      manageStatusFilter: '按状态筛选',
+      managePageSize: '每页条数',
+      manageGraph: '图谱',
+      manageAllTypes: '全部类型',
+      manageAllSources: '全部来源',
+      manageAllStatuses: '全部状态',
+      manageEmpty: '没有符合条件的记忆。',
+      manageLoadError: '记忆加载失败：{message}',
+      manageUpdated: '已保存修改。',
+      manageDeleted: '已删除，实体关联已同步清理。',
+      manageDeleteConfirm: '确认删除？',
+      manageDeleteError: '删除失败：{message}',
+      manageUpdateError: '保存失败：{message}',
+      manageEditAria: '编辑记忆内容',
+      manageRowActions: '记忆操作',
+      typeAtomicFact: '原子事实',
+      typeLesson: '经验教训',
+      typeProcedural: '程序性记忆',
+      sourceManual: '手动',
+      sourceAuto: '自动抽取',
+      statusNormal: '正常',
+      statusSuperseded: '已被取代',
+      statusExpired: '已过期',
+      statusForgotten: '已遗忘',
+      statusAria: '状态：{status}',
+
+      graphBanner: '此视图展示实体共现关系，用于理解记忆的关联结构。它不支持关系推理（如「谁的上司是谁」），仅用于浏览。',
+      graphAria: '实体共现关系图',
+      graphRefresh: '刷新图谱',
+      graphLoadError: '图谱加载失败：{message}',
+      graphEmpty: '还没有可展示的实体。',
+      graphTruncated: '仅展示前 {count} 个实体',
+      graphSummary: '{nodes} 个实体 · {edges} 条关联',
+      graphSelectHint: '点击节点查看该实体的关联记忆。',
+      graphPanelTitle: '实体详情',
+      graphMentionCount: '提及 {count} 次',
+      graphMemoryIds: '关联记忆 ID',
+      graphNoMemoryIds: '没有关联记忆。',
+      graphClosePanel: '关闭实体详情',
+      graphEntityAria: '查看实体 {name}',
+      graphEdgeTitle: '共同出现在 {count} 条记忆中',
+      entityPerson: '人物',
+      entityOrg: '组织',
+      entityProduct: '产品',
+      entityTool: '工具',
+      entityProject: '项目',
+      entityPlace: '地点',
+      entityEvent: '事件',
+      entityOther: '其他',
+
+      backupExportTitle: '导出记忆',
+      backupPrivacy: '导出文件包含你的个人记忆，请妥善保管，不要分享给不可信的人。',
+      backupAck: '我已了解',
+      backupAckRequired: '请先勾选「我已了解」再导出。',
+      backupIncludeVectors: '包含向量',
+      backupIncludeVectorsHint: '包含向量便于直接恢复；不包含可将文件缩小约 95%，但导入时可能需要重新计算向量。',
+      backupExport: '导出',
+      backupExporting: '导出中…',
+      backupExportStarted: '已开始下载导出文件。',
+      backupExportError: '导出失败：{message}',
+      backupImportTitle: '导入记忆',
+      backupChooseFile: '选择快照文件',
+      backupFileInputAria: '选择记忆快照文件',
+      backupNoFile: '尚未选择文件。',
+      backupFileSize: '文件大小：{size}',
+      backupFileTooLarge: '文件大小超过上限（{max} MB），后端可能拒绝导入。',
+      backupModeLegend: '导入模式',
+      backupModeMerge: '合并',
+      backupModeMergeRisk: '低风险：按去重追加，保留现有记忆',
+      backupModeReplace: '替换',
+      backupModeReplaceRisk: '高风险：清空当前账号的全部记忆后导入',
+      backupSelectMode: '请选择导入模式。',
+      backupReplaceWarning: '⚠ 替换模式将删除当前账号下的所有记忆，且不可恢复。',
+      backupConfirmHint: '请输入「{phrase}」以确认替换',
+      backupConfirmPlaceholder: '确认替换',
+      backupConfirmAria: '输入确认短语',
+      backupImport: '导入',
+      backupImporting: '导入中…',
+      backupImportReport: '导入 {imported} 条，跳过重复 {skipped} 条，失败 {failed} 条，用时 {ms} ms',
+      backupImportError: '导入失败：{message}',
+    };
+
+    const EN_DICT = {
+      nav: 'Memory',
+      title: 'Atom Memory',
+      scopeLabel: 'Scope',
+      scopeLoading: 'Loading…',
+      scopeUnavailable: 'Unavailable',
+      backendUnavailable: 'The memory backend is currently unavailable.',
+      backendDetailFallback: 'No further details were provided.',
+      healthError: 'Could not read backend status: {message}',
+      tabsLabel: 'Memory page tabs',
+      tabProfile: 'Profile',
+      tabMemories: 'Memories',
+      tabGraph: 'Graph',
+      tabBackup: 'Backup & Restore',
+      loading: 'Loading…',
+      save: 'Save',
+      saving: 'Saving…',
+      cancel: 'Cancel',
+      edit: 'Edit',
+      delete: 'Delete',
+      search: 'Search',
+      previous: 'Previous',
+      next: 'Next',
+      pageInfo: 'Page {page} / {pages} · {total} total',
+      count: '{total} total',
+      close: 'Close',
+
+      profileExplainer: 'Write your identity, preferences, constraints, and background here. After saving, the system breaks the text into atomic facts in the background; profile memories apply globally by default.',
+      profileAria: 'Profile text',
+      profilePlaceholder: "I'm Alex, a backend engineer, and I prefer concise answers. I'm allergic to peanuts, so do not recommend food containing peanuts.",
+      profileQuickAdd: 'Quick add:',
+      profileChipIdentity: 'Identity',
+      profileChipPreference: 'Preference',
+      profileChipConstraint: 'Constraint',
+      profileChipBackground: 'Background',
+      profileTemplateIdentity: 'Identity: I am …',
+      profileTemplatePreference: 'Preference: I prefer …',
+      profileTemplateConstraint: 'Constraint: Do not …',
+      profileTemplateBackground: 'Background: …',
+      profileSave: 'Save to memory',
+      profileSaving: 'Saving…',
+      profileSaved: '✓ Saved',
+      profileAsyncNote: 'Memories take effect within a few seconds. You can view and edit them later in Memories.',
+      profileNote: 'Backend note: {note}',
+      profileSaveError: 'Could not save: {message}',
+      profileListTitle: 'Existing profile memories',
+      profileListRefresh: 'Refresh profile',
+      profileEmpty: 'No profile memories yet.',
+      profileLoadError: 'Could not load profile: {message}',
+
+      manageSearchPlaceholder: 'Search memory content',
+      manageSearchAria: 'Search memories',
+      manageTypeFilter: 'Filter by type',
+      manageSourceFilter: 'Filter by source',
+      manageStatusFilter: 'Filter by status',
+      managePageSize: 'Rows per page',
+      manageGraph: 'Graph',
+      manageAllTypes: 'All types',
+      manageAllSources: 'All sources',
+      manageAllStatuses: 'All statuses',
+      manageEmpty: 'No memories match these filters.',
+      manageLoadError: 'Could not load memories: {message}',
+      manageUpdated: 'Changes saved.',
+      manageDeleted: 'Deleted; entity links were cleaned up.',
+      manageDeleteConfirm: 'Delete this memory?',
+      manageDeleteError: 'Could not delete: {message}',
+      manageUpdateError: 'Could not save: {message}',
+      manageEditAria: 'Edit memory content',
+      manageRowActions: 'Memory actions',
+      typeAtomicFact: 'Atomic fact',
+      typeLesson: 'Lesson',
+      typeProcedural: 'Procedural memory',
+      sourceManual: 'Manual',
+      sourceAuto: 'Auto-extracted',
+      statusNormal: 'Normal',
+      statusSuperseded: 'Superseded',
+      statusExpired: 'Expired',
+      statusForgotten: 'Forgotten',
+      statusAria: 'Status: {status}',
+
+      graphBanner: 'This view shows entity co-occurrence, which helps you understand how memories are connected. It does not support relational reasoning (such as "who is whose manager") and is for browsing only.',
+      graphAria: 'Entity co-occurrence graph',
+      graphRefresh: 'Refresh graph',
+      graphLoadError: 'Could not load graph: {message}',
+      graphEmpty: 'No entities to display yet.',
+      graphTruncated: 'Showing the first {count} entities',
+      graphSummary: '{nodes} entities · {edges} links',
+      graphSelectHint: 'Click a node to see that entity\'s linked memories.',
+      graphPanelTitle: 'Entity details',
+      graphMentionCount: 'Mentioned {count} times',
+      graphMemoryIds: 'Linked memory IDs',
+      graphNoMemoryIds: 'No linked memories.',
+      graphClosePanel: 'Close entity details',
+      graphEntityAria: 'View entity {name}',
+      graphEdgeTitle: 'Co-occurs in {count} memories',
+      entityPerson: 'Person',
+      entityOrg: 'Organization',
+      entityProduct: 'Product',
+      entityTool: 'Tool',
+      entityProject: 'Project',
+      entityPlace: 'Place',
+      entityEvent: 'Event',
+      entityOther: 'Other',
+
+      backupExportTitle: 'Export memories',
+      backupPrivacy: 'The exported file contains your personal memories. Keep it safe and do not share it with anyone you do not trust.',
+      backupAck: 'I understand',
+      backupAckRequired: 'Tick "I understand" before exporting.',
+      backupIncludeVectors: 'Include vectors',
+      backupIncludeVectorsHint: 'Including vectors makes restoration direct. Excluding them shrinks the file by about 95%, but importing may need to recompute vectors.',
+      backupExport: 'Export',
+      backupExporting: 'Exporting…',
+      backupExportStarted: 'Your export download has started.',
+      backupExportError: 'Export failed: {message}',
+      backupImportTitle: 'Import memories',
+      backupChooseFile: 'Choose a snapshot file',
+      backupFileInputAria: 'Choose a memory snapshot file',
+      backupNoFile: 'No file selected.',
+      backupFileSize: 'File size: {size}',
+      backupFileTooLarge: 'The file exceeds the {max} MB limit; the backend may reject the import.',
+      backupModeLegend: 'Import mode',
+      backupModeMerge: 'Merge',
+      backupModeMergeRisk: 'Low risk: de-duplicate and append, keeping existing memories',
+      backupModeReplace: 'Replace',
+      backupModeReplaceRisk: 'High risk: delete all memories in this account, then import',
+      backupSelectMode: 'Choose an import mode.',
+      backupReplaceWarning: '⚠ Replace mode deletes all memories in this account and cannot be undone.',
+      backupConfirmHint: 'Type "{phrase}" to confirm replacement',
+      backupConfirmPlaceholder: '确认替换',
+      backupConfirmAria: 'Type the confirmation phrase',
+      backupImport: 'Import',
+      backupImporting: 'Importing…',
+      backupImportReport: 'Imported {imported}, skipped duplicates {skipped}, failed {failed} in {ms} ms',
+      backupImportError: 'Import failed: {message}',
+    };
+
+    const ENTITY_COLORS = {
+      person: '#4E79A7',
+      org: '#F28E2B',
+      product: '#59A14F',
+      tool: '#B07AA1',
+      project: '#E15759',
+      place: '#76B7B2',
+      event: '#EDC948',
+      other: '#8A8A8A',
+    };
+
+    const ENTITY_LABEL_KEYS = {
+      person: 'entityPerson',
+      org: 'entityOrg',
+      product: 'entityProduct',
+      tool: 'entityTool',
+      project: 'entityProject',
+      place: 'entityPlace',
+      event: 'entityEvent',
+      other: 'entityOther',
+    };
+
+    const TYPE_LABEL_KEYS = {
+      atomic_fact: 'typeAtomicFact',
+      lesson: 'typeLesson',
+      procedural: 'typeProcedural',
+      procedural_memory: 'typeProcedural',
+    };
+
+    const SOURCE_LABEL_KEYS = {
+      manual: 'sourceManual',
+      user_manual: 'sourceManual',
+      auto: 'sourceAuto',
+      auto_extracted: 'sourceAuto',
+    };
+
+    const STATUS_LABEL_KEYS = {
+      normal: 'statusNormal',
+      superseded: 'statusSuperseded',
+      expired: 'statusExpired',
+      forgotten: 'statusForgotten',
+    };
+
+    const S = {
+      page: {
+        width: '100%',
+        maxWidth: 720,
+        margin: '0 auto',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 16,
+        boxSizing: 'border-box',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 13,
+        lineHeight: 1.55,
+      },
+      header: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+      },
+      headerRow: {
+        display: 'flex',
+        alignItems: 'baseline',
+        justifyContent: 'space-between',
+        gap: 12,
+        flexWrap: 'wrap',
+      },
+      title: {
+        margin: 0,
+        fontSize: 14,
+        fontWeight: 600,
+        lineHeight: 1.3,
+      },
+      scope: {
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: 12,
+        lineHeight: 1.5,
+        overflowWrap: 'anywhere',
+      },
+      tabs: {
+        display: 'flex',
+        gap: 8,
+        flexWrap: 'wrap',
+        paddingBottom: 12,
+        borderBottom: '1px solid var(--dsw-alias-border-l1)',
+      },
+      panel: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 16,
+        minWidth: 0,
+      },
+      stack: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 12,
+        minWidth: 0,
+      },
+      card: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        padding: 14,
+        borderRadius: 12,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        minWidth: 0,
+        boxSizing: 'border-box',
+      },
+      subheading: {
+        margin: 0,
+        fontSize: 14,
+        fontWeight: 600,
+        lineHeight: 1.35,
+      },
+      paragraph: {
+        margin: 0,
+        color: 'var(--dsw-alias-label-secondary)',
+        lineHeight: 1.55,
+      },
+      secondary: {
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: 12,
+        lineHeight: 1.55,
+      },
+      label: {
+        display: 'block',
+        fontSize: 13,
+        fontWeight: 600,
+        lineHeight: 1.5,
+      },
+      input: {
+        width: '100%',
+        boxSizing: 'border-box',
+        padding: '8px 10px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        font: 'inherit',
+        fontSize: 13,
+        lineHeight: 1.55,
+      },
+      select: {
+        width: 'auto',
+        minWidth: 110,
+        boxSizing: 'border-box',
+        padding: '6px 8px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        font: 'inherit',
+        fontSize: 13,
+        lineHeight: 1.55,
+      },
+      button: {
+        padding: '6px 12px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        cursor: 'pointer',
+        font: 'inherit',
+        fontSize: 13,
+        lineHeight: 1.4,
+      },
+      primaryButton: {
+        padding: '6px 12px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-brand-primary)',
+        background: 'var(--dsw-alias-brand-primary)',
+        color: '#fff',
+        cursor: 'pointer',
+        font: 'inherit',
+        fontSize: 13,
+        lineHeight: 1.4,
+      },
+      toolbar: {
+        display: 'flex',
+        gap: 8,
+        flexWrap: 'wrap',
+        alignItems: 'center',
+      },
+      searchInput: {
+        flex: '1 1 220px',
+        minWidth: 160,
+      },
+      row: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: 12,
+        borderRadius: 10,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        minWidth: 0,
+        boxSizing: 'border-box',
+      },
+      rowHeader: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+        flexWrap: 'wrap',
+      },
+      statusWrap: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        flexWrap: 'wrap',
+      },
+      rowActions: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        flexWrap: 'wrap',
+        justifyContent: 'flex-end',
+      },
+      meta: {
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: 12,
+        lineHeight: 1.5,
+        overflowWrap: 'anywhere',
+      },
+      memoryText: {
+        whiteSpace: 'pre-wrap',
+        overflowWrap: 'anywhere',
+        lineHeight: 1.55,
+      },
+      empty: {
+        padding: 20,
+        borderRadius: 8,
+        border: '1px dashed var(--dsw-alias-border-l2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        textAlign: 'center',
+        fontSize: 12,
+      },
+      listHeader: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+        flexWrap: 'wrap',
+      },
+      listHeaderRight: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        flexWrap: 'wrap',
+      },
+      checkRow: {
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: 8,
+        cursor: 'pointer',
+        lineHeight: 1.55,
+      },
+      radioRow: {
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: 8,
+        cursor: 'pointer',
+        lineHeight: 1.55,
+      },
+      radioText: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 1,
+        minWidth: 0,
+      },
+      actionsRow: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        flexWrap: 'wrap',
+      },
+      editBox: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: 10,
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        boxSizing: 'border-box',
+      },
+      successBox: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 4,
+        padding: '8px 10px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-state-success-primary)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+      },
+      srOnly: {
+        position: 'absolute',
+        width: 1,
+        height: 1,
+        padding: 0,
+        margin: -1,
+        overflow: 'hidden',
+        clip: 'rect(0, 0, 0, 0)',
+        whiteSpace: 'nowrap',
+        border: 0,
+      },
+      graphRow: {
+        display: 'flex',
+        gap: 16,
+        alignItems: 'flex-start',
+        flexWrap: 'wrap',
+      },
+      graphStage: {
+        flex: '1 1 420px',
+        minWidth: 0,
+        maxWidth: 640,
+      },
+      graphSvg: {
+        display: 'block',
+        width: '100%',
+        height: 'auto',
+        maxWidth: 640,
+        borderRadius: 12,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        overflow: 'visible',
+      },
+      graphPanel: {
+        flex: '1 1 220px',
+        minWidth: 200,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: 12,
+        borderRadius: 12,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        boxSizing: 'border-box',
+      },
+      graphPanelHeader: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+      },
+      mono: {
+        margin: 0,
+        paddingLeft: 18,
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        fontSize: 12,
+        lineHeight: 1.55,
+        overflowWrap: 'anywhere',
+      },
+    };
+
+    function buttonStyle(primary, disabled) {
+      const base = primary ? S.primaryButton : S.button;
+      if (!disabled) return base;
+      return Object.assign({}, base, { opacity: 0.55, cursor: 'not-allowed' });
+    }
+
+    function tabButtonStyle(active) {
+      if (!active) return S.button;
+      return Object.assign({}, S.button, {
+        background: 'var(--dsw-alias-bg-layer-2)',
+        borderColor: 'var(--dsw-alias-brand-primary)',
+        color: 'var(--dsw-alias-brand-primary)',
+      });
+    }
+
+    async function readJson(response) {
+      try {
+        return await response.json();
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function serverMessage(body) {
+      if (!body || !body.error) return '';
+      if (typeof body.error === 'string') return body.error;
+      if (typeof body.error.message === 'string' && body.error.message) return body.error.message;
+      if (typeof body.error.code === 'string' && body.error.code) return body.error.code;
+      return '';
+    }
+
+    function errorMessage(error) {
+      if (error && typeof error.message === 'string' && error.message) return error.message;
+      return String(error || 'Unknown error');
+    }
+
+    function buildApiUrl(params) {
+      const query = new URLSearchParams();
+      if (params) {
+        Object.keys(params).forEach(function (key) {
+          const value = params[key];
+          if (value === undefined || value === null || value === '') return;
+          query.set(key, String(value));
+        });
+      }
+      const suffix = query.toString();
+      return API_BASE + (suffix ? '?' + suffix : '');
+    }
+
+    async function apiGet(params) {
+      const response = await fetch(buildApiUrl(params), {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      });
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(serverMessage(body) || 'HTTP ' + response.status);
+      if (!body || body.ok !== true) throw new Error(serverMessage(body) || 'Request failed');
+      return body;
+    }
+
+    async function apiPost(payload) {
+      const response = await fetch(API_BASE, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(serverMessage(body) || 'HTTP ' + response.status);
+      if (!body || body.ok !== true) throw new Error(serverMessage(body) || 'Request failed');
+      return body;
+    }
+
+    function snapshotFilename() {
+      const now = new Date();
+      const pad = function (value) { return String(value).padStart(2, '0'); };
+      return 'atom-memory-snapshot-' + now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + '.json';
+    }
+
+    async function downloadSnapshot(includeVectors) {
+      const response = await fetch(API_BASE + '?action=export&include_vectors=' + (includeVectors ? '1' : '0'), {
+        method: 'GET',
+        credentials: 'same-origin',
+      });
+      if (!response.ok) {
+        const body = await readJson(response);
+        throw new Error(serverMessage(body) || 'HTTP ' + response.status);
+      }
+      const blob = await response.blob();
+      if (blob.size <= 65536) {
+        let envelope = null;
+        try {
+          envelope = JSON.parse(await blob.text());
+        } catch (error) {
+          envelope = null;
+        }
+        if (envelope && envelope.ok === false) {
+          throw new Error(serverMessage(envelope) || 'Export failed');
+        }
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = snapshotFilename();
+      anchor.rel = 'noopener';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(function () {
+        URL.revokeObjectURL(objectUrl);
+      }, 1000);
+    }
+
+    async function importSnapshotFile(file, mode, confirmed) {
+      const response = await fetch(API_BASE + '?action=import&mode=' + encodeURIComponent(mode) + '&confirm=' + (confirmed ? 'true' : 'false'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-atom-memory-filename': file.name,
+        },
+        body: file,
+      });
+      const body = await readJson(response);
+      if (!response.ok) throw new Error(serverMessage(body) || 'HTTP ' + response.status);
+      if (!body || body.ok !== true) throw new Error(serverMessage(body) || 'Request failed');
+      return body;
+    }
+
+    function toPositiveInt(value, fallback) {
+      const number = Number(value);
+      return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
+    }
+
+    function formatDateTime(value) {
+      if (value === undefined || value === null || value === '') return '';
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return String(value);
+      try {
+        return date.toLocaleString(undefined, {
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+      } catch (error) {
+        return date.toLocaleString();
+      }
+    }
+
+    function formatBytes(bytes) {
+      const value = Number(bytes);
+      if (!Number.isFinite(value) || value < 0) return '';
+      if (value < 1024) return value + ' B';
+      const units = ['KB', 'MB', 'GB'];
+      let scaled = value / 1024;
+      let index = 0;
+      while (scaled >= 1024 && index < units.length - 1) {
+        scaled = scaled / 1024;
+        index += 1;
+      }
+      return (scaled >= 10 ? scaled.toFixed(1) : scaled.toFixed(2)) + ' ' + units[index];
+    }
+
+    function labelled(value, keys, t, fallback) {
+      const key = keys[String(value || '').toLowerCase()];
+      if (key) return t(key);
+      if (value === undefined || value === null || value === '') return fallback;
+      return String(value);
+    }
+
+    function memoryTypeLabel(value, t) {
+      return labelled(value, TYPE_LABEL_KEYS, t, '—');
+    }
+
+    function sourceLabel(value, t) {
+      return labelled(value, SOURCE_LABEL_KEYS, t, '—');
+    }
+
+    function statusLabel(value, t) {
+      return labelled(value, STATUS_LABEL_KEYS, t, '—');
+    }
+
+    function entityLabel(value, t) {
+      return labelled(value, ENTITY_LABEL_KEYS, t, t('entityOther'));
+    }
+
+    function entityColor(value) {
+      const key = String(value || '').toLowerCase();
+      return ENTITY_COLORS[key] || ENTITY_COLORS.other;
+    }
+
+    function statusColor(status) {
+      if (status === 'normal') return 'var(--dsw-alias-state-success-primary)';
+      if (status === 'expired') return 'var(--dsw-alias-state-warn-primary)';
+      if (status === 'forgotten') return 'var(--dsw-alias-state-error-primary)';
+      return 'var(--dsw-alias-state-idle-primary)';
+    }
+
+    function memoryText(memory) {
+      if (!memory) return '';
+      const data = memory.data;
+      if (data === undefined || data === null) return '';
+      if (typeof data === 'string') return data;
+      if (typeof data === 'object') {
+        if (typeof data.text === 'string') return data.text;
+        if (typeof data.content === 'string') return data.content;
+        try {
+          return JSON.stringify(data, null, 2);
+        } catch (error) {
+          return String(data);
+        }
+      }
+      return String(data);
+    }
+
+    function truncateName(value) {
+      const characters = Array.from(String(value === undefined || value === null ? '' : value));
+      if (characters.length <= 12) return characters.join('');
+      return characters.slice(0, 12).join('') + '…';
+    }
+
+    function graphLayout(rawNodes) {
+      const nodes = Array.isArray(rawNodes) ? rawNodes.slice() : [];
+      const mentions = function (node) {
+        const number = Number(node && node.mention_count);
+        return Number.isFinite(number) && number > 0 ? number : 0;
+      };
+      nodes.sort(function (a, b) {
+        const difference = mentions(b) - mentions(a);
+        if (difference !== 0) return difference;
+        const aName = String((a && a.canonical_name) || '');
+        const bName = String((b && b.canonical_name) || '');
+        if (aName !== bName) return aName < bName ? -1 : 1;
+        const aId = String((a && a.id) || '');
+        const bId = String((b && b.id) || '');
+        return aId < bId ? -1 : aId > bId ? 1 : 0;
+      });
+      const count = nodes.length;
+      const maxMention = Math.max(1, ...nodes.map(mentions));
+      const centerX = 320;
+      const centerY = 210;
+      const ring = 150;
+      return nodes.map(function (node, index) {
+        const angle = count === 1 ? 0 : (-Math.PI / 2) + ((2 * Math.PI * index) / count);
+        const x = count === 1 ? centerX : centerX + ring * Math.cos(angle);
+        const y = count === 1 ? centerY : centerY + ring * Math.sin(angle);
+        const radius = 6 + 10 * Math.sqrt(mentions(node) / maxMention);
+        return { node: node, x: x, y: y, r: radius };
+      });
+    }
+
+    function Banner(props) {
+      const kind = props.kind || 'info';
+      const color = kind === 'error'
+        ? 'var(--dsw-alias-state-error-primary)'
+        : kind === 'warn'
+          ? 'var(--dsw-alias-state-warn-primary)'
+          : kind === 'success'
+            ? 'var(--dsw-alias-state-success-primary)'
+            : 'var(--dsw-alias-label-secondary)';
+      return h('div', {
+        role: kind === 'error' ? 'alert' : 'status',
+        style: {
+          border: '1px solid var(--dsw-alias-border-l2)',
+          borderLeft: '3px solid ' + color,
+          borderRadius: 8,
+          background: 'var(--dsw-alias-bg-layer-2)',
+          color: color,
+          padding: '8px 10px',
+          fontSize: 12,
+          lineHeight: 1.55,
+          whiteSpace: 'pre-wrap',
+          overflowWrap: 'anywhere',
+          boxSizing: 'border-box',
+        },
+      }, props.children);
+    }
+
+    function Badge(props) {
+      const color = props.color || 'var(--dsw-alias-label-secondary)';
+      return h('span', {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+          padding: '1px 6px',
+          borderRadius: 999,
+          border: '1px solid ' + color,
+          color: color,
+          background: 'var(--dsw-alias-bg-layer-2)',
+          fontSize: 11,
+          lineHeight: 1.5,
+        },
+      }, props.children);
+    }
+
+    function Pager(props) {
+      const t = props.t;
+      const total = Number(props.total) || 0;
+      const pageSize = Number(props.pageSize) || 20;
+      const pages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(Math.max(1, Number(props.page) || 1), pages);
+      if (total <= 0) return null;
+      const disabled = props.disabled;
+      return h('div', {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          gap: 8,
+          flexWrap: 'wrap',
+        },
+      },
+        h('button', {
+          type: 'button',
+          style: buttonStyle(false, disabled || page <= 1),
+          disabled: disabled || page <= 1,
+          onClick: function () { props.onChange(page - 1); },
+        }, t('previous')),
+        h('span', { style: S.secondary }, t('pageInfo', { page: page, pages: pages, total: total })),
+        h('button', {
+          type: 'button',
+          style: buttonStyle(false, disabled || page >= pages),
+          disabled: disabled || page >= pages,
+          onClick: function () { props.onChange(page + 1); },
+        }, t('next')),
+      );
+    }
+
+    function ProfileTab(props) {
+      const t = props.t;
+      const disabled = props.disabled;
+      const [text, setText] = React.useState('');
+      const [saving, setSaving] = React.useState(false);
+      const [saved, setSaved] = React.useState(false);
+      const [savedNote, setSavedNote] = React.useState('');
+      const [saveError, setSaveError] = React.useState('');
+      const [memories, setMemories] = React.useState([]);
+      const [total, setTotal] = React.useState(0);
+      const [loading, setLoading] = React.useState(true);
+      const [loadError, setLoadError] = React.useState('');
+      const [page, setPage] = React.useState(1);
+      const [reload, setReload] = React.useState(0);
+      const [focusTick, setFocusTick] = React.useState(0);
+      const textareaRef = React.useRef(null);
+      const pageSize = 20;
+
+      React.useEffect(function () {
+        if (focusTick === 0) return;
+        const element = textareaRef.current;
+        if (!element) return;
+        element.focus();
+        const end = element.value.length;
+        try {
+          element.setSelectionRange(end, end);
+        } catch (error) {
+          // Some embedded engines do not support selection on textarea.
+        }
+      }, [focusTick]);
+
+      React.useEffect(function () {
+        let alive = true;
+        if (disabled) {
+          setLoading(false);
+          setMemories([]);
+          setTotal(0);
+          setLoadError(t('backendUnavailable'));
+          return function () { alive = false; };
+        }
+        setLoading(true);
+        setLoadError('');
+        apiGet({ action: 'profile' })
+          .then(function (data) {
+            if (!alive) return;
+            const list = Array.isArray(data.memories) ? data.memories : [];
+            setMemories(list);
+            setTotal(Number(data.total) || list.length);
+          })
+          .catch(function (error) {
+            if (!alive) return;
+            setMemories([]);
+            setTotal(0);
+            setLoadError(t('profileLoadError', { message: errorMessage(error) }));
+          })
+          .finally(function () {
+            if (alive) setLoading(false);
+          });
+        return function () { alive = false; };
+      }, [reload, disabled, t]);
+
+      function handleTextChange(event) {
+        setText(event.target.value);
+        if (saved) setSaved(false);
+        if (saveError) setSaveError('');
+      }
+
+      function appendTemplate(template) {
+        setText(function (previous) {
+          const trimmed = previous.replace(/\s+$/, '');
+          return trimmed ? trimmed + '\n' + template : template;
+        });
+        setSaved(false);
+        setSaveError('');
+        setFocusTick(function (value) { return value + 1; });
+      }
+
+      async function saveProfile() {
+        const value = text.trim();
+        if (!value || saving || disabled) return;
+        setSaving(true);
+        setSaved(false);
+        setSavedNote('');
+        setSaveError('');
+        try {
+          const data = await apiPost({ action: 'profile_save', text: value });
+          setSaved(true);
+          setSavedNote(typeof data.note === 'string' ? data.note : '');
+        } catch (error) {
+          setSaveError(t('profileSaveError', { message: errorMessage(error) }));
+        } finally {
+          setSaving(false);
+        }
+      }
+
+      const pages = Math.max(1, Math.ceil(total / pageSize));
+      const currentPage = Math.min(Math.max(1, page), pages);
+      const shown = memories.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+      const chips = [
+        { key: 'identity', label: t('profileChipIdentity'), template: t('profileTemplateIdentity') },
+        { key: 'preference', label: t('profileChipPreference'), template: t('profileTemplatePreference') },
+        { key: 'constraint', label: t('profileChipConstraint'), template: t('profileTemplateConstraint') },
+        { key: 'background', label: t('profileChipBackground'), template: t('profileTemplateBackground') },
+      ];
+
+      return h('div', { style: S.stack },
+        h('p', { style: S.paragraph }, t('profileExplainer')),
+        h('textarea', {
+          ref: textareaRef,
+          rows: 6,
+          value: text,
+          onChange: handleTextChange,
+          placeholder: t('profilePlaceholder'),
+          'aria-label': t('profileAria'),
+          disabled: disabled || saving,
+          style: Object.assign({}, S.input, { resize: 'vertical', minHeight: 126 }),
+        }),
+        h('div', { style: S.actionsRow },
+          h('span', { style: S.secondary }, t('profileQuickAdd')),
+          chips.map(function (chip) {
+            return h('button', {
+              key: chip.key,
+              type: 'button',
+              style: buttonStyle(false, disabled || saving),
+              disabled: disabled || saving,
+              onClick: function () { appendTemplate(chip.template); },
+            }, chip.label);
+          }),
+        ),
+        h('div', { style: S.actionsRow },
+          h('button', {
+            type: 'button',
+            style: buttonStyle(true, disabled || saving || !text.trim()),
+            disabled: disabled || saving || !text.trim(),
+            onClick: saveProfile,
+          }, saving ? t('profileSaving') : t('profileSave')),
+        ),
+        saveError ? h(Banner, { kind: 'error' }, saveError) : null,
+        saved ? h('div', { role: 'status', style: S.successBox },
+          h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-state-success-primary)' } }, t('profileSaved')),
+          h('span', { style: S.secondary }, t('profileAsyncNote')),
+          savedNote ? h('span', { style: S.secondary }, t('profileNote', { note: savedNote })) : null,
+        ) : null,
+        h('div', { style: S.listHeader },
+          h('h3', { style: S.subheading }, t('profileListTitle')),
+          h('div', { style: S.listHeaderRight },
+            h('span', { style: S.secondary }, t('count', { total: total })),
+            h('button', {
+              type: 'button',
+              style: buttonStyle(false, disabled || loading),
+              disabled: disabled || loading,
+              onClick: function () {
+                setPage(1);
+                setReload(function (value) { return value + 1; });
+              },
+            }, t('profileListRefresh')),
+          ),
+        ),
+        loadError ? h(Banner, { kind: 'error' }, loadError) : null,
+        loading && memories.length === 0 ? h('div', { style: S.empty }, t('loading')) : null,
+        loading && memories.length > 0 ? h('div', { style: S.secondary }, t('loading')) : null,
+        !loading && !loadError && memories.length === 0 ? h('div', { style: S.empty }, t('profileEmpty')) : null,
+        shown.map(function (memory, index) {
+          return h('div', { key: memory.id || 'profile-' + index, style: S.row },
+            h('div', { style: S.memoryText }, memoryText(memory)),
+            h('div', { style: S.meta }, formatDateTime(memory.created_at) || '—'),
+          );
+        }),
+        total > pageSize ? h(Pager, {
+          page: currentPage,
+          pageSize: pageSize,
+          total: total,
+          t: t,
+          disabled: disabled || loading,
+          onChange: setPage,
+        }) : null,
+      );
+    }
+
+    function ManageTab(props) {
+      const t = props.t;
+      const disabled = props.disabled;
+      const onOpenGraph = props.onOpenGraph;
+      const [searchInput, setSearchInput] = React.useState('');
+      const [appliedQuery, setAppliedQuery] = React.useState('');
+      const [type, setType] = React.useState('');
+      const [source, setSource] = React.useState('');
+      const [status, setStatus] = React.useState('');
+      const [pageSize, setPageSize] = React.useState(20);
+      const [page, setPage] = React.useState(1);
+      const [items, setItems] = React.useState([]);
+      const [total, setTotal] = React.useState(0);
+      const [loading, setLoading] = React.useState(true);
+      const [error, setError] = React.useState('');
+      const [notice, setNotice] = React.useState('');
+      const [editingId, setEditingId] = React.useState(null);
+      const [editText, setEditText] = React.useState('');
+      const [editError, setEditError] = React.useState('');
+      const [savingId, setSavingId] = React.useState(null);
+      const [confirmId, setConfirmId] = React.useState(null);
+      const [deletingId, setDeletingId] = React.useState(null);
+      const [reload, setReload] = React.useState(0);
+
+      const typeOptions = [
+        { value: '', label: t('manageAllTypes') },
+        { value: 'atomic_fact', label: t('typeAtomicFact') },
+        { value: 'lesson', label: t('typeLesson') },
+        { value: 'procedural', label: t('typeProcedural') },
+      ];
+      const sourceOptions = [
+        { value: '', label: t('manageAllSources') },
+        { value: 'manual', label: t('sourceManual') },
+        { value: 'auto', label: t('sourceAuto') },
+      ];
+      const statusOptions = [
+        { value: '', label: t('manageAllStatuses') },
+        { value: 'normal', label: t('statusNormal') },
+        { value: 'superseded', label: t('statusSuperseded') },
+        { value: 'expired', label: t('statusExpired') },
+        { value: 'forgotten', label: t('statusForgotten') },
+      ];
+      const pageSizeOptions = [10, 20, 50, 100];
+
+      React.useEffect(function () {
+        let alive = true;
+        if (disabled) {
+          setLoading(false);
+          setItems([]);
+          setTotal(0);
+          setError(t('backendUnavailable'));
+          return function () { alive = false; };
+        }
+        setLoading(true);
+        setError('');
+        apiGet({
+          action: 'list',
+          page: page,
+          page_size: pageSize,
+          query: appliedQuery,
+          type: type,
+          source: source,
+          status: status,
+        })
+          .then(function (data) {
+            if (!alive) return;
+            setItems(Array.isArray(data.items) ? data.items : []);
+            setTotal(Number(data.total) || 0);
+          })
+          .catch(function (requestError) {
+            if (!alive) return;
+            setItems([]);
+            setTotal(0);
+            setError(t('manageLoadError', { message: errorMessage(requestError) }));
+          })
+          .finally(function () {
+            if (alive) setLoading(false);
+          });
+        return function () { alive = false; };
+      }, [page, pageSize, appliedQuery, type, source, status, reload, disabled, t]);
+
+      React.useEffect(function () {
+        const pages = Math.max(1, Math.ceil(total / pageSize));
+        if (page > pages) setPage(pages);
+      }, [total, pageSize, page]);
+
+      function applySearch() {
+        setAppliedQuery(searchInput.trim());
+        setPage(1);
+        setReload(function (value) { return value + 1; });
+        setNotice('');
+      }
+
+      function startEdit(memory) {
+        setEditingId(memory.id);
+        setEditText(memoryText(memory));
+        setEditError('');
+        setConfirmId(null);
+        setNotice('');
+      }
+
+      function cancelEdit() {
+        setEditingId(null);
+        setEditText('');
+        setEditError('');
+      }
+
+      async function saveEdit(id) {
+        if (!editText.trim() || savingId !== null || disabled) return;
+        setSavingId(id);
+        setEditError('');
+        try {
+          const data = await apiPost({ action: 'update', id: id, data: editText });
+          const returned = data.memory && typeof data.memory === 'object' ? data.memory : null;
+          setItems(function (previous) {
+            return previous.map(function (memory) {
+              if (memory.id !== id) return memory;
+              const next = Object.assign({}, memory, returned || {});
+              next.data = returned && returned.data !== undefined ? returned.data : editText;
+              return next;
+            });
+          });
+          setEditingId(null);
+          setEditText('');
+          setError('');
+          setNotice(t('manageUpdated'));
+        } catch (error) {
+          setEditError(t('manageUpdateError', { message: errorMessage(error) }));
+        } finally {
+          setSavingId(null);
+        }
+      }
+
+      async function removeMemory(id) {
+        if (deletingId !== null || disabled) return;
+        setDeletingId(id);
+        setError('');
+        setNotice('');
+        try {
+          await apiPost({ action: 'delete', id: id });
+          setItems(function (previous) {
+            return previous.filter(function (memory) { return memory.id !== id; });
+          });
+          setTotal(function (previous) { return Math.max(0, Number(previous) - 1); });
+          setConfirmId(null);
+          setNotice(t('manageDeleted'));
+          if (items.length === 1 && page > 1) setPage(page - 1);
+        } catch (error) {
+          setError(t('manageDeleteError', { message: errorMessage(error) }));
+        } finally {
+          setDeletingId(null);
+        }
+      }
+
+      function requestDelete(memory) {
+        if (disabled || deletingId !== null) return;
+        if (memory.status === 'normal') {
+          setConfirmId(memory.id);
+          setEditingId(null);
+          setNotice('');
+          return;
+        }
+        removeMemory(memory.id);
+      }
+
+      const pages = Math.max(1, Math.ceil(total / pageSize));
+
+      return h('div', { style: S.stack },
+        h('div', { style: S.toolbar },
+          h('input', {
+            type: 'search',
+            value: searchInput,
+            onChange: function (event) { setSearchInput(event.target.value); },
+            onKeyDown: function (event) {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                applySearch();
+              }
+            },
+            placeholder: t('manageSearchPlaceholder'),
+            'aria-label': t('manageSearchAria'),
+            disabled: disabled,
+            style: Object.assign({}, S.input, S.searchInput),
+          }),
+          h('button', {
+            type: 'button',
+            style: buttonStyle(false, disabled || loading),
+            disabled: disabled || loading,
+            onClick: applySearch,
+          }, t('search')),
+          h('select', {
+            value: type,
+            'aria-label': t('manageTypeFilter'),
+            disabled: disabled,
+            onChange: function (event) { setType(event.target.value); setPage(1); },
+            style: S.select,
+          }, typeOptions.map(function (option) {
+            return h('option', { key: option.value || 'all-types', value: option.value }, option.label);
+          })),
+          h('select', {
+            value: source,
+            'aria-label': t('manageSourceFilter'),
+            disabled: disabled,
+            onChange: function (event) { setSource(event.target.value); setPage(1); },
+            style: S.select,
+          }, sourceOptions.map(function (option) {
+            return h('option', { key: option.value || 'all-sources', value: option.value }, option.label);
+          })),
+          h('select', {
+            value: status,
+            'aria-label': t('manageStatusFilter'),
+            disabled: disabled,
+            onChange: function (event) { setStatus(event.target.value); setPage(1); },
+            style: S.select,
+          }, statusOptions.map(function (option) {
+            return h('option', { key: option.value || 'all-statuses', value: option.value }, option.label);
+          })),
+          h('select', {
+            value: pageSize,
+            'aria-label': t('managePageSize'),
+            disabled: disabled,
+            onChange: function (event) {
+              const size = Number(event.target.value);
+              setPageSize(Number.isFinite(size) && size > 0 ? size : 20);
+              setPage(1);
+            },
+            style: S.select,
+          }, pageSizeOptions.map(function (size) {
+            return h('option', { key: size, value: size }, String(size));
+          })),
+          h('button', {
+            type: 'button',
+            style: buttonStyle(false, false),
+            onClick: onOpenGraph,
+          }, t('manageGraph')),
+        ),
+        error ? h(Banner, { kind: 'error' }, error) : null,
+        notice ? h(Banner, { kind: 'success' }, notice) : null,
+        loading && items.length === 0 ? h('div', { style: S.empty }, t('loading')) : null,
+        loading && items.length > 0 ? h('div', { style: S.secondary }, t('loading')) : null,
+        !loading && !error && items.length === 0 ? h('div', { style: S.empty }, t('manageEmpty')) : null,
+        items.map(function (memory) {
+          const isEditing = editingId === memory.id;
+          const isConfirming = confirmId === memory.id;
+          const statusText = statusLabel(memory.status, t);
+          const dotColor = statusColor(memory.status);
+          const metadata = [
+            formatDateTime(memory.created_at) || '—',
+            memoryTypeLabel(memory.memory_type, t),
+            sourceLabel(memory.source, t),
+          ].join(' · ');
+          return h('div', { key: memory.id, style: S.row },
+            h('div', { style: S.rowHeader },
+              h('div', { style: S.statusWrap },
+                h('span', {
+                  'aria-hidden': true,
+                  style: {
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    background: dotColor,
+                    display: 'inline-block',
+                    flex: '0 0 auto',
+                  },
+                }),
+                h('span', { style: S.srOnly }, t('statusAria', { status: statusText })),
+                memory.status && memory.status !== 'normal'
+                  ? h(Badge, { color: 'var(--dsw-alias-state-warn-primary)' }, statusText)
+                  : null,
+              ),
+              isEditing ? null : h('div', {
+                role: 'group',
+                'aria-label': t('manageRowActions'),
+                style: S.rowActions,
+              },
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle(false, disabled || savingId !== null || deletingId !== null),
+                  disabled: disabled || savingId !== null || deletingId !== null,
+                  onClick: function () { startEdit(memory); },
+                }, t('edit')),
+                isConfirming
+                  ? h('span', {
+                    role: 'group',
+                    'aria-label': t('manageDeleteConfirm'),
+                    style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+                  },
+                    h('span', { style: S.secondary }, t('manageDeleteConfirm')),
+                    h('button', {
+                      type: 'button',
+                      style: buttonStyle(false, disabled || deletingId !== null),
+                      disabled: disabled || deletingId !== null,
+                      onClick: function () { removeMemory(memory.id); },
+                    }, t('delete')),
+                    h('button', {
+                      type: 'button',
+                      style: buttonStyle(false, disabled || deletingId !== null),
+                      disabled: disabled || deletingId !== null,
+                      onClick: function () { setConfirmId(null); },
+                    }, t('cancel')),
+                  )
+                  : h('button', {
+                    type: 'button',
+                    style: buttonStyle(false, disabled || deletingId !== null || savingId !== null),
+                    disabled: disabled || deletingId !== null || savingId !== null,
+                    onClick: function () { requestDelete(memory); },
+                  }, t('delete')),
+              ),
+            ),
+            isEditing
+              ? h('div', { style: S.editBox },
+                h('textarea', {
+                  rows: 4,
+                  value: editText,
+                  onChange: function (event) { setEditText(event.target.value); setEditError(''); },
+                  'aria-label': t('manageEditAria'),
+                  disabled: disabled || savingId === memory.id,
+                  style: Object.assign({}, S.input, { resize: 'vertical', minHeight: 84 }),
+                }),
+                editError ? h(Banner, { kind: 'error' }, editError) : null,
+                h('div', { style: S.actionsRow },
+                  h('button', {
+                    type: 'button',
+                    style: buttonStyle(true, disabled || savingId === memory.id || !editText.trim()),
+                    disabled: disabled || savingId === memory.id || !editText.trim(),
+                    onClick: function () { saveEdit(memory.id); },
+                  }, savingId === memory.id ? t('saving') : t('save')),
+                  h('button', {
+                    type: 'button',
+                    style: buttonStyle(false, disabled || savingId === memory.id),
+                    disabled: disabled || savingId === memory.id,
+                    onClick: cancelEdit,
+                  }, t('cancel')),
+                ),
+              )
+              : h('div', { style: S.memoryText }, memoryText(memory)),
+            h('div', { style: S.meta }, metadata),
+          );
+        }),
+        total > 0 ? h(Pager, {
+          page: Math.min(page, pages),
+          pageSize: pageSize,
+          total: total,
+          t: t,
+          disabled: disabled || loading,
+          onChange: setPage,
+        }) : null,
+      );
+    }
+
+    function GraphTab(props) {
+      const t = props.t;
+      const disabled = props.disabled;
+      const maxNodes = props.maxNodes;
+      const [graph, setGraph] = React.useState(null);
+      const [loading, setLoading] = React.useState(true);
+      const [error, setError] = React.useState('');
+      const [selectedId, setSelectedId] = React.useState(null);
+      const [reload, setReload] = React.useState(0);
+
+      React.useEffect(function () {
+        let alive = true;
+        if (disabled) {
+          setGraph(null);
+          setLoading(false);
+          setError(t('backendUnavailable'));
+          return function () { alive = false; };
+        }
+        setLoading(true);
+        setError('');
+        apiGet({ action: 'graph', max_nodes: maxNodes })
+          .then(function (data) {
+            if (!alive) return;
+            setGraph(data);
+            setSelectedId(null);
+          })
+          .catch(function (requestError) {
+            if (!alive) return;
+            setGraph(null);
+            setError(t('graphLoadError', { message: errorMessage(requestError) }));
+          })
+          .finally(function () {
+            if (alive) setLoading(false);
+          });
+        return function () { alive = false; };
+      }, [maxNodes, reload, disabled, t]);
+
+      const layout = React.useMemo(function () {
+        return graphLayout(graph && Array.isArray(graph.nodes) ? graph.nodes : []);
+      }, [graph]);
+      const edges = graph && Array.isArray(graph.edges) ? graph.edges : [];
+      const positions = new Map();
+      layout.forEach(function (item) { positions.set(String(item.node.id), item); });
+      const selectedItem = selectedId === null
+        ? null
+        : layout.find(function (item) { return String(item.node.id) === String(selectedId); }) || null;
+      const selectedNode = selectedItem ? selectedItem.node : null;
+      const selectedMemoryIds = selectedNode && Array.isArray(selectedNode.memory_ids) ? selectedNode.memory_ids : [];
+      const truncated = graph && graph.truncated === true;
+
+      function selectNode(node) {
+        setSelectedId(String(node.id));
+      }
+
+      return h('div', { style: S.stack },
+        h(Banner, { kind: 'info' }, t('graphBanner')),
+        h('div', { style: S.listHeader },
+          h('div', { style: S.listHeaderRight },
+            graph && Array.isArray(graph.nodes)
+              ? h('span', { style: S.secondary }, t('graphSummary', { nodes: graph.nodes.length, edges: edges.length }))
+              : null,
+            truncated ? h('span', { style: S.secondary }, t('graphTruncated', { count: layout.length })) : null,
+          ),
+          h('button', {
+            type: 'button',
+            style: buttonStyle(false, disabled || loading),
+            disabled: disabled || loading,
+            onClick: function () { setReload(function (value) { return value + 1; }); },
+          }, t('graphRefresh')),
+        ),
+        error ? h(Banner, { kind: 'error' }, error) : null,
+        loading && !graph ? h('div', { style: S.empty }, t('loading')) : null,
+        !loading && !error && layout.length === 0 ? h('div', { style: S.empty }, t('graphEmpty')) : null,
+        layout.length === 0 ? null : h('div', { style: S.graphRow },
+          h('div', { style: S.graphStage },
+            h('svg', {
+              viewBox: '0 0 640 420',
+              role: 'group',
+              'aria-label': t('graphAria'),
+              style: S.graphSvg,
+            },
+              edges.map(function (edge, index) {
+                const from = positions.get(String(edge.source_id));
+                const to = positions.get(String(edge.target_id));
+                if (!from || !to) return null;
+                const weight = Math.max(1, Number(edge.weight) || 1);
+                const width = 1 + 2 * Math.log2(weight);
+                return h('line', {
+                  key: String(edge.source_id) + '-' + String(edge.target_id) + '-' + index,
+                  x1: from.x,
+                  y1: from.y,
+                  x2: to.x,
+                  y2: to.y,
+                  stroke: 'var(--dsw-alias-border-l2)',
+                  strokeWidth: width,
+                  opacity: 0.35,
+                }, h('title', null, t('graphEdgeTitle', { count: weight })));
+              }),
+              layout.map(function (item, index) {
+                const node = item.node;
+                const selected = selectedId !== null && String(node.id) === String(selectedId);
+                const name = String(node.canonical_name === undefined || node.canonical_name === null ? '' : node.canonical_name);
+                return h('g', {
+                  key: String(node.id) + '-' + index,
+                  role: 'button',
+                  tabIndex: 0,
+                  'aria-label': t('graphEntityAria', { name: name }),
+                  onClick: function () { selectNode(node); },
+                  onKeyDown: function (event) {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      selectNode(node);
+                    }
+                  },
+                  style: { cursor: 'pointer', outline: 'none' },
+                },
+                  h('title', null, name),
+                  h('circle', {
+                    cx: item.x,
+                    cy: item.y,
+                    r: item.r,
+                    fill: entityColor(node.entity_type),
+                    stroke: selected ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-base)',
+                    strokeWidth: selected ? 3 : 1.5,
+                  }),
+                  h('text', {
+                    x: item.x,
+                    y: item.y + item.r + 13,
+                    textAnchor: 'middle',
+                    fontSize: 10,
+                    fill: 'var(--dsw-alias-label-primary)',
+                    pointerEvents: 'none',
+                  }, truncateName(name)),
+                );
+              }),
+            ),
+          ),
+          h('aside', { style: S.graphPanel },
+            selectedNode
+              ? h(React.Fragment, null,
+                h('div', { style: S.graphPanelHeader },
+                  h('h4', { style: { margin: 0, fontSize: 13, fontWeight: 600, lineHeight: 1.35, overflowWrap: 'anywhere' } }, t('graphPanelTitle')),
+                  h('button', {
+                    type: 'button',
+                    style: buttonStyle(false, false),
+                    onClick: function () { setSelectedId(null); },
+                    'aria-label': t('graphClosePanel'),
+                  }, t('close')),
+                ),
+                h('div', { style: { fontWeight: 600, overflowWrap: 'anywhere' } }, String(selectedNode.canonical_name || '')),
+                h('div', { style: S.statusWrap },
+                  h(Badge, { color: entityColor(selectedNode.entity_type) }, entityLabel(selectedNode.entity_type, t)),
+                  h('span', { style: S.secondary }, t('graphMentionCount', { count: Number(selectedNode.mention_count) || 0 })),
+                ),
+                h('div', { style: S.label }, t('graphMemoryIds')),
+                selectedMemoryIds.length > 0
+                  ? h('ul', { style: S.mono }, selectedMemoryIds.map(function (memoryId, index) {
+                    return h('li', { key: String(memoryId) + '-' + index }, String(memoryId));
+                  }))
+                  : h('p', { style: S.secondary }, t('graphNoMemoryIds')),
+              )
+              : h('p', { style: S.secondary }, t('graphSelectHint')),
+          ),
+        ),
+      );
+    }
+
+    function BackupTab(props) {
+      const t = props.t;
+      const disabled = props.disabled;
+      const config = props.config;
+      const importMaxMB = props.importMaxMB;
+      const defaultVectors = !config || config.export_include_vectors_default !== false;
+      const [privacyAck, setPrivacyAck] = React.useState(false);
+      const [includeVectors, setIncludeVectors] = React.useState(defaultVectors);
+      const [exporting, setExporting] = React.useState(false);
+      const [exportMessage, setExportMessage] = React.useState('');
+      const [exportError, setExportError] = React.useState('');
+      const [file, setFile] = React.useState(null);
+      const [mode, setMode] = React.useState('');
+      const [confirmText, setConfirmText] = React.useState('');
+      const [importing, setImporting] = React.useState(false);
+      const [report, setReport] = React.useState(null);
+      const [importError, setImportError] = React.useState('');
+      const fileInputRef = React.useRef(null);
+      const maxBytes = importMaxMB * 1024 * 1024;
+      const tooLarge = Boolean(file && file.size > maxBytes);
+
+      React.useEffect(function () {
+        setIncludeVectors(defaultVectors);
+      }, [defaultVectors]);
+
+      async function runExport() {
+        if (disabled || exporting || !privacyAck) return;
+        setExporting(true);
+        setExportMessage('');
+        setExportError('');
+        try {
+          await downloadSnapshot(includeVectors);
+          setExportMessage(t('backupExportStarted'));
+        } catch (error) {
+          setExportError(t('backupExportError', { message: errorMessage(error) }));
+        } finally {
+          setExporting(false);
+        }
+      }
+
+      function handleFileChange(event) {
+        const selected = event.target.files && event.target.files.length > 0 ? event.target.files[0] : null;
+        setFile(selected);
+        setReport(null);
+        setImportError('');
+      }
+
+      async function runImport() {
+        if (disabled || importing || !file || !mode) return;
+        if (mode === 'replace' && confirmText !== CONFIRM_PHRASE) return;
+        setImporting(true);
+        setImportError('');
+        setReport(null);
+        try {
+          const data = await importSnapshotFile(file, mode, mode === 'replace');
+          setReport(data.report && typeof data.report === 'object' ? data.report : {});
+          setConfirmText('');
+          setFile(null);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        } catch (error) {
+          setImportError(t('backupImportError', { message: errorMessage(error) }));
+        } finally {
+          setImporting(false);
+        }
+      }
+
+      const exportDisabled = disabled || !privacyAck || exporting;
+      const importDisabled = disabled || importing || !file || !mode || (mode === 'replace' && confirmText !== CONFIRM_PHRASE);
+      const reportImported = report ? Number(report.imported) || 0 : 0;
+      const reportSkipped = report ? Number(report.skipped_duplicate) || 0 : 0;
+      const reportFailed = report ? Number(report.failed) || 0 : 0;
+      const reportDuration = report ? Number(report.duration_ms) || 0 : 0;
+
+      return h('div', { style: S.stack },
+        h('div', { style: S.card },
+          h('h3', { style: S.subheading }, t('backupExportTitle')),
+          h(Banner, { kind: 'warn' }, t('backupPrivacy')),
+          h('label', { style: S.checkRow },
+            h('input', {
+              type: 'checkbox',
+              checked: privacyAck,
+              onChange: function (event) { setPrivacyAck(event.target.checked); },
+              style: { accentColor: 'var(--dsw-alias-brand-primary)', marginTop: 3 },
+            }),
+            h('span', null, t('backupAck')),
+          ),
+          h('label', { style: S.checkRow },
+            h('input', {
+              type: 'checkbox',
+              checked: includeVectors,
+              onChange: function (event) { setIncludeVectors(event.target.checked); },
+              disabled: disabled || exporting,
+              style: { accentColor: 'var(--dsw-alias-brand-primary)', marginTop: 3 },
+            }),
+            h('span', null, t('backupIncludeVectors')),
+          ),
+          h('p', { style: S.secondary }, t('backupIncludeVectorsHint')),
+          h('div', { style: S.actionsRow },
+            h('button', {
+              type: 'button',
+              style: buttonStyle(true, exportDisabled),
+              disabled: exportDisabled,
+              onClick: runExport,
+            }, exporting ? t('backupExporting') : t('backupExport')),
+            !privacyAck ? h('span', { style: S.secondary }, t('backupAckRequired')) : null,
+          ),
+          exportMessage ? h(Banner, { kind: 'success' }, exportMessage) : null,
+          exportError ? h(Banner, { kind: 'error' }, exportError) : null,
+        ),
+        h('div', { style: S.card },
+          h('h3', { style: S.subheading }, t('backupImportTitle')),
+          h('label', { style: S.stack },
+            h('span', { style: S.label }, t('backupChooseFile')),
+            h('input', {
+              ref: fileInputRef,
+              type: 'file',
+              accept: 'application/json,.json',
+              onChange: handleFileChange,
+              disabled: disabled || importing,
+              'aria-label': t('backupFileInputAria'),
+              style: S.input,
+            }),
+          ),
+          h('p', { style: S.secondary }, file ? t('backupFileSize', { size: formatBytes(file.size) }) : t('backupNoFile')),
+          tooLarge ? h(Banner, { kind: 'warn' }, t('backupFileTooLarge', { max: importMaxMB })) : null,
+          h('fieldset', {
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              margin: 0,
+              padding: 0,
+              border: 'none',
+              minWidth: 0,
+            },
+          },
+            h('legend', { style: S.label }, t('backupModeLegend')),
+            h('label', { style: S.radioRow },
+              h('input', {
+                type: 'radio',
+                name: 'atom-memory-import-mode',
+                value: 'merge',
+                checked: mode === 'merge',
+                onChange: function () { setMode('merge'); setImportError(''); setReport(null); },
+                disabled: disabled || importing,
+                style: { accentColor: 'var(--dsw-alias-brand-primary)', marginTop: 3 },
+              }),
+              h('span', { style: S.radioText },
+                h('span', { style: { fontWeight: 600 } }, t('backupModeMerge')),
+                h('span', { style: S.secondary }, t('backupModeMergeRisk')),
+              ),
+            ),
+            h('label', { style: S.radioRow },
+              h('input', {
+                type: 'radio',
+                name: 'atom-memory-import-mode',
+                value: 'replace',
+                checked: mode === 'replace',
+                onChange: function () { setMode('replace'); setImportError(''); setReport(null); },
+                disabled: disabled || importing,
+                style: { accentColor: 'var(--dsw-alias-brand-primary)', marginTop: 3 },
+              }),
+              h('span', { style: S.radioText },
+                h('span', { style: { fontWeight: 600 } }, t('backupModeReplace')),
+                h('span', { style: S.secondary }, t('backupModeReplaceRisk')),
+              ),
+            ),
+          ),
+          !mode ? h('p', { style: S.secondary }, t('backupSelectMode')) : null,
+          mode === 'replace' ? h('div', { style: S.stack },
+            h(Banner, { kind: 'warn' }, t('backupReplaceWarning')),
+            h('label', { style: S.stack },
+              h('span', { style: S.label }, t('backupConfirmHint', { phrase: CONFIRM_PHRASE })),
+              h('input', {
+                type: 'text',
+                value: confirmText,
+                onChange: function (event) { setConfirmText(event.target.value); },
+                placeholder: t('backupConfirmPlaceholder'),
+                'aria-label': t('backupConfirmAria'),
+                autoComplete: 'off',
+                disabled: disabled || importing,
+                style: S.input,
+              }),
+            ),
+          ) : null,
+          h('div', { style: S.actionsRow },
+            h('button', {
+              type: 'button',
+              style: buttonStyle(true, importDisabled),
+              disabled: importDisabled,
+              onClick: runImport,
+            }, importing ? t('backupImporting') : t('backupImport')),
+          ),
+          importError ? h(Banner, { kind: 'error' }, importError) : null,
+          report ? h(Banner, { kind: reportFailed > 0 ? 'warn' : 'success' },
+            t('backupImportReport', {
+              imported: reportImported,
+              skipped: reportSkipped,
+              failed: reportFailed,
+              ms: reportDuration,
+            }),
+          ) : null,
+        ),
+      );
+    }
+
+    function MemorySection(props) {
+      const t = props.t;
+      const locale = props.locale;
+      const subscribe = React.useCallback(function (callback) {
+        return locale.subscribe(callback);
+      }, [locale]);
+      const getSnapshot = React.useCallback(function () {
+        return locale.getSnapshot();
+      }, [locale]);
+      React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+      const [activeTab, setActiveTab] = React.useState('profile');
+      const [health, setHealth] = React.useState(null);
+      const [healthError, setHealthError] = React.useState('');
+      const [healthLoading, setHealthLoading] = React.useState(true);
+
+      React.useEffect(function () {
+        let alive = true;
+        setHealthLoading(true);
+        apiGet({ action: 'health' })
+          .then(function (data) {
+            if (!alive) return;
+            setHealth(data);
+            setHealthError('');
+          })
+          .catch(function (error) {
+            if (!alive) return;
+            setHealth(null);
+            setHealthError(errorMessage(error));
+          })
+          .finally(function () {
+            if (alive) setHealthLoading(false);
+          });
+        return function () { alive = false; };
+      }, []);
+
+      const backend = health && health.backend ? health.backend : null;
+      const backendDown = Boolean(healthError) || Boolean(backend && backend.available === false);
+      const disabled = backendDown;
+      const config = health && health.config ? health.config : null;
+      const graphMaxNodes = toPositiveInt(config && config.graph_max_nodes, 200);
+      const importMaxMB = toPositiveInt(config && config.import_max_file_size_mb, 2048);
+      const scope = health && health.scope ? health.scope : null;
+      const scopeValue = scope
+        ? [scope.tenant_id, scope.user_id].filter(function (value) {
+          return value !== undefined && value !== null && value !== '';
+        }).join(' / ') || '—'
+        : healthLoading
+          ? t('scopeLoading')
+          : t('scopeUnavailable');
+      const detail = backend && typeof backend.detail === 'string' && backend.detail
+        ? backend.detail
+        : t('backendDetailFallback');
+
+      const tabs = [
+        { id: 'profile', label: t('tabProfile') },
+        { id: 'memories', label: t('tabMemories') },
+        { id: 'graph', label: t('tabGraph') },
+        { id: 'backup', label: t('tabBackup') },
+      ];
+
+      let content = null;
+      if (activeTab === 'profile') {
+        content = h(ProfileTab, { t: t, disabled: disabled });
+      } else if (activeTab === 'memories') {
+        content = h(ManageTab, {
+          t: t,
+          disabled: disabled,
+          onOpenGraph: function () { setActiveTab('graph'); },
+        });
+      } else if (activeTab === 'graph') {
+        content = h(GraphTab, { t: t, disabled: disabled, maxNodes: graphMaxNodes });
+      } else {
+        content = h(BackupTab, {
+          t: t,
+          disabled: disabled,
+          config: config,
+          importMaxMB: importMaxMB,
+        });
+      }
+
+      return h('div', { style: S.page },
+        h('div', { style: S.header },
+          h('div', { style: S.headerRow },
+            h('h2', { style: S.title }, t('title')),
+            h('span', { style: S.scope }, t('scopeLabel') + ': ' + scopeValue),
+          ),
+          healthError
+            ? h(Banner, { kind: 'error' }, t('healthError', { message: healthError }))
+            : backendDown
+              ? h(Banner, { kind: 'warn' }, t('backendUnavailable') + ' ' + detail)
+              : null,
+        ),
+        h('div', { role: 'tablist', 'aria-label': t('tabsLabel'), style: S.tabs },
+          tabs.map(function (tab) {
+            const selected = activeTab === tab.id;
+            return h('button', {
+              key: tab.id,
+              type: 'button',
+              role: 'tab',
+              id: 'atom-memory-tab-' + tab.id,
+              'aria-selected': selected,
+              'aria-controls': selected ? 'atom-memory-panel-' + tab.id : undefined,
+              style: tabButtonStyle(selected),
+              onClick: function () { setActiveTab(tab.id); },
+            }, tab.label);
+          }),
+        ),
+        h('div', {
+          role: 'tabpanel',
+          id: 'atom-memory-panel-' + activeTab,
+          'aria-labelledby': 'atom-memory-tab-' + activeTab,
+          style: S.panel,
+        }, content),
+      );
+    }
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        const t = ctx.locale.bind('atomMemory');
+
+        ctx.effect(function () {
+          const disposers = [
+            ctx.locale.register('atomMemory', 'en', EN_DICT),
+            ctx.locale.register('atomMemory', 'zh', ZH_DICT),
+          ];
+          return function () {
+            disposers.forEach(function (dispose) {
+              try {
+                dispose();
+              } catch (error) {
+                console.error('atom-memory: locale disposer failed', error);
+              }
+            });
+          };
+        }, 'atom-memory: locales');
+
+        const Section = function AtomMemorySection() {
+          return h(MemorySection, { t: t, locale: ctx.locale });
+        };
+
+        ctx.slots.inject('settings.section', function () {
+          return ctx.slots.register({
+            name: 'settings.section',
+            id: 'atom-memory',
+            order: 16,
+            label: function () { return t('nav'); },
+          }, Section);
+        });
+      },
+    };
+  },
+});

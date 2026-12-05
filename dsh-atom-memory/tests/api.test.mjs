@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+
+import { BridgeError } from '../lib/bridge.js';
+import { createSettingsHandler } from '../lib/api.js';
+import { normalizeConfig } from '../lib/config.js';
+import { buildToolDefinitions } from '../lib/tools.js';
+
+const packageDir = resolve(import.meta.dirname, '..');
+const config = normalizeConfig(
+  { ams_lib_path: '/tmp/ams', ams_db_path: '/tmp/ams.sqlite3', graph_max_nodes: 50 },
+  { packageDir },
+);
+
+class FakeRuntime {
+  constructor() {
+    this.scope = { tenant_id: 'test', user_id: 'u1', project_id: null };
+    this.calls = [];
+    this.bridge = {
+      call: async (method, params) => {
+        this.calls.push({ method, params });
+        if (method === 'add_fact') return { accepted: true, memory_ids: ['mem_1'], duplicates: 0 };
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+  }
+  async health() {
+    return { available: true, detail: '', health: { providers: { embedding: 'hash' } } };
+  }
+  async listMemories(params) {
+    this.calls.push({ method: 'list', params });
+    return { items: [{ id: 'mem_1', data: 'x', source: 'manual' }], total: 1, page: params.page, page_size: params.page_size };
+  }
+  async ensureBackend() {}
+  async updateMemory(id, data) {
+    if (data === 'dup') throw new BridgeError('DuplicateMemoryError', 'duplicate hash');
+    return { memory_id: id, data, entity_link_status: 'linked' };
+  }
+  async forget(_state, id) {
+    return { memory_id: id, status: 'forgotten' };
+  }
+  async exportGraph(maxNodes) {
+    return { nodes: [], edges: [], truncated: false, maxNodes };
+  }
+  async exportSnapshot(includeVectors) {
+    return { bytes: Buffer.from(JSON.stringify({ schema_version: '1.0', vectors: includeVectors })).toString('base64') };
+  }
+  async importSnapshot(bytes, mode, confirm) {
+    this.calls.push({ method: 'import_snapshot', params: { mode, confirm } });
+    return { imported: 1, skipped_duplicate: 0, failed: 0, mode, confirm };
+  }
+}
+
+function handlerWith(runtime = new FakeRuntime()) {
+  return {
+    runtime,
+    handler: createSettingsHandler({ runtime, config, logger: { error() {} } }),
+  };
+}
+
+function get(url) {
+  return new Request(`http://localhost/api/atom-memory${url}`, { method: 'GET' });
+}
+
+function post(body) {
+  return new Request('http://localhost/api/atom-memory', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+test('health reports scope and config', async () => {
+  const { handler } = handlerWith();
+  const response = await handler(get('?action=health'));
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.ok, true);
+  assert.equal(body.backend.available, true);
+  assert.equal(body.scope.tenant_id, 'dsh');
+  assert.equal(body.config.graph_max_nodes, 50);
+});
+
+test('profile lists manual memories', async () => {
+  const { handler, runtime } = handlerWith();
+  const body = await (await handler(get('?action=profile'))).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.memories.length, 1);
+  const call = runtime.calls.find(item => item.method === 'list');
+  assert.equal(call.params.source, 'manual');
+});
+
+test('list paginates and filters', async () => {
+  const { handler } = handlerWith();
+  const body = await (await handler(get('?action=list&page=2&page_size=10&type=lesson&source=auto&status=normal&query=x'))).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.page, 2);
+});
+
+test('profile save writes through add_fact with manual source', async () => {
+  const { handler, runtime } = handlerWith();
+  const body = await (await handler(post({ action: 'profile_save', text: '我叫张三。' }))).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.count, 1);
+  const call = runtime.calls.find(item => item.method === 'add_fact');
+  assert.equal(call.params.source, 'manual');
+  assert.equal(call.params.background, false);
+});
+
+test('update maps a duplicate hash to a stable error code', async () => {
+  const { handler } = handlerWith();
+  const ok = await (await handler(post({ action: 'update', id: 'mem_1', data: 'new' }))).json();
+  assert.equal(ok.ok, true);
+  const duplicate = await (await handler(post({ action: 'update', id: 'mem_1', data: 'dup' }))).json();
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.error.code, 'duplicate');
+});
+
+test('delete forwards to AMS forget', async () => {
+  const { handler } = handlerWith();
+  const body = await (await handler(post({ action: 'delete', id: 'mem_1' }))).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.status, 'forgotten');
+});
+
+test('export returns a download with the snapshot bytes', async () => {
+  const { handler } = handlerWith();
+  const response = await handler(get('?action=export&include_vectors=0'));
+  assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.match(response.headers.get('content-disposition'), /atom-memory-snapshot-\d{4}-\d{2}-\d{2}\.json/);
+  const text = await response.text();
+  assert.equal(JSON.parse(text).vectors, false);
+});
+
+test('import reads raw bytes and forwards mode and confirm', async () => {
+  const { handler, runtime } = handlerWith();
+  const request = new Request('http://localhost/api/atom-memory?action=import&mode=merge&confirm=false', {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: Buffer.from('{"schema_version":"1.0"}'),
+  });
+  const body = await (await handler(request)).json();
+  assert.equal(body.ok, true);
+  assert.equal(body.report.mode, 'merge');
+  assert.equal(runtime.calls.at(-1).method, 'import_snapshot');
+});
+
+test('unknown action answers 400', async () => {
+  const { handler } = handlerWith();
+  const response = await handler(get('?action=nope'));
+  assert.equal(response.status, 400);
+});
+
+const SUPPORTED_SCHEMA_KEYS = new Set([
+  'type',
+  'oneOf',
+  'properties',
+  'required',
+  'additionalProperties',
+  'items',
+  'enum',
+  'const',
+  'description',
+  'title',
+  'default',
+  'examples',
+]);
+
+function assertSupportedSchema(node, path) {
+  if (node === undefined || node === null) return;
+  assert.equal(typeof node, 'object', `schema at ${path} must be an object`);
+  for (const key of Object.keys(node)) {
+    assert.ok(SUPPORTED_SCHEMA_KEYS.has(key), `unsupported JSON Schema keyword ${key} at ${path}`);
+  }
+  if (node.properties) {
+    for (const [key, child] of Object.entries(node.properties)) {
+      assertSupportedSchema(child, `${path}.properties.${key}`);
+    }
+  }
+  if (node.items) assertSupportedSchema(node.items, `${path}.items`);
+  if (node.oneOf) node.oneOf.forEach((child, index) => assertSupportedSchema(child, `${path}.oneOf[${index}]`));
+}
+
+test('tool definitions satisfy the DSH tool contract', () => {
+  const runtime = new FakeRuntime();
+  const definitions = buildToolDefinitions(runtime);
+  assert.deepEqual(definitions.map(item => item.name).sort(), [
+    'memory_add',
+    'memory_forget',
+    'memory_search',
+  ]);
+  for (const definition of definitions) {
+    assert.equal(typeof definition.description, 'string');
+    assert.ok(definition.description.length > 10);
+    assert.equal(typeof definition.execute, 'function');
+    assert.equal(typeof definition.output?.render, 'function');
+    assertSupportedSchema(definition.parameters, `${definition.name}.parameters`);
+    assertSupportedSchema(definition.output.schema, `${definition.name}.output.schema`);
+    const text = definition.output.render({}, { status: 'accepted' });
+    assert.ok(Array.isArray(text));
+    assert.ok(text.every(block => block.type === 'text' && typeof block.text === 'string'));
+  }
+});

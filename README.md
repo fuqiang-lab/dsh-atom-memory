@@ -56,6 +56,30 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 `Ams` 只依赖两个注入点：`side_llm`（旁路 LLM）与 `embeddings`（嵌入模型）。
 会话 LLM 从不进入本库——§9.1.3 的硬约束由"只有这两个注入点"结构性保证。
 
+## 管理接口（设置页 / 编辑 / 图谱 / 备份）
+
+插件说明书 §13.7 标注为「需新增」的五个接口已在本库对齐，供 DSH 记忆插件的设置页
+通过桥接进程调用：
+
+```python
+page = ams.list_memories(scope, page=1, page_size=20, query="花生",
+                         memory_type=None, source="manual", status="normal")
+ams.update_memory(memory_id, scope, "我对坚果过敏")     # ID / source 不变，重算 hash、向量、实体链接
+graph = ams.export_graph(scope, max_nodes=200, min_edge_weight=1)   # 实体共现，节点上限硬编码 200
+blob = ams.export_snapshot(scope, include_vectors=True)
+ams.import_snapshot(blob, scope, mode="merge")           # replace 必须 confirm=True
+```
+
+`export_snapshot` 不含端点与密钥；`import_snapshot` 校验 schema 主版本与 scope 归属，
+replace 模式在**库内**校验 `confirm=True`（UI 确认拦不住脚本）。实现见
+`src/ams/management.py`，契约与示例见《DSH-Memory Plugin 设计说明书》§13.4–§13.9。
+
+## DSH 插件
+
+`dsh-atom-memory/` 是基于本库的 DeepSeek Harness 记忆插件（工具、提示词分层、确定性
+规则、生命周期钩子、设置页「记忆」）。部署与运维见该目录下
+`docs/DEPLOYMENT.md` 与 `docs/OPERATIONS.md`，设计映射见 `docs/DESIGN.md`。
+
 ## 宿主循环契约
 
 库内不内置定时器（§6.8），后台写入与访问记录都是**入队**，需要宿主驱动。周期由配置声明、

@@ -1,0 +1,62 @@
+# dsh-atom-memory deterministic capture rules.
+#
+# Every rule class below matches a user message with a regular expression.
+# A hit writes the matched sentence as one atomic fact, without asking the
+# LLM. Rules are intentionally narrow: false positives are absorbed by AMS
+# hash deduplication and supersede detection, but every match costs one
+# extraction job.
+#
+# Fields:
+#   id          stable identifier (string)
+#   label       short description shown in diagnostics
+#   description longer explanation
+#   patterns    list of regular expressions (JavaScript dialect, `i` flag)
+#   min_chars   skip matches shorter than this (default 4)
+#   max_chars   skip matches longer than this (default 200)
+#   enabled     false disables the rule class
+#
+# The sentence containing the match is written, so a pattern only needs to
+# locate the trigger, not the whole statement.
+
+rules:
+  - id: preference
+    label: 显式偏好
+    description: 我喜欢/我不喜欢/我对…过敏/我偏好 等长期偏好表述
+    patterns:
+      - "我(?:很|特别|一直|更)?(?:喜欢|偏好|爱喝|爱吃|讨厌|不喜欢)"
+      - "我(?:对|对.{0,8})[^。！？\\n]{1,20}(?:过敏|不耐受)"
+      - "我的(?:口味|风格|习惯)(?:是|偏)"
+    min_chars: 4
+    max_chars: 200
+    enabled: true
+
+  - id: identity
+    label: 显式身份
+    description: 我是/我叫/我的职业是/我从事 等身份表述
+    patterns:
+      - "我叫[^。！？\\n]{1,30}"
+      - "我是(?:一名|一个|一名|做|搞)?[^。！？\\n]{1,30}(?:工程师|设计师|开发者|程序员|老师|医生|律师|学生|研究员|经理|负责人)"
+      - "我的(?:职业|工作|职位|角色)(?:是|为)"
+      - "我从事[^。！？\\n]{1,30}"
+    min_chars: 4
+    max_chars: 200
+    enabled: true
+
+  - id: constraint
+    label: 显式约束
+    description: 不要/必须/禁止/只能 等强约束祈使句
+    patterns:
+      - "^(?:请)?(?:不要|别|禁止|必须|务必|只能|请勿|不可以)"
+      - "[，,。；;！？!?\\n][^，,。；;！？!?\\n]{0,6}(?:不要|别|禁止|必须|务必|只能|请勿|不可以)"
+    min_chars: 6
+    max_chars: 200
+    enabled: true
+
+  - id: remember
+    label: 用户显式要求记忆
+    description: 记住/别忘了/记一下 等显式写入请求
+    patterns:
+      - "(?:记住|记一下|记下|别忘了|别忘记|请记得|请你记住)"
+    min_chars: 4
+    max_chars: 200
+    enabled: true
