@@ -179,18 +179,36 @@ class Database:
     # ---------------------------------------------------------------- 向量索引
 
     def ensure_vector_tables(self) -> None:
-        """建/校验 sqlite-vec 索引表；维度变化时重建空表并置 vector_index_rebuilt。"""
+        """建/校验 sqlite-vec 索引表。
+
+        - ``tenant_id`` 作 **partition key**：vec0 的 KNN 只允许按分区键过滤（实测 0.1.9
+          对普通 aux 列直接报 "illegal WHERE constraint"），正好对应 §4.5.6 的
+          "租户硬隔离必须落到查询层"；
+        - ``distance_metric=cosine``：distance 即 ``1 - 余弦``，与降级路径口径一致；
+        - 维度或表结构变化时重建空表并置 ``vector_index_rebuilt``，由
+          ``ams.storage.vec_index.rebuild`` 回填。
+        """
         dim = self.config.embedding_dim
         stored = self.scalar("SELECT value FROM schema_meta WHERE key = 'vec_dim'")
         if stored is not None and int(stored) != dim:
             self.vector_index_rebuilt = True
-            for table in ("vec_memories", "vec_entities"):
-                self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+
         for table, key in (("vec_memories", "memory_id"), ("vec_entities", "entity_id")):
+            row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ?", (table,)
+            ).fetchone()
+            existing_sql = (row["sql"] or "") if row is not None else ""
+            if existing_sql and (
+                "PARTITION KEY" not in existing_sql or f"FLOAT[{dim}]" not in existing_sql
+            ):
+                self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+                self.vector_index_rebuilt = True
             self.conn.execute(
-                f"CREATE VIRTUAL TABLE IF NOT EXISTS {table} "
-                f"USING vec0({key} TEXT PRIMARY KEY, embedding FLOAT[{dim}])"
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS {table} USING vec0("
+                f"{key} TEXT PRIMARY KEY, embedding FLOAT[{dim}] distance_metric=cosine, "
+                "tenant_id TEXT PARTITION KEY)"
             )
+
         self.write(
             "INSERT INTO schema_meta(key, value) VALUES ('vec_dim', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

@@ -20,6 +20,7 @@ from ams.clock import utc_now_iso
 from ams.config import Config
 from ams.errors import SchemaValidationError
 from ams.scope import Scope
+from ams.storage import vec_index
 from ams.storage.db import Database
 from ams.storage.vectors import cosine, decode, encode
 
@@ -141,6 +142,7 @@ class EntityStore:
                 now,
             ),
         )
+        vec_index.upsert_entity(self.db, entity_id, scope.tenant_id, vector)
         record = self.get(entity_id)
         if record is None:  # 理论不可达：刚写入即消失说明有并发删除
             raise SchemaValidationError("实体写入后不可读", entity_id=entity_id)

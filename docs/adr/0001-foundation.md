@@ -57,6 +57,10 @@
 | I3 | `approvals` / `skills` 表是**文件状态的索引**，权威数据是 `request.json` / `SKILL.md` + `.consistency.json`；启动时全量扫描重建 | §11 #12 要求重启恢复；文件是 Agent 运行时可见的事实源，表只做查询加速 |
 | I4 | 同 scope 内 `canonical_name` 唯一（唯一索引） | 并发写入下防止同一实体被重复创建；相近但不同名的实体仍各自成记录（§4.5.7 不做别名合并） |
 | I5 | 时间统一 UTC ISO8601 文本（`2026-12-05T10:00:00Z`） | 便于字符串比较排序，且与 frontmatter 示例一致 |
+| I6 | vec0 索引表用 `tenant_id TEXT PARTITION KEY` + `distance_metric=cosine` | 实测 0.1.9：KNN 上对普通 aux 列过滤直接报 "illegal WHERE constraint"，只有分区键可过滤；恰好对应 §4.5.6 租户硬隔离。cosine 距离 = 1 - 余弦，与降级路径口径一致 |
+| I7 | 语义路 KNN 过采样 5 倍（`KNN_OVERSAMPLE`）后再按剩余 scope 分量与 `memory_type` 过滤 | 分区键只覆盖租户，不过采样会在过滤后不足 N 条 |
+| I8 | `idf(e)` 下限截到 0 | 小语料下 `log(N/(1+mention_count))` 为负，负权重会把排名整体翻转；副作用是 N=1 时实体路不产出候选（已用测试固化） |
+| I9 | 实体匹配仍用应用层余弦（`entities` 规模小，且需要逐实体的 `mention_count` 算 idf）；`vec_entities` 索引目前只做同步与回填 | 避免为实体路引入分区键 + 过采样的第二套口径；`entities` 上一万行后再切 KNN |
 
 ## 7. 遗留待定（不阻塞当前开发）
 

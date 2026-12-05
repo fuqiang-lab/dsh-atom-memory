@@ -18,6 +18,7 @@ from ams.config import Config
 from ams.entities.store import EntityStore
 from ams.errors import SchemaValidationError
 from ams.scope import Scope
+from ams.storage import vec_index
 from ams.storage.db import Database
 from ams.storage.vectors import decode, encode
 
@@ -177,13 +178,20 @@ class MemoryStore:
                 utc_now_iso(),
             ),
         )
-        return new_id if changed else None
+        if not changed:
+            return None
+        vec_index.upsert_memory(self.db, new_id, columns["tenant_id"], vector)
+        return new_id
 
     def set_entity_link_status(self, memory_id: str, status: str) -> None:
         self.db.write("UPDATE memories SET entity_link_status = ? WHERE id = ?", (status, memory_id))
 
     def attach_vector(self, memory_id: str, vector: Sequence[float]) -> None:
+        record = self.get(memory_id)
+        if record is None:
+            raise SchemaValidationError("记忆不存在", memory_id=memory_id)
         self.db.write("UPDATE memories SET vector = ? WHERE id = ?", (encode(vector), memory_id))
+        vec_index.upsert_memory(self.db, memory_id, record.tenant_id, vector)
 
     # ------------------------------------------------------------ 删除与清理
 
@@ -204,4 +212,5 @@ class MemoryStore:
         for entity in store.entities_linking(scope, memory_id):
             store.remove_link(entity.id, memory_id)
         self.db.write("DELETE FROM memories WHERE id = ?", (memory_id,))
+        vec_index.delete_memory(self.db, memory_id)
         return True
