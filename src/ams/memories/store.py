@@ -46,6 +46,24 @@ ON CONFLICT (tenant_id, user_id, agent_id, project_id, data_hash) DO NOTHING
 """
 
 
+_INSERT_PROCEDURAL_SQL = """
+INSERT INTO memories (id, memory_type, data, data_hash, text_lemmatized,
+                      tenant_id, user_id, agent_id, project_id, attributed_to,
+                      task_type, outcome, steps_json, tags_json,
+                      entity_link_status, vector, created_at)
+VALUES (?, 'procedural_memory', ?, ?, ?, ?, ?, ?, ?, 'agent', ?, ?, ?, ?, 'skipped', ?, ?)
+ON CONFLICT (tenant_id, user_id, agent_id, project_id, data_hash) DO NOTHING
+"""
+
+_RECORD_OUTCOME_SQL = """
+UPDATE memories
+   SET hit_count     = hit_count + 1,
+       success_count = success_count + ?,
+       last_hit_at   = ?
+ WHERE id = ? AND memory_type = 'procedural_memory'
+"""
+
+
 def memory_hash(text: str) -> str:
     """写入去重用的文本 MD5（§4.1）。归一化只做空白折叠，不改写内容。"""
     normalized = " ".join(text.split())
@@ -257,6 +275,62 @@ class MemoryStore:
         self.db.write(
             "UPDATE memories SET solidified = ? WHERE id = ?", (1 if solidified else 0, memory_id)
         )
+
+    def insert_procedural(
+        self,
+        *,
+        scope: Scope,
+        data: str,
+        text_lemmatized: str,
+        data_hash: str,
+        vector: Sequence[float],
+        task_type: str,
+        steps: Sequence[dict[str, Any]],
+        tags: Sequence[str] = (),
+        outcome: str = "success",
+        memory_id: str | None = None,
+    ) -> str | None:
+        """插入程序性记忆（§5.1.5）。
+
+        ``entity_link_status`` 直接置 ``skipped``：程序性记忆不进入检索候选池
+        （§7.1 只取 atomic_fact / lesson），做实体链接是白花钱（ADR I19）。
+        """
+        if len(vector) != self.config.embedding_dim:
+            raise SchemaValidationError(
+                "记忆向量维度不符", expected=self.config.embedding_dim, actual=len(vector)
+            )
+        columns = scope.columns()
+        new_id = memory_id or f"proc_{uuid.uuid4().hex[:12]}"
+        changed = self.db.write(
+            _INSERT_PROCEDURAL_SQL,
+            (
+                new_id,
+                data,
+                data_hash,
+                text_lemmatized,
+                columns["tenant_id"],
+                columns["user_id"],
+                columns["agent_id"],
+                columns["project_id"],
+                task_type,
+                outcome,
+                json.dumps(list(steps), ensure_ascii=False),
+                json.dumps(list(tags), ensure_ascii=False),
+                encode(vector),
+                utc_now_iso(),
+            ),
+        )
+        if not changed:
+            return None
+        vec_index.upsert_memory(self.db, new_id, columns["tenant_id"], vector)
+        return new_id
+
+    def record_procedural_outcome(self, memory_id: str, success: bool) -> bool:
+        """单条 UPDATE 完成命中/成功计数自增（组 C 裁决 C2）。"""
+        changed = self.db.write(
+            _RECORD_OUTCOME_SQL, (1 if success else 0, utc_now_iso(), memory_id)
+        )
+        return bool(changed)
 
     def set_entity_link_status(self, memory_id: str, status: str) -> None:
         self.db.write("UPDATE memories SET entity_link_status = ? WHERE id = ?", (status, memory_id))

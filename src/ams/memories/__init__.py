@@ -14,6 +14,14 @@ from ams.memories.store import (
     MemoryStore,
     memory_hash,
 )
+from ams.memories.procedural import (
+    ProceduralDraft,
+    ProceduralStep,
+    ProceduralWriteResult,
+    ProceduralWriter,
+    parse_procedural,
+    render_trace,
+)
 from ams.memories.writer import FactWriteResult, FactWriter
 
 __all__ = [
@@ -25,8 +33,14 @@ __all__ = [
     "FactWriter",
     "MemoryRecord",
     "MemoryStore",
+    "ProceduralDraft",
+    "ProceduralStep",
+    "ProceduralWriteResult",
+    "ProceduralWriter",
     "conversation_text",
     "extract_facts",
     "memory_hash",
     "parse_facts",
+    "parse_procedural",
+    "render_trace",
 ]

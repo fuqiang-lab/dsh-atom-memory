@@ -70,6 +70,9 @@
 | I16 | 已决审批（approved/rejected/timeout）写入 DB `approvals` 表；`.pending/{name}/` 只保留待决事项 | 已批准后草稿离开暂存区，§10.3 `check_approval` 仍要能回答状态；同时保住 §14 第 8 条"暂存区只承载待决事项" |
 | I17 | 审批门禁只拦 `scope_level=global` 且 `status=active` 的写入 | `.pending/` 里的草稿本来就是 `pending_approval`、没有审批人；对草稿设同样的门禁会把审批流程本身堵死 |
 | I18 | 项目级 Skill 落盘时 `source_memory_ids` 自动并入被固化的记忆 ID | §5.3 未明说草稿的溯源来源，固化输入就是那条 procedural_memory |
+| I19 | 程序性记忆不做实体链接，直接写 `entity_link_status='skipped'` | §7.1 的检索候选池只含 `atomic_fact` / `lesson`，给程序性记忆抽实体是纯成本；`skipped` 也避免它永久留在 `pending` 的重试扫描里 |
+| I20 | `success=False` 的轨迹默认不写入，需要时用 `store_failed=True` 显式存为 `outcome='failure'` | 失败的轨迹不是可复用流程；写进来只会污染 §5.3 的固化候选与成功率统计 |
+| I21 | 程序性记忆去重按"步骤动作+命令的规范文本"算 hash，而不是按 `description` | 同一流程换个描述措辞不该产生第二条记忆；判等应该落在可执行的步骤上 |
 
 ## 7. 遗留待定（不阻塞当前开发）
 
