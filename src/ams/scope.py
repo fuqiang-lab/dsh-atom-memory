@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from ams.errors import InvalidScopeError
 
@@ -18,6 +18,14 @@ EntityScopeLevel = Literal["tenant", "user"]
 # 落库占位：SQLite 的唯一索引把 NULL 视为互不相等，全局记忆将无法按 hash 去重，
 # 因此 scope 分量统一存空串。详见 ADR-0001「空作用域编码」。
 EMPTY = ""
+
+
+def _optional(value: str | None) -> str | None:
+    """空串与缺失等价：落库时空串是 NULL 的占位表示（ADR I1）。"""
+    if value is None:
+        return None
+    text = str(value)
+    return text or None
 
 
 def _normalize(value: str | None) -> str:
@@ -46,6 +54,19 @@ class Scope:
     def is_global(self) -> bool:
         """project_id 为空即全局作用域（§4.1：``null`` 表示全局）。"""
         return not self.project_id
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "Scope":
+        """从队列 payload / 外部 JSON 复原 scope（缺省分量保持 None）。"""
+        payload = data or {}
+        if "tenant_id" not in payload:
+            raise InvalidScopeError("scope 字典缺少 tenant_id", scope=payload)
+        return cls(
+            tenant_id=str(payload["tenant_id"]),
+            user_id=_optional(payload.get("user_id")),
+            agent_id=_optional(payload.get("agent_id")),
+            project_id=_optional(payload.get("project_id")),
+        )
 
     def as_dict(self) -> dict[str, str | None]:
         return {

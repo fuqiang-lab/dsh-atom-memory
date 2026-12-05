@@ -73,6 +73,9 @@
 | I19 | 程序性记忆不做实体链接，直接写 `entity_link_status='skipped'` | §7.1 的检索候选池只含 `atomic_fact` / `lesson`，给程序性记忆抽实体是纯成本；`skipped` 也避免它永久留在 `pending` 的重试扫描里 |
 | I20 | `success=False` 的轨迹默认不写入，需要时用 `store_failed=True` 显式存为 `outcome='failure'` | 失败的轨迹不是可复用流程；写进来只会污染 §5.3 的固化候选与成功率统计 |
 | I21 | 程序性记忆去重按"步骤动作+命令的规范文本"算 hash，而不是按 `description` | 同一流程换个描述措辞不该产生第二条记忆；判等应该落在可执行的步骤上 |
+| I22 | 队列失败按退避重排，连续失败 `MAX_ATTEMPTS=5` 次后由 `purge_exhausted()` 清理并把记录交还调用方 | §1.2 不允许审计层，所以失败记录不能留在表里；但直接静默丢弃又会丢数据，故清理时返回记录供调用方写日志 |
+| I23 | 一致性校验的哈希与时间存旁挂 `.consistency.json`（`source_hash` / `skill_content_hash` / `last_checked_at` / `schema_version`） | 组 E 裁决 E2：frontmatter 会被 Agent 发现机制解析展示，运维元数据不混进去；两次校验之间内容与源记忆都没变就完全跳过 LLM |
+| I24 | 一致性校验的"步骤漂移"只产出 `needs_update` 标记，不直接重写 Skill | 重写属于 §6.3 更新维护（含 semver 递增与破坏性更新重新审批）；校验与更新分开才不会被一次扫描改坏全局 Skill |
 
 ## 7. 遗留待定（不阻塞当前开发）
 
