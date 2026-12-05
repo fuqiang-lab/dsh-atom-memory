@@ -99,6 +99,9 @@ class Ams:
         self.checker = ConsistencyChecker(self.db, config, side_llm)
         self.scheduler = Scheduler(self.db, config, self.checker, self.approvals)
 
+        # §11 #12：启动时从 .pending/ 重建审批索引，重启不丢待决状态
+        self.approvals.sync_from_files()
+
         self.queue = TaskQueue(self.db)
         self.bm25 = Bm25Index(config)
         self.worker = self._build_worker()

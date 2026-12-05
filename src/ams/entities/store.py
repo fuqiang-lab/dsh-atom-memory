@@ -230,6 +230,40 @@ class EntityStore:
         )
         return removed
 
+    def evict_overflow(self, entity_id: str, cap: int | None = None) -> int:
+        """按 ``created_at`` 淘汰最旧链接（§4.5.4，只淘汰链接不删记忆）。
+
+        由维护任务调用，不在写入路径上做——写入时只打 ``truncated_pending`` 标记（B4）。
+        """
+        limit = self.config.entity_linked_memory_cap if cap is None else cap
+        record = self.get(entity_id)
+        if record is None:
+            return 0
+        ids = list(record.linked_memory_ids)
+        if len(ids) <= limit:
+            if record.truncated_pending:
+                self.db.write(
+                    "UPDATE entities SET truncated_pending = 0 WHERE id = ?", (entity_id,)
+                )
+            return 0
+
+        placeholders = ", ".join("?" for _ in ids)
+        rows = self.db.query(
+            f"SELECT id, created_at FROM memories WHERE id IN ({placeholders})", tuple(ids)
+        )
+        created = {row["id"]: row["created_at"] for row in rows}
+        # 已不存在的记忆排最前（先淘汰），其余按 created_at 从旧到新
+        ordered = sorted(ids, key=lambda memory_id: (memory_id in created, created.get(memory_id, ""), memory_id))
+        keep = set(ordered[len(ordered) - limit :])
+        remaining = [memory_id for memory_id in ids if memory_id in keep]
+        removed = len(ids) - len(remaining)
+        self.db.write(
+            "UPDATE entities SET linked_memory_ids = ?, mention_count = ?, truncated = 1, "
+            "truncated_pending = 0, updated_at = ? WHERE id = ?",
+            (json.dumps(remaining, ensure_ascii=False), len(remaining), utc_now_iso(), entity_id),
+        )
+        return removed
+
     def entities_linking(self, scope: Scope, memory_id: str) -> list[EntityRecord]:
         """找出链接了指定记忆的实体（记忆删除时的反向清理）。"""
         clause, params = scope.entity_filter(self.config.entity_scope_level)

@@ -8,7 +8,7 @@
 ```bash
 pip install jieba sqlite-vec PyYAML      # 运行时依赖
 pip install -e .                          # 可选：安装本包
-python -W ignore -m pytest -q             # 221 个测试
+python -W ignore -m pytest -q             # 229 个测试
 ```
 
 ## 快速开始
@@ -62,7 +62,7 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 | §8 注入 | `injection.py` |
 | §9.1 LLM 角色 | `llm/provider.py`；注入点设计 + 配置校验 |
 | §10 接口 | `service.py`（门面）、`queue.py` + `worker.py`（异步） |
-| §11 工程注意 | 原子追加 SQL、临时文件 + rename、审批门禁、索引双写 |
+| §11 工程注意 | 原子追加 SQL、临时文件 + rename、审批门禁、索引双写、启动时 `.pending/` 重建、容量淘汰维护任务 |
 | §12 验收 | `tests/test_acceptance.py` |
 
 ## 关键设计决定
@@ -80,3 +80,4 @@ with Ams(config, side_llm=my_side_llm, embeddings=my_embeddings) as ams:
 
 1. **离线评测集**：§12.3 的「检索相关性 Top-5 ≥ 基线 1.2 倍」「实体链接精确率 ≥ 0.85 / 召回率 ≥ 0.80」需要标注数据，仓库内没有。
 2. **源记忆变更的自动监听**（§6.3 触发条件 1）：`update_skill(trigger="source_changed")` 已实现，但没有任何接口修改既有记忆的内容，因此还没有触发点。
+3. **启动时全量一致性校验**（§6.5）：能力在 `Ams.verify_consistency()`，是否在启动时调用由宿主决定——因为校验可能触发旁路 LLM，库不擅自增加启动延迟。

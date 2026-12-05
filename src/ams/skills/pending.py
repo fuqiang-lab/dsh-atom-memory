@@ -262,6 +262,19 @@ class ApprovalStore:
         )
         self._record(request)
 
+    def sync_from_files(self) -> int:
+        """启动时把 ``.pending/`` 全量扫描进 DB 索引（§11 #12：重启不丢审批状态）。
+
+        文件是权威数据，这里只是重建索引；已决记录留在表里，不会被清除。
+        """
+        if self.db is None:
+            return 0
+        count = 0
+        for request in self._all_requests():
+            self._record(request)
+            count += 1
+        return count
+
     # ------------------------------------------------------------ DB 索引（可选）
 
     def _record(self, request: ApprovalRequest) -> None:

@@ -30,6 +30,7 @@ REMINDER_DAYS = 60
 @dataclass(frozen=True, slots=True)
 class MaintenanceSummary:
     expired_approvals: int = 0
+    evicted_links: int = 0
     consistency: tuple[ConsistencyReport, ...] = ()
     deprecation_reminders: tuple[str, ...] = ()
 
@@ -83,11 +84,25 @@ class Scheduler:
                 stale.append(directory.name)
         return tuple(stale)
 
+    def run_entity_eviction(self, limit: int = 50) -> int:
+        """执行实体链接容量淘汰（§4.5.4、B4：写入只打标记，淘汰在此完成）。"""
+        from ams.entities.store import EntityStore
+
+        rows = self.db.query(
+            "SELECT id FROM entities WHERE truncated_pending = 1 LIMIT ?", (limit,)
+        )
+        store = EntityStore(self.db, self.config)
+        removed = 0
+        for row in rows:
+            removed += store.evict_overflow(row["id"])
+        return removed
+
     # ------------------------------------------------------------ 组合
 
     def run_all(self, project_root: str | Path | None = None, *, force_timeout: bool = False) -> MaintenanceSummary:
         summary = MaintenanceSummary(
             expired_approvals=self.run_approval_timeout(force=force_timeout),
+            evicted_links=self.run_entity_eviction(),
             consistency=self.run_consistency(project_root),
             deprecation_reminders=self.run_deprecation_reminder(),
         )

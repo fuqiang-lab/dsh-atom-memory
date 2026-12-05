@@ -79,6 +79,9 @@
 | I25 | 同一 Skill 的并发更新用文件锁 `{skill_dir}/.lock`（`O_CREAT\|O_EXCL` + 有界重试 + 陈旧锁回收） | §6.7 明确要求；不用 DB 事务是因为更新流程跨"读文件 → 调 LLM → 写文件"，等 LLM 时持有写事务会把整库堵住 |
 | I26 | `source_memory_ids: []` 不算缺字段，`parse_skill` 只在字段缺失或空串时报错 | 源记忆被删光的 Skill 仍需可解析，交给一致性校验判"源全部失效 → deprecated"，而不是判 frontmatter 非法 |
 | I27 | 检索预算与注入长度都用字符数计量（`DEFAULT_BUDGET_CHARS=4000`、`MAX_ENTRY_CHARS=600`），超长条目截断并追加 `…（已截断）` | §7.3/§8.2 只给了比例与"截断并标注"的要求；标注是必需的——否则模型会以为读到的是完整内容 |
+| I28 | 启动时只做 `.pending/` → `approvals` 索引重建，不做全量一致性校验 | §6.5 要求启动校验，但校验可能调用旁路 LLM；库不擅自把启动延迟交给 LLM，改为暴露 `Ams.verify_consistency()` 由宿主决定时机 |
+| I29 | 废弃 Skill 的过滤责任在 Agent 运行时：库只保证 `status=deprecated` 写入 frontmatter 且文件保留 | §11 #15 的应对是"文档明确要求 Agent 侧过滤"，运行时不归本库管（§1.2 非目标） |
+| I30 | 实体链接容量淘汰由维护任务执行（`Scheduler.run_entity_eviction`），淘汰按 `created_at` 保留最新、已删除记忆的链接优先淘汰 | §4.5.4 的容量上限 + B4 的"写入只打标记"；把淘汰放进写入路径会引入一次全量排序，写放大一个数量级 |
 
 ## 7. 遗留待定（不阻塞当前开发）
 
