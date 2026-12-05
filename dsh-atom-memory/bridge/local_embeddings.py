@@ -207,24 +207,22 @@ def resolve_sources(
 ) -> list[LocalSource]:
     """把"下载源设置"翻译成有序的候选源列表。
 
-    - ``auto``（默认）：清单里列出的全部源，按顺序尝试——Hugging Face 不通自然
-      回退到魔搭，用户不用改配置；
-    - 具体源名（如 ``modelscope``）：只试这一家；
-    - ``custom``：只用设置里填的目录链接，配套内网镜像或本地文件服务器；
-    - 给了 ``custom_base`` 时它排在最前面（显式覆盖优先）。
+    - ``auto``（默认）：清单里列出的全部源，按顺序尝试——镜像不通自然回退下一家。
+      **不看** ``custom_base``：否则一个填错又忘了清空的链接会永远排第一，每次下载
+      都先撞一次错；
+    - 具体源名（如 ``hf-mirror``）：只试这一家；给了 ``custom_base`` 就用它替换该
+      源的目录（给自己的代理换地址）；
+    - ``custom``：只用设置里填的目录链接，配套内网镜像或本地文件服务器。
     """
     chosen = str(source or "auto").strip().lower() or "auto"
     custom = _normalize_base(str(custom_base or ""))
     if chosen == "auto":
-        candidates = list(spec.sources)
-        if custom:
-            candidates.insert(0, LocalSource("custom", "自定义下载源", custom))
-        if not candidates:
+        if not spec.sources:
             raise LocalModelUnavailable(
                 f"模型 {spec.model_id} 的清单没有下载源",
-                "在 local_models.json 里补 sources，或在设置页填自定义下载链接",
+                "在 local_models.json 里补 sources；要用自己的镜像，请把下载源选成 custom",
             )
-        return candidates
+        return list(spec.sources)
     if chosen == "custom":
         if not custom:
             raise LocalModelUnavailable(

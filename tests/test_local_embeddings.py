@@ -235,6 +235,13 @@ def test_every_failure_is_reported_with_the_mirrors_tried(tmp_path: Path) -> Non
     assert "自定义下载链接" in message
 
 
+def test_auto_ignores_a_leftover_custom_url(tmp_path: Path) -> None:
+    """填错又忘了清空的自定义链接不该在 auto 下排在第一位。"""
+    target = spec(tmp_path)
+    sources = local.resolve_sources(target, source="auto", custom_base="https://wrong.example.test/page/")
+    assert [source.source_id for source in sources] == ["huggingface", "modelscope"]
+
+
 def test_an_explicit_mirror_only_touches_that_mirror(tmp_path: Path) -> None:
     calls: list[str] = []
 

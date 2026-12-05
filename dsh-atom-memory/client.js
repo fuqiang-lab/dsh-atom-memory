@@ -74,6 +74,7 @@ window.__ModuleLoader__.load({
       backendLocalSourceActive: '上次从 {source} 下载',
       backendLocalSourceBases: '下载地址：{bases}',
       backendLocalSourceError: '下载源配置有问题：{message}',
+      backendLocalSourceUrlInactive: '自定义链接只在选择「自定义下载链接」时生效；「自动」按清单顺序尝试（镜像 → 官方）。',
       backendReembed: '重算全部向量',
       backendReembedding: '重算中…',
       backendReembedConfirm: '确认重算',
@@ -285,6 +286,7 @@ window.__ModuleLoader__.load({
       backendLocalSourceActive: 'Last downloaded from {source}',
       backendLocalSourceBases: 'Download URLs: {bases}',
       backendLocalSourceError: 'Download source problem: {message}',
+      backendLocalSourceUrlInactive: 'The custom URL is only used with "Custom download URL"; Auto follows the registry order (mirror → official).',
       backendReembed: 'Re-embed everything',
       backendReembedding: 'Re-embedding…',
       backendReembedConfirm: 'Confirm re-embed',
@@ -2715,6 +2717,9 @@ window.__ModuleLoader__.load({
                 : null,
               draft.local_embedding_source === 'custom'
                 ? h('span', { style: S.secondary }, t('backendLocalSourceUrlHint'))
+                : null,
+              draft.local_embedding_source === 'auto' && draft.local_embedding_source_url
+                ? h('span', { style: S.secondary }, t('backendLocalSourceUrlInactive'))
                 : null,
             ),
             h('div', { style: S.toolbar },

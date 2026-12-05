@@ -74,8 +74,9 @@ ams_local_embedding_download: true
 - **摘要**：清单钉了官方 `sha256` 与字节数，落盘前逐字节校验；下载到网页/错误页会在
   写盘前被拒（不是 TOFU 直接收下）。
 - **下载源**：`ams_local_embedding_source` 默认 `auto`，按 `bridge/local_models.json`
-  的顺序尝试——先 `hf-mirror`（国内可用的 HF 镜像），再 `huggingface`。也可以指定
-  来源或自带目录链接：
+  的顺序尝试——先 `hf-mirror`（国内可用的 HF 镜像），再 `huggingface`。`auto` 不看
+  自定义链接（否则填错又忘清空的链接会一直在最前面）；要用自己的镜像就把下载源选成
+  `custom`。也可以给命名的源换目录：
 
   ```yaml
   ams_local_embedding_source: hf-mirror     # auto | hf-mirror | huggingface | custom
