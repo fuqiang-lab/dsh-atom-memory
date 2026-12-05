@@ -1,6 +1,6 @@
 {
   "name": "dsh-atom-memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Long-term memory for DeepSeek Harness, backed by the Agent Memory System (AMS): automatic recall, rule-based capture and a Memory settings page.",
   "type": "module",
