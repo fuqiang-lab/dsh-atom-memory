@@ -97,6 +97,22 @@ function commandArgument(value) {
  * @param {unknown} error
  * @param {{ amsPython?: string } | undefined} config
  */
+/**
+ * Pick the download-source fields out of a page payload.
+ * The settings page sends the draft source/URL so "下载模型" works before saving,
+ * and unsaved fields fall through to whatever `configure` already has.
+ * @param {Record<string, unknown>} input
+ * @returns {{source?: string, source_url?: string}}
+ */
+export function localModelParams(input) {
+  const params = {};
+  const source = String(input?.source ?? '').trim();
+  const sourceUrl = String(input?.source_url ?? '').trim();
+  if (source) params.source = source;
+  if (sourceUrl) params.source_url = sourceUrl;
+  return params;
+}
+
 export function describeBackendProblem(error, config) {
   if (error?.code !== 'missing_python_dependencies') return null;
   const details = error.details ?? {};
@@ -167,6 +183,9 @@ export class MemoryRuntime {
         model: this.config.localEmbedding.model,
         dir: this.config.localEmbedding.dir,
         allow_download: this.config.localEmbedding.allowDownload,
+        // 下载源：auto 会按清单顺序回退（HF → 魔搭），国内网络通常只用魔搭就够。
+        source: this.config.localEmbedding.source,
+        source_url: this.config.localEmbedding.sourceUrl,
         // 首次启动就把权重拉下来，免得用户以后第一次写入才等下载。
         prefetch: this.config.modelPrefetch,
       },
@@ -384,8 +403,8 @@ export class MemoryRuntime {
   }
 
   /** 本地向量模型的安装状态（设置页显示"已安装 / 缺少哪些文件"）。 */
-  async localModelStatus() {
-    return this.bridge.call('local_model_status', {}, 20000);
+  async localModelStatus(overrides = {}) {
+    return this.bridge.call('local_model_status', localModelParams(overrides), 20000);
   }
 
   /**
@@ -394,8 +413,8 @@ export class MemoryRuntime {
    * 下载是页面上的显式动作，不是 `configure` 的副作用：权重 ~100 MB，写入链路
    * 不该被它拖住；内网/离线场景把文件放进 `localEmbedding.dir` 即可，不需要联网。
    */
-  async downloadLocalModel() {
-    return this.bridge.call('local_model_download', {}, 900000);
+  async downloadLocalModel(overrides = {}) {
+    return this.bridge.call('local_model_download', localModelParams(overrides), 900000);
   }
 
   /**

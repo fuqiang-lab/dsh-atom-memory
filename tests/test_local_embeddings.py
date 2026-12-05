@@ -108,18 +108,21 @@ def spec(tmp_path: Path, *, model_sha: str = "") -> local.LocalModelSpec:
         pooling="cls",
         normalize=True,
         license="MIT",
-        source="https://example.test/tiny",
+        homepage="https://example.test/tiny",
+        sources=(
+            local.LocalSource("huggingface", "Hugging Face", "https://hf.example.test/tiny/"),
+            local.LocalSource("modelscope", "魔搭 ModelScope", "https://ms.example.test/tiny/"),
+        ),
         files=(
-            local.LocalFile("model.onnx", "https://example.test/model.onnx", model_sha, "model"),
-            local.LocalFile("vocab.txt", "https://example.test/vocab.txt", "", "vocab"),
+            local.LocalFile(target="model.onnx", path="onnx/model.onnx", sha256=model_sha, artifact="model"),
+            local.LocalFile(target="vocab.txt", path="vocab.txt", artifact="vocab"),
         ),
     )
 
-
 def test_download_writes_files_and_records_first_seen_digests(tmp_path: Path) -> None:
     payloads = {
-        "https://example.test/model.onnx": b"weights",
-        "https://example.test/vocab.txt": vocab_text().encode("utf-8"),
+        "https://hf.example.test/tiny/onnx/model.onnx": b"weights",
+        "https://hf.example.test/tiny/vocab.txt": vocab_text().encode("utf-8"),
     }
     calls: list[str] = []
 
@@ -136,6 +139,9 @@ def test_download_writes_files_and_records_first_seen_digests(tmp_path: Path) ->
 
     manifest = __import__("json").loads((directory / "manifest.json").read_text("utf-8"))
     assert manifest["model.onnx"]["sha256"] == hashlib.sha256(b"weights").hexdigest()
+    assert manifest["model.onnx"]["url"] == "https://hf.example.test/tiny/onnx/model.onnx"
+    assert manifest["_source"] == "huggingface"
+    assert store.active_source(target) == "huggingface"
 
     # 第二次不再下载，但仍按已记录的摘要校验。
     before = len(calls)
@@ -162,8 +168,8 @@ def test_disabled_download_reports_the_directory_to_fill(tmp_path: Path) -> None
 
 def test_a_corrupted_file_is_refetched(tmp_path: Path) -> None:
     payloads = {
-        "https://example.test/model.onnx": b"weights",
-        "https://example.test/vocab.txt": vocab_text().encode("utf-8"),
+        "https://hf.example.test/tiny/onnx/model.onnx": b"weights",
+        "https://hf.example.test/tiny/vocab.txt": vocab_text().encode("utf-8"),
     }
     calls: list[str] = []
 
@@ -179,7 +185,132 @@ def test_a_corrupted_file_is_refetched(tmp_path: Path) -> None:
     assert store.status(target)["missing"] == ["model.onnx"]
     store.ensure(target)
     assert store.installed(target) is True
-    assert calls.count("https://example.test/model.onnx") == 2
+    assert calls.count("https://hf.example.test/tiny/onnx/model.onnx") == 2
+
+
+def test_auto_falls_back_to_the_next_mirror(tmp_path: Path) -> None:
+    """默认 auto：Hugging Face 连不上就换魔搭，用户不用改配置。"""
+    payloads = {
+        "https://ms.example.test/tiny/onnx/model.onnx": b"weights",
+        "https://ms.example.test/tiny/vocab.txt": vocab_text().encode("utf-8"),
+    }
+    calls: list[str] = []
+
+    def fetch(url: str, _timeout: float) -> bytes:
+        calls.append(url)
+        if "hf.example.test" in url:
+            raise local.LocalModelUnavailable("下载本地模型失败", f"{url}: connection reset")
+        return payloads[url]
+
+    store = local.LocalModelStore(tmp_path, fetch=fetch)
+    target = spec(tmp_path)
+    store.ensure(target)
+    assert store.installed(target) is True
+    assert store.active_source(target) == "modelscope"
+    assert any("hf.example.test" in url for url in calls)
+    assert any("ms.example.test" in url for url in calls)
+
+
+def test_every_failure_is_reported_with_the_mirrors_tried(tmp_path: Path) -> None:
+    store = local.LocalModelStore(
+        tmp_path,
+        fetch=lambda url, _timeout: (_ for _ in ()).throw(
+            local.LocalModelUnavailable("下载本地模型失败", f"{url}: WinError 10060")
+        ),
+    )
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        store.ensure(spec(tmp_path))
+    message = str(excinfo.value)
+    assert "从所有下载源都下载失败（2 个）" in message
+    assert "Hugging Face" in message and "魔搭 ModelScope" in message
+    assert "WinError 10060" in message
+    # 失败提示要指向下一步动作，而不是只丢一个 socket 错误。
+    assert "自定义下载链接" in message
+
+
+def test_an_explicit_mirror_only_touches_that_mirror(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def fetch(url: str, _timeout: float) -> bytes:
+        calls.append(url)
+        return b"x"
+
+    store = local.LocalModelStore(tmp_path, fetch=fetch)
+    target = spec(tmp_path)
+    sources = local.resolve_sources(target, source="modelscope")
+    assert [source.source_id for source in sources] == ["modelscope"]
+    store.ensure(target, sources)
+    assert calls and all("ms.example.test" in url for url in calls)
+
+
+def test_unknown_or_incomplete_sources_are_explained(tmp_path: Path) -> None:
+    target = spec(tmp_path)
+    with pytest.raises(local.LocalModelUnavailable) as unknown:
+        local.resolve_sources(target, source="nope")
+    assert "未知的下载源" in str(unknown.value)
+    assert "huggingface" in str(unknown.value)
+
+    with pytest.raises(local.LocalModelUnavailable) as empty:
+        local.resolve_sources(target, source="custom")
+    assert "链接为空" in str(empty.value)
+
+
+def test_a_custom_mirror_replaces_the_built_in_bases(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def fetch(url: str, _timeout: float) -> bytes:
+        calls.append(url)
+        return b"payload"
+
+    store = local.LocalModelStore(tmp_path, fetch=fetch)
+    target = spec(tmp_path)
+    sources = local.resolve_sources(target, source="custom", custom_base="https://mirror.test/bge")
+    assert [source.base for source in sources] == ["https://mirror.test/bge/"]
+    store.ensure(target, sources)
+    assert calls == [
+        "https://mirror.test/bge/onnx/model.onnx",
+        "https://mirror.test/bge/vocab.txt",
+    ]
+
+
+def test_a_custom_mirror_also_overrides_a_named_source(tmp_path: Path) -> None:
+    target = spec(tmp_path)
+    sources = local.resolve_sources(
+        target,
+        source="huggingface",
+        custom_base="https://hf-proxy.example.test/tiny/",
+    )
+    assert [source.base for source in sources] == ["https://hf-proxy.example.test/tiny/"]
+
+
+def test_custom_bases_are_validated(tmp_path: Path) -> None:
+    target = spec(tmp_path)
+    with pytest.raises(local.LocalModelUnavailable) as relative:
+        local.resolve_sources(target, source="custom", custom_base="mirror.test/bge")
+    assert "http(s)" in str(relative.value)
+
+    with pytest.raises(local.LocalModelUnavailable) as file_url:
+        local.resolve_sources(target, source="custom", custom_base="https://mirror.test/bge/model.onnx")
+    assert "目录而不是文件" in str(file_url.value)
+
+
+def test_status_lists_mirrors_and_survives_a_bad_source(tmp_path: Path) -> None:
+    directory = tmp_path / "bge-small-zh-v1.5"
+    directory.mkdir(parents=True)
+
+    good = local.local_model_status(
+        cache_dir=tmp_path,
+        source="custom",
+        custom_base="https://mirror.test/bge/",
+    )
+    assert good["installed"] is False
+    assert good["sources"][0]["base"] == "https://mirror.test/bge/"
+    assert [item["source_id"] for item in good["available_sources"]] == ["huggingface", "modelscope"]
+    assert good["source_error"] == ""
+
+    broken = local.local_model_status(cache_dir=tmp_path, source="nope")
+    assert broken["source_error"]
+    assert [item["source_id"] for item in broken["sources"]] == ["huggingface", "modelscope"]
 
 
 # --------------------------------------------------------------------------- #
@@ -197,10 +328,11 @@ def installed_embeddings(tmp_path: Path, session, *, dim: int = 5, pooling: str 
         pooling=pooling,
         normalize=normalize,
         license="MIT",
-        source="",
+        homepage="",
+        sources=(local.LocalSource("huggingface", "Hugging Face", "https://hf.example.test/tiny/"),),
         files=(
-            local.LocalFile("model.onnx", "https://example.test/model.onnx", "", "model"),
-            local.LocalFile("vocab.txt", "https://example.test/vocab.txt", "", "vocab"),
+            local.LocalFile(target="model.onnx", path="onnx/model.onnx", artifact="model"),
+            local.LocalFile(target="vocab.txt", path="vocab.txt", artifact="vocab"),
         ),
     )
     return local.LocalOnnxEmbeddings(target, tmp_path, dim=dim, session=session)

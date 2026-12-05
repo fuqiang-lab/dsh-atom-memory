@@ -336,14 +336,23 @@ test('local model status and download are forwarded to the sidecar', async () =>
     missing: ['model.onnx', 'vocab.txt'],
     dim: 512,
   });
-  runtime.downloadLocalModel = async () => ({ model_id: 'bge-small-zh-v1.5', installed: true, missing: [], dim: 512 });
+  let downloadParams = null;
+  runtime.downloadLocalModel = async overrides => {
+    downloadParams = overrides;
+    return { model_id: 'bge-small-zh-v1.5', installed: true, missing: [], dim: 512, active_source: 'modelscope' };
+  };
   const { handler } = handlerWith(runtime);
   const status = await (await handler(get('?action=local_model'))).json();
   assert.equal(status.ok, true);
   assert.deepEqual(status.local_model.missing, ['model.onnx', 'vocab.txt']);
-  const downloaded = await (await handler(post({ action: 'local_model_download' }))).json();
+  const downloaded = await (
+    await handler(post({ action: 'local_model_download', source: 'modelscope', source_url: '' }))
+  ).json();
   assert.equal(downloaded.ok, true);
   assert.equal(downloaded.local_model.installed, true);
+  // 草稿里的下载源随请求走，不必先保存设置。
+  assert.deepEqual(downloadParams, { source: 'modelscope' });
+  assert.match(downloaded.note, /modelscope/);
 });
 
 test('a failed download surfaces the sidecar reason instead of a generic error', async () => {

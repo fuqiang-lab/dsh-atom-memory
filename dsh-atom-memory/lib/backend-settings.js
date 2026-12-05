@@ -26,6 +26,8 @@ export const BACKEND_KEYS = Object.freeze([
   'embedding_model',
   'embedding_dim',
   'embedding_api_key',
+  'local_embedding_source',
+  'local_embedding_source_url',
 ]);
 
 /** Settings-document key → plugin-row key for each persisted value. */
@@ -37,6 +39,8 @@ const PLUGIN_KEYS = Object.freeze({
   embedding_model: 'ams_embedding_model',
   embedding_dim: 'ams_embedding_dim',
   embedding_api_key: 'ams_embedding_api_key',
+  local_embedding_source: 'ams_local_embedding_source',
+  local_embedding_source_url: 'ams_local_embedding_source_url',
 });
 
 /**
@@ -111,6 +115,57 @@ function text(key, value, limit = MAX_TEXT) {
   return result;
 }
 
+/**
+ * Validate a local-model download source.
+ *
+ * Empty means `auto` (try every mirror the registry lists, in order). Otherwise a
+ * lowercase token: `custom`, or a mirror id from bridge/local_models.json
+ * (`huggingface`, `modelscope`, …). The id list lives in Python, so an unknown id
+ * is reported by the sidecar with the ids it does know.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizeLocalSource(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (!text) return 'auto';
+  if (!/^[a-z][a-z0-9_-]{0,31}$/u.test(text)) {
+    throw new BackendSettingsError(
+      'local_embedding_source 只能是 auto、custom 或 local_models.json 里的源名',
+    );
+  }
+  return text;
+}
+
+/**
+ * Validate a custom download base: an absolute http(s) directory URL.
+ *
+ * A trailing slash is added so `{base}{path}` never loses a separator, and a link
+ * that points at a single file is refused with the directory form spelled out.
+ * @param {string} key
+ * @param {unknown} value
+ * @returns {string}
+ */
+function downloadBase(key, value) {
+  const text = String(value ?? '').trim();
+  if (!text) return '';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new BackendSettingsError(
+      `${key} 必须是绝对 URL，例如 https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/`,
+    );
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new BackendSettingsError(`${key} 只支持 http/https 地址`);
+  }
+  if (text.length > MAX_TEXT) throw new BackendSettingsError(`${key} 过长`);
+  if (/\.(onnx|bin|txt|json)$/iu.test(text)) {
+    throw new BackendSettingsError(`${key} 要填目录而不是文件（去掉文件名，保留结尾的 /）`);
+  }
+  return text.endsWith('/') ? text : `${text}/`;
+}
+
 /** Validate the embedding dimension: empty clears it, otherwise 1–8192. */
 function dimension(value) {
   if (value === '' || value === null || value === undefined) return null;
@@ -141,6 +196,12 @@ export function normalizeBackendPatch(raw) {
   if (Object.hasOwn(raw, 'embedding_model')) patch.embedding_model = text('embedding_model', raw.embedding_model);
   if (Object.hasOwn(raw, 'embedding_dim')) patch.embedding_dim = dimension(raw.embedding_dim);
   if (Object.hasOwn(raw, 'embedding_api_key')) patch.embedding_api_key = text('embedding_api_key', raw.embedding_api_key, 4096);
+  if (Object.hasOwn(raw, 'local_embedding_source')) {
+    patch.local_embedding_source = normalizeLocalSource(raw.local_embedding_source);
+  }
+  if (Object.hasOwn(raw, 'local_embedding_source_url')) {
+    patch.local_embedding_source_url = downloadBase('local_embedding_source_url', raw.local_embedding_source_url);
+  }
   return patch;
 }
 

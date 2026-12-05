@@ -51,8 +51,12 @@ class LocalModelUnavailable(RuntimeError):
 
 
 # --------------------------------------------------------------------------- #
-# 清单
+# 清单与下载源
 # --------------------------------------------------------------------------- #
+
+# 一个模型可以有多个下载源：同一份权重在不同镜像上的目录不同，但仓库内相对路径
+# 相同，所以清单只记相对路径，下载时用 `{base}{path}` 拼出实际 URL。
+# `auto` 会按清单顺序逐个尝试，因此默认配置下 Hugging Face 不通时会自动回退到魔搭。
 
 
 @dataclass(frozen=True)
@@ -60,9 +64,19 @@ class LocalFile:
     """清单里的一个权重文件。"""
 
     target: str
-    url: str
+    path: str
+    url: str = ""
     sha256: str = ""
     artifact: str = ""
+
+
+@dataclass(frozen=True)
+class LocalSource:
+    """下载源：`{base}` 是仓库根目录，`{base}{path}` 才是文件 URL。"""
+
+    source_id: str
+    label: str
+    base: str
 
 
 @dataclass(frozen=True)
@@ -73,22 +87,40 @@ class LocalModelSpec:
     pooling: str
     normalize: bool
     license: str
-    source: str
+    homepage: str
+    sources: tuple[LocalSource, ...]
     files: tuple[LocalFile, ...]
 
     @classmethod
     def from_mapping(cls, model_id: str, raw: dict[str, Any]) -> "LocalModelSpec":
-        files = tuple(
-            LocalFile(
-                target=str(item.get("target") or ""),
-                url=str(item.get("url") or ""),
-                sha256=str(item.get("sha256") or "").lower(),
-                artifact=str(item.get("artifact") or ""),
+        files: list[LocalFile] = []
+        for item in raw.get("files") or []:
+            target = str(item.get("target") or "").strip()
+            path = str(item.get("path") or "").strip()
+            url = str(item.get("url") or "").strip()
+            if not path and url:
+                path = _path_from_url(url)
+            if not target or not path:
+                raise LocalModelUnavailable(f"清单条目 {model_id} 缺少文件定义")
+            files.append(
+                LocalFile(
+                    target=target,
+                    path=path,
+                    url=url,
+                    sha256=str(item.get("sha256") or "").lower(),
+                    artifact=str(item.get("artifact") or ""),
+                )
             )
-            for item in raw.get("files") or []
+        if not files:
+            raise LocalModelUnavailable(f"清单条目 {model_id} 没有文件")
+        sources = tuple(
+            LocalSource(
+                source_id=str(key),
+                label=str((value or {}).get("label") or key),
+                base=_normalize_base(str((value or {}).get("base") or "")),
+            )
+            for key, value in (raw.get("sources") or {}).items()
         )
-        if not files or any(not item.target or not item.url for item in files):
-            raise LocalModelUnavailable(f"清单条目 {model_id} 缺少文件定义")
         dim = int(raw.get("dim") or 0)
         if dim <= 0:
             raise LocalModelUnavailable(f"清单条目 {model_id} 的 dim 无效")
@@ -99,9 +131,44 @@ class LocalModelSpec:
             pooling=str(raw.get("pooling") or "cls").lower(),
             normalize=bool(raw.get("normalize", True)),
             license=str(raw.get("license") or "unknown"),
-            source=str(raw.get("source") or ""),
-            files=files,
+            homepage=str(raw.get("homepage") or ""),
+            sources=sources,
+            files=tuple(files),
         )
+
+    def source_of(self, source_id: str) -> LocalSource | None:
+        for source in self.sources:
+            if source.source_id == source_id:
+                return source
+        return None
+
+
+def _path_from_url(url: str) -> str:
+    """从 `…/resolve/<rev>/onnx/model.onnx` 里取出仓库内相对路径。"""
+    marker = "/resolve/"
+    index = url.find(marker)
+    if index < 0:
+        return ""
+    rest = url[index + len(marker) :]
+    slash = rest.find("/")
+    return rest[slash + 1 :] if slash >= 0 else ""
+
+
+def _normalize_base(url: str) -> str:
+    text = url.strip()
+    if not text:
+        return ""
+    if not text.startswith(("http://", "https://")):
+        raise LocalModelUnavailable(
+            "下载源链接必须是 http(s) 地址",
+            f"收到 {text}",
+        )
+    if text.endswith((".onnx", ".bin", ".txt", ".json")):
+        raise LocalModelUnavailable(
+            "下载源要填目录而不是文件",
+            "例如 https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/",
+        )
+    return text if text.endswith("/") else f"{text}/"
 
 
 def registry_path() -> Path:
@@ -126,6 +193,48 @@ def spec_for(model_id: str, path: str | Path | None = None) -> LocalModelSpec:
         known = "、".join(sorted(registry)) or "（清单为空）"
         raise LocalModelUnavailable(f"未知的本地模型 {model_id}", f"可选：{known}")
     return spec
+
+
+def resolve_sources(
+    spec: LocalModelSpec,
+    *,
+    source: str = "auto",
+    custom_base: str = "",
+) -> list[LocalSource]:
+    """把"下载源设置"翻译成有序的候选源列表。
+
+    - ``auto``（默认）：清单里列出的全部源，按顺序尝试——Hugging Face 不通自然
+      回退到魔搭，用户不用改配置；
+    - 具体源名（如 ``modelscope``）：只试这一家；
+    - ``custom``：只用设置里填的目录链接，配套内网镜像或本地文件服务器；
+    - 给了 ``custom_base`` 时它排在最前面（显式覆盖优先）。
+    """
+    chosen = str(source or "auto").strip().lower() or "auto"
+    custom = _normalize_base(str(custom_base or ""))
+    if chosen == "auto":
+        candidates = list(spec.sources)
+        if custom:
+            candidates.insert(0, LocalSource("custom", "自定义下载源", custom))
+        if not candidates:
+            raise LocalModelUnavailable(
+                f"模型 {spec.model_id} 的清单没有下载源",
+                "在 local_models.json 里补 sources，或在设置页填自定义下载链接",
+            )
+        return candidates
+    if chosen == "custom":
+        if not custom:
+            raise LocalModelUnavailable(
+                "已选择自定义下载源，但链接为空",
+                "填入目录链接，例如 https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/",
+            )
+        return [LocalSource("custom", "自定义下载源", custom)]
+    known = spec.source_of(chosen)
+    if known is None:
+        options = "、".join(source.source_id for source in spec.sources) or "（清单未定义）"
+        raise LocalModelUnavailable(f"未知的下载源 {chosen}", f"可选：auto、custom、{options}")
+    if custom:
+        return [LocalSource(chosen, known.label, custom)]
+    return [known]
 
 
 # --------------------------------------------------------------------------- #
@@ -164,7 +273,7 @@ def _digest(path: Path) -> str:
 
 
 class LocalModelStore:
-    """``<root>/<model_id>/`` 下的权重文件，外加 ``manifest.json`` 记录摘要。"""
+    """``<root>/<model_id>/`` 下的权重文件，外加 ``manifest.json`` 记录摘要与来源。"""
 
     def __init__(
         self,
@@ -220,8 +329,13 @@ class LocalModelStore:
             if not self._ready(directory / item.target, item, manifest)
         ]
 
-    def status(self, spec: LocalModelSpec) -> dict[str, Any]:
+    def active_source(self, spec: LocalModelSpec) -> str:
+        """上次成功下载用的源（没有记录时为空）。"""
+        return str(self._manifest(self.directory(spec)).get("_source") or "")
+
+    def status(self, spec: LocalModelSpec, sources: Sequence[LocalSource] | None = None) -> dict[str, Any]:
         directory = self.directory(spec)
+        candidates = list(sources) if sources is not None else list(spec.sources)
         return {
             "model_id": spec.model_id,
             "installed": self.installed(spec),
@@ -230,13 +344,18 @@ class LocalModelStore:
             "dim": spec.dim,
             "max_tokens": spec.max_tokens,
             "license": spec.license,
-            "source": spec.source,
+            "homepage": spec.homepage,
             "allow_download": self.allow_download,
             "pinned": all(bool(item.sha256) for item in spec.files),
+            "sources": [
+                {"source_id": source.source_id, "label": source.label, "base": source.base}
+                for source in candidates
+            ],
+            "active_source": self.active_source(spec),
         }
 
-    def ensure(self, spec: LocalModelSpec) -> Path:
-        """返回已就绪的模型目录；必要时下载、校验并补写 ``manifest.json``。"""
+    def ensure(self, spec: LocalModelSpec, sources: Sequence[LocalSource] | None = None) -> Path:
+        """返回已就绪的模型目录；必要时按候选源顺序下载、校验并补写 ``manifest.json``。"""
         directory = self.directory(spec)
         if self.installed(spec):
             return directory
@@ -245,14 +364,35 @@ class LocalModelStore:
                 f"本地模型 {spec.model_id} 未安装",
                 f"已禁用下载；请把权重放到 {directory} 或允许下载",
             )
+        candidates = list(sources) if sources is not None else list(spec.sources)
+        if not candidates:
+            raise LocalModelUnavailable(
+                f"模型 {spec.model_id} 没有可用的下载源",
+                "在设置页填自定义下载链接，或改 local_models.json",
+            )
         directory.mkdir(parents=True, exist_ok=True)
+        attempts: list[str] = []
+        for source in candidates:
+            try:
+                self._download(spec, directory, source)
+            except LocalModelUnavailable as exc:
+                attempts.append(f"{source.label}（{source.base}）：{exc.reason} {exc.detail}".strip())
+                continue
+            return directory
+        raise LocalModelUnavailable(
+            f"从所有下载源都下载失败（{len(candidates)} 个）",
+            "；".join(attempts) + "。可在设置页改用魔搭镜像或填自定义下载链接",
+        )
+
+    def _download(self, spec: LocalModelSpec, directory: Path, source: LocalSource) -> None:
         manifest = self._manifest(directory)
         recorded = dict(manifest)
         for item in spec.files:
             target = directory / item.target
             if self._ready(target, item, manifest):
                 continue
-            payload = self._fetch(item.url, self.timeout_s)
+            url = item.url if (source.source_id == "default" and item.url) else f"{source.base}{item.path}"
+            payload = self._fetch(url, self.timeout_s)
             digest = hashlib.sha256(payload).hexdigest()
             if item.sha256 and digest != item.sha256:
                 raise LocalModelUnavailable(
@@ -260,13 +400,17 @@ class LocalModelStore:
                     f"期望 {item.sha256}，实得 {digest}",
                 )
             _atomic_write(target, payload)
-            recorded[item.target] = {"sha256": digest, "url": item.url, "bytes": len(payload)}
+            recorded[item.target] = {
+                "sha256": digest,
+                "url": url,
+                "bytes": len(payload),
+                "source": source.source_id,
+            }
+        recorded["_source"] = source.source_id
         (directory / MANIFEST_NAME).write_text(
             json.dumps(recorded, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        return directory
-
 
 # --------------------------------------------------------------------------- #
 # WordPiece 分词（BERT basic tokenizer 的等价实现）
@@ -532,7 +676,8 @@ class LocalOnnxEmbeddings:
             "max_tokens": self.spec.max_tokens,
             "pooling": self.spec.pooling,
             "license": self.spec.license,
-            "source": self.spec.source,
+            "homepage": self.spec.homepage,
+            "sources": [item.source_id for item in self.spec.sources],
             "path": str(self.directory),
         }
 
@@ -565,9 +710,28 @@ def local_model_status(
     model_id: str = DEFAULT_MODEL_ID,
     cache_dir: str | Path,
     allow_download: bool = True,
+    source: str = "auto",
+    custom_base: str = "",
     registry: str | Path | None = None,
 ) -> dict[str, Any]:
-    """本地模型的安装状态：设置页与健康检查用，**不触发下载**。"""
+    """本地模型的安装状态：设置页与健康检查用，**不触发下载**。
+
+    下载源填错（未知源名、链接不是 http(s)）不该让状态面板整个失败，所以这里把
+    解析错误放进 ``source_error``，候选源退回清单默认。
+    """
     spec = spec_for(model_id, registry)
     store = LocalModelStore(cache_dir, allow_download=allow_download)
-    return store.status(spec)
+    try:
+        sources = resolve_sources(spec, source=source, custom_base=custom_base)
+        error = ""
+    except LocalModelUnavailable as exc:
+        sources = list(spec.sources)
+        error = str(exc)
+    status = store.status(spec, sources)
+    status["available_sources"] = [
+        {"source_id": candidate.source_id, "label": candidate.label} for candidate in spec.sources
+    ]
+    status["source"] = str(source or "auto")
+    status["source_url"] = str(custom_base or "")
+    status["source_error"] = error
+    return status

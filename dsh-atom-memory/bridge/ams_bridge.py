@@ -166,6 +166,8 @@ class Sidecar:
             spec_for,
         )
 
+        from local_embeddings import resolve_sources  # noqa: PLC0415
+
         model_id = str(local_settings.get("model") or DEFAULT_MODEL_ID)
         cache_dir = str(local_settings.get("dir") or "") or str(DEFAULT_CACHE_DIR)
         allow_download = bool(local_settings.get("allow_download", True))
@@ -174,11 +176,16 @@ class Sidecar:
             store = LocalModelStore(cache_dir, allow_download=allow_download, timeout_s=30.0)
             if store.installed(spec):
                 return
+            sources = resolve_sources(
+                spec,
+                source=str(local_settings.get("source") or "auto"),
+                custom_base=str(local_settings.get("source_url") or ""),
+            )
             print(
-                f"[ams_bridge] 下载本地向量模型 {model_id} 到 {store.directory(spec)}",
+                f"[ams_bridge] 下载本地向量模型 {model_id}（候选源：{', '.join(s.base for s in sources)}）",
                 file=sys.stderr,
             )
-            store.ensure(spec)
+            store.ensure(spec, sources)
             print(f"[ams_bridge] 本地向量模型已就绪：{model_id}", file=sys.stderr)
         except Exception:  # noqa: BLE001 - 预取失败不影响后端启动
             print("[ams_bridge] 本地向量模型预取失败：\n" + traceback.format_exc(), file=sys.stderr)
@@ -545,9 +552,11 @@ class Sidecar:
             "model": str(local.get("model") or DEFAULT_MODEL_ID),
             "dir": str(local.get("dir") or "") or str(DEFAULT_CACHE_DIR),
             "allow_download": bool(local.get("allow_download", True)),
+            "source": str(local.get("source") or "auto").strip().lower() or "auto",
+            "source_url": str(local.get("source_url") or "").strip(),
         }
 
-    def local_model_status(self, _params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def local_model_status(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
         from local_embeddings import local_model_status  # noqa: PLC0415 - sidecar 本地模块
 
         settings = self._local_embedding_settings()
@@ -555,10 +564,14 @@ class Sidecar:
             model_id=str(settings["model"]),
             cache_dir=str(settings["dir"]),
             allow_download=bool(settings["allow_download"]),
+            source=str(params.get("source") or settings["source"]),
+            custom_base=str(params.get("source_url") or settings["source_url"]),
         )
 
     def local_model_download(self, params: dict[str, Any]) -> dict[str, Any]:
         from local_embeddings import LocalModelStore, spec_for  # noqa: PLC0415
+
+        from local_embeddings import resolve_sources  # noqa: PLC0415
 
         settings = self._local_embedding_settings()
         model_id = str(params.get("model") or settings["model"])
@@ -567,8 +580,13 @@ class Sidecar:
             str(settings["dir"]),
             allow_download=bool(params.get("allow_download", settings["allow_download"])),
         )
-        store.ensure(spec)
-        return store.status(spec)
+        sources = resolve_sources(
+            spec,
+            source=str(params.get("source") or settings["source"]),
+            custom_base=str(params.get("source_url") or settings["source_url"]),
+        )
+        store.ensure(spec, sources)
+        return store.status(spec, sources)
 
     def reembed_all(self, _params: dict[str, Any] | None = None) -> dict[str, Any]:
         ams = self.require_ams()

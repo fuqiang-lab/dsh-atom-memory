@@ -69,6 +69,18 @@ ams_local_embedding_download: true
   `providers.embedding_detail` 写明原因，健康面板与设置页都会显示，不是静默降级。
 - **权重**：约 100 MB（`onnx/model.onnx` + `vocab.txt`），首次在设置页点「下载模型」
   才下载，或把两个文件放进 `<dir>/bge-small-zh-v1.5/`（离线/内网安装就这么做）。
+- **下载源**：`ams_local_embedding_source` 默认 `auto`，会按 `bridge/local_models.json`
+  里的顺序逐个尝试——Hugging Face 连不上（`WinError 10060`、`Connection reset`）时
+  自动回退到魔搭，不用改配置。也可以指定镜像或自带目录链接：
+
+  ```yaml
+  ams_local_embedding_source: modelscope    # huggingface | modelscope | custom | auto
+  ams_local_embedding_source_url: ""        # custom 时必填；也可给已命名源换代理
+  ```
+
+  自定义链接要填**目录**（末尾保留 `/`），下载时拼成 `{链接}{仓库内路径}`，例如
+  `https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/`。设置页的
+  「下载源」下拉里选「自定义下载链接」即可填；状态行会显示候选下载地址与上次成功用的源。
 - **校验**：`bridge/local_models.json` 里登记了 `sha256` 就强校验；留空时把首次下载
   到的摘要记进 `<dir>/<model>/manifest.json`（TOFU），之后每次启动都按它校验。想固定
   供应链，把 manifest 里的摘要回填到 `local_models.json`。

@@ -6,18 +6,26 @@
     "pooling": "cls",
     "normalize": true,
     "license": "MIT",
-    "source": "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+    "homepage": "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+    "sources": {
+      "huggingface": {
+        "label": "Hugging Face",
+        "base": "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/"
+      },
+      "modelscope": {
+        "label": "魔搭 ModelScope",
+        "base": "https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/"
+      }
+    },
     "files": [
       {
         "target": "model.onnx",
-        "url": "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/onnx/model.onnx",
-        "sha256": "",
+        "path": "onnx/model.onnx",
         "artifact": "model"
       },
       {
         "target": "vocab.txt",
-        "url": "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt",
-        "sha256": "",
+        "path": "vocab.txt",
         "artifact": "vocab"
       }
     ]

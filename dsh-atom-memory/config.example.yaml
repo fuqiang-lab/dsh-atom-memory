@@ -20,6 +20,8 @@ ams_local_embedding_mode: auto
 ams_local_embedding_model: bge-small-zh-v1.5
 ams_local_embedding_dir: ""          # 留空 = ~/.dsh/atom-memory/models
 ams_local_embedding_download: true   # false 时不联网，权重需自行放进上面的目录
+ams_local_embedding_source: auto     # auto：按清单顺序回退（Hugging Face → 魔搭）；也可填 huggingface / modelscope / custom
+ams_local_embedding_source_url: ""   # source=custom 时的下载目录链接（以 / 结尾），也用于给已命名源换代理
 # 插件自管的 Python 环境：缺 jieba / sqlite-vec / PyYAML / onnxruntime 时自动装进这个 venv，
 # 用户不需要手动 pip install。留空 = 只用系统解释器，不自建 venv。
 ams_python_venv: "~/.dsh/atom-memory/pyenv"

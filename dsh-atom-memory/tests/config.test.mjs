@@ -76,6 +76,8 @@ test('the local embedding model is an opt-in default with a cache directory', ()
   // 依赖引导：插件自管的 venv 默认开、自动安装默认开、模型预取默认开
   assert.ok(config.pythonVenv.endsWith('pyenv'), config.pythonVenv);
   assert.equal(config.autoInstallDeps, true);
+  assert.equal(config.localEmbedding.source, 'auto');
+  assert.equal(config.localEmbedding.sourceUrl, '');
   assert.equal(config.modelPrefetch, true);
   assert.equal(normalizeConfig({ ams_python_venv: '' }, { packageDir: process.cwd() }).pythonVenv, '');
 });

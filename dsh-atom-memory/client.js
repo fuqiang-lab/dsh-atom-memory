@@ -66,6 +66,14 @@ window.__ModuleLoader__.load({
       backendLocalDownloadError: '下载失败：{message}',
       backendLocalActive: '当前向量模型：{kind}',
       backendLocalActiveWhy: '（{detail}）',
+      backendLocalSourceLabel: '下载源',
+      backendLocalSourceAuto: '自动（依次尝试）',
+      backendLocalSourceCustom: '自定义下载链接',
+      backendLocalSourceUrlLabel: '下载目录链接',
+      backendLocalSourceUrlHint: '填到仓库目录、末尾保留 / ；例：https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/',
+      backendLocalSourceActive: '上次从 {source} 下载',
+      backendLocalSourceBases: '下载地址：{bases}',
+      backendLocalSourceError: '下载源配置有问题：{message}',
       backendReembed: '重算全部向量',
       backendReembedding: '重算中…',
       backendReembedConfirm: '确认重算',
@@ -269,6 +277,14 @@ window.__ModuleLoader__.load({
       backendLocalDownloadError: 'Could not download: {message}',
       backendLocalActive: 'Active embedding model: {kind}',
       backendLocalActiveWhy: ' ({detail})',
+      backendLocalSourceLabel: 'Download source',
+      backendLocalSourceAuto: 'Auto (try each in order)',
+      backendLocalSourceCustom: 'Custom download URL',
+      backendLocalSourceUrlLabel: 'Download directory URL',
+      backendLocalSourceUrlHint: 'Point at the repository directory and keep the trailing slash, e.g. https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/',
+      backendLocalSourceActive: 'Last downloaded from {source}',
+      backendLocalSourceBases: 'Download URLs: {bases}',
+      backendLocalSourceError: 'Download source problem: {message}',
       backendReembed: 'Re-embed everything',
       backendReembedding: 'Re-embedding…',
       backendReembedConfirm: 'Confirm re-embed',
@@ -2263,6 +2279,8 @@ window.__ModuleLoader__.load({
         embedding_model: '',
         embedding_dim: '',
         embedding_api_key: '',
+        local_embedding_source: 'auto',
+        local_embedding_source_url: '',
       });
 
       const [modelLists, setModelLists] = React.useState({
@@ -2347,6 +2365,8 @@ window.__ModuleLoader__.load({
             ? ''
             : String(saved.embedding_dim),
           embedding_api_key: '',
+          local_embedding_source: String(saved.local_embedding_source || 'auto'),
+          local_embedding_source_url: String(saved.local_embedding_source_url || ''),
         });
       }
 
@@ -2446,7 +2466,11 @@ window.__ModuleLoader__.load({
         setLocalBusy(true);
         setLocalError('');
         setLocalNote('');
-        apiPost({ action: 'local_model_download' })
+        apiPost({
+          action: 'local_model_download',
+          source: draft.local_embedding_source || 'auto',
+          source_url: draft.local_embedding_source_url || '',
+        })
           .then(function (data) {
             setLocalModel(data && data.local_model ? data.local_model : null);
             setLocalNote(t('backendLocalDownloaded'));
@@ -2507,15 +2531,55 @@ window.__ModuleLoader__.load({
 
       function localModelLine() {
         if (!localModel) return '';
+        const parts = [];
         if (localModel.installed) {
-          return t('backendLocalInstalled', {
+          parts.push(t('backendLocalInstalled', {
             path: localModel.path || '—',
             dim: String(localModel.dim || ''),
             license: localModel.license || '—',
-          });
+          }));
+        } else {
+          const missing = Array.isArray(localModel.missing) ? localModel.missing : [];
+          parts.push(t('backendLocalMissing', { missing: missing.length ? missing.join(', ') : '—' }));
         }
-        const missing = Array.isArray(localModel.missing) ? localModel.missing : [];
-        return t('backendLocalMissing', { missing: missing.length ? missing.join(', ') : '—' });
+        if (localModel.active_source) {
+          parts.push(t('backendLocalSourceActive', { source: localModel.active_source }));
+        }
+        const bases = (Array.isArray(localModel.sources) ? localModel.sources : [])
+          .map(function (item) { return item && item.base; })
+          .filter(Boolean);
+        if (bases.length) parts.push(t('backendLocalSourceBases', { bases: bases.join(' , ') }));
+        return parts.join(' · ');
+      }
+
+      /** 下载源下拉：auto + 清单里的镜像（由 sidecar 报回）+ 自定义。 */
+      function sourceOptions() {
+        const options = [{ value: 'auto', label: t('backendLocalSourceAuto') }];
+        const available = localModel && Array.isArray(localModel.available_sources)
+          ? localModel.available_sources
+          : [
+            { source_id: 'huggingface', label: 'Hugging Face' },
+            { source_id: 'modelscope', label: '魔搭 ModelScope' },
+          ];
+        available.forEach(function (item) {
+          options.push({ value: String(item.source_id), label: String(item.label || item.source_id) });
+        });
+        options.push({ value: 'custom', label: t('backendLocalSourceCustom') });
+        return options.map(function (option) {
+          return h('option', { key: option.value, value: option.value }, option.label);
+        });
+      }
+
+      /** 草稿里的下载源变了就重探一次，状态行上的候选地址才不会过期。 */
+      function refreshLocalModel() {
+        const query = { action: 'local_model' };
+        if (draft.local_embedding_source) query.source = draft.local_embedding_source;
+        if (draft.local_embedding_source_url) query.source_url = draft.local_embedding_source_url;
+        apiGet(query)
+          .then(function (data) {
+            setLocalModel(data && data.local_model ? data.local_model : null);
+          })
+          .catch(function () {});
       }
 
       function modelPicker(target) {
@@ -2625,6 +2689,34 @@ window.__ModuleLoader__.load({
           h('div', { style: S.stack },
             h('span', { style: S.label }, t('backendLocalHeading')),
             h('span', { style: S.secondary }, t('backendLocalExplain')),
+            h('label', { style: S.stack },
+              h('span', { style: S.label }, t('backendLocalSourceLabel')),
+              h('select', {
+                value: draft.local_embedding_source || 'auto',
+                'aria-label': t('backendLocalSourceLabel'),
+                onChange: function (event) {
+                  update('local_embedding_source', event.target.value);
+                  refreshLocalModel();
+                },
+                style: S.select,
+              }, sourceOptions()),
+              draft.local_embedding_source === 'custom'
+                ? h('input', {
+                  style: S.input,
+                  type: 'text',
+                  value: draft.local_embedding_source_url || '',
+                  placeholder: 'https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/',
+                  'aria-label': t('backendLocalSourceUrlLabel'),
+                  onChange: function (event) {
+                    update('local_embedding_source_url', event.target.value);
+                  },
+                  onBlur: refreshLocalModel,
+                })
+                : null,
+              draft.local_embedding_source === 'custom'
+                ? h('span', { style: S.secondary }, t('backendLocalSourceUrlHint'))
+                : null,
+            ),
             h('div', { style: S.toolbar },
               h('button', {
                 type: 'button',
@@ -2640,6 +2732,9 @@ window.__ModuleLoader__.load({
                   + (view.local_embedding.detail
                     ? t('backendLocalActiveWhy', { detail: view.local_embedding.detail })
                     : ''))
+              : null,
+            localModel && localModel.source_error
+              ? h(Banner, { kind: 'error' }, t('backendLocalSourceError', { message: localModel.source_error }))
               : null,
             localNote ? h(Banner, { kind: 'info' }, localNote) : null,
             localError ? h(Banner, { kind: 'error' }, localError) : null,

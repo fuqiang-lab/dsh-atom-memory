@@ -10,6 +10,7 @@
 import { Buffer } from 'node:buffer';
 
 import { BACKEND_KEYS } from './backend-settings.js';
+import { localModelParams } from './runtime.js';
 import { fetchModelList } from './model-list.js';
 
 const ROUTE_PATH = '/api/atom-memory';
@@ -97,9 +98,14 @@ export function createSettingsHandler({ runtime, config, logger }) {
     }
 
     if (action === 'local_model') {
-      // 本地向量模型的安装状态：只探 sidecar，不读数据库。
+      // 本地向量模型的安装状态：只探 sidecar，不读数据库。下载源可以用查询串临时覆盖，
+      // 这样页面上的草稿源（还没保存）也能先探一次。
       try {
-        return json({ ok: true, local_model: await runtime.localModelStatus() });
+        const overrides = localModelParams({
+          source: params.get('source') ?? '',
+          source_url: params.get('source_url') ?? '',
+        });
+        return json({ ok: true, local_model: await runtime.localModelStatus(overrides) });
       } catch (error) {
         return json({
           ok: false,
@@ -281,11 +287,11 @@ export function createSettingsHandler({ runtime, config, logger }) {
         // 显式下载：权重不随插件分发，首次使用联网一次；离线用户把文件放进
         // local_embedding.dir 即可（下载被禁用时侧车会报出该目录）。
         try {
-          const status = await runtime.downloadLocalModel();
+          const status = await runtime.downloadLocalModel(localModelParams(body));
           return json({
             ok: true,
             local_model: status,
-            note: '本地模型已下载并通过校验，重启后端后生效。',
+            note: `本地模型已从 ${status?.active_source || '下载源'} 下载并通过校验，重启后端后生效。`,
           });
         } catch (error) {
           return json(

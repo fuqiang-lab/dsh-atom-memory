@@ -286,6 +286,8 @@ def _local_embedding_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "model": str(local.get("model") or DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID,
         "dir": str(local.get("dir") or "").strip(),
         "allow_download": bool(local.get("allow_download", True)),
+        "source": str(local.get("source") or "auto").strip().lower() or "auto",
+        "source_url": str(local.get("source_url") or "").strip(),
     }
 
 
@@ -312,7 +314,8 @@ def _local_or_hash(settings: dict[str, Any], dim: int) -> tuple[Any, str, str]:
     except LocalModelUnavailable as exc:
         if config["mode"] == "required":
             raise RuntimeError(f"local embedding required but unavailable: {exc}") from exc
-        return HashEmbeddings(dim), "hash", str(exc)
+        hint = "；可在设置页改用魔搭镜像或填自定义下载链接"
+        return HashEmbeddings(dim), "hash", f"{exc}{hint}"
 
 
 def build_providers(settings: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:

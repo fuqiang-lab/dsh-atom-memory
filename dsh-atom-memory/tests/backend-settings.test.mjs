@@ -99,3 +99,43 @@ test('secrets never ride to the browser', () => {
   assert.equal(view.embedding_api_key_set, false);
   assert.equal(view.embedding_dim, 1536);
 });
+
+test('the local model download source is validated', () => {
+  assert.deepEqual(
+    normalizeBackendPatch({
+      local_embedding_source: 'ModelScope',
+      local_embedding_source_url: 'https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master',
+    }),
+    {
+      local_embedding_source: 'modelscope',
+      local_embedding_source_url: 'https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/',
+    },
+  );
+  assert.equal(normalizeBackendPatch({ local_embedding_source: '' }).local_embedding_source, 'auto');
+  assert.throws(
+    () => normalizeBackendPatch({ local_embedding_source: 'bad source' }),
+    BackendSettingsError,
+  );
+  assert.throws(
+    () => normalizeBackendPatch({ local_embedding_source_url: 'mirror.test/bge' }),
+    BackendSettingsError,
+  );
+  // 指向单个文件的链接会让 {base}{path} 拼出错误地址，必须在保存前挡住。
+  assert.throws(
+    () => normalizeBackendPatch({ local_embedding_source_url: 'https://mirror.test/bge/model.onnx' }),
+    BackendSettingsError,
+  );
+});
+
+test('the download source rides to the plugin row', () => {
+  assert.deepEqual(
+    backendPluginOverrides({
+      local_embedding_source: 'modelscope',
+      local_embedding_source_url: 'https://mirror.test/bge/',
+    }),
+    {
+      ams_local_embedding_source: 'modelscope',
+      ams_local_embedding_source_url: 'https://mirror.test/bge/',
+    },
+  );
+});

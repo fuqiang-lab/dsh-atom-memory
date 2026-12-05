@@ -35,6 +35,9 @@ const DEFAULTS = Object.freeze({
   ams_local_embedding_model: 'bge-small-zh-v1.5',
   ams_local_embedding_dir: '',
   ams_local_embedding_download: true,
+  // 权重下载源：auto 按清单顺序回退（Hugging Face → 魔搭），也可指定镜像或自定义目录链接
+  ams_local_embedding_source: 'auto',
+  ams_local_embedding_source_url: '',
   // 插件自管的 Python 环境：缺依赖时自动装进来，用户不需要手动 pip install
   ams_python_venv: '~/.dsh/atom-memory/pyenv',
   ams_auto_install_deps: true,
@@ -209,6 +212,8 @@ export function normalizeConfig(raw, context) {
         resolvePath(cwd, asString('ams_local_embedding_dir', input.ams_local_embedding_dir)) ||
         resolve(homedir(), '.dsh', 'atom-memory', 'models'),
       allowDownload: asBool('ams_local_embedding_download', input.ams_local_embedding_download),
+      source: asString('ams_local_embedding_source', input.ams_local_embedding_source).toLowerCase() || 'auto',
+      sourceUrl: asString('ams_local_embedding_source_url', input.ams_local_embedding_source_url),
     },
     // Plugin-managed Python environment (auto-created on first use).
     pythonVenv: asString('ams_python_venv', input.ams_python_venv).trim()
