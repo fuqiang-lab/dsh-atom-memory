@@ -32,6 +32,7 @@ from ams.llm.provider import SideLLM
 from ams.maintenance.consistency import ConsistencyChecker, ConsistencyReport
 from ams.maintenance.forgetting import ForgettingSummary
 from ams.maintenance.scheduler import MaintenanceSummary, Scheduler
+from ams.management import Management
 from ams.memories.procedural import ProceduralWriter, ProceduralWriteResult
 from ams.memories.store import (
     BatchForgetOutcome,
@@ -116,6 +117,8 @@ class Ams:
         self.bm25 = Bm25Index(config)
         self.worker = self._build_worker()
         self._last_drain_at: datetime | None = None
+        # DSH 记忆插件设置页的管理接口，首次使用才创建（§13.4–§13.6）。
+        self._management: Management | None = None
 
     # ------------------------------------------------------------ 生命周期
 
@@ -531,6 +534,77 @@ class Ams:
         from ams.storage import vec_index
 
         return vec_index.rebuild(self.db, self.config)
+
+    # ------------------------------------------------------------ §13.4–§13.6 管理接口
+    #
+    # DSH 记忆插件设置页所需、AMS 原设计没有的五个接口（插件说明书 §13.7「需新增」）。
+    # 实现集中在 ams.management，门面只做委托；self.management 惰性创建，不影响既有实例。
+
+    @property
+    def management(self) -> Management:
+        if self._management is None:
+            self._management = Management(self)
+        return self._management
+
+    def list_memories(
+        self,
+        scope: Scope,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        query: str | None = None,
+        memory_type: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+    ) -> dict[str, Any]:
+        """分页浏览记忆（§13.4.1）：与相关性检索无关，按 created_at 倒序。"""
+        return self.management.list_memories(
+            scope,
+            page=page,
+            page_size=page_size,
+            query=query,
+            memory_type=memory_type,
+            source=source,
+            status=status,
+            created_after=created_after,
+            created_before=created_before,
+        )
+
+    def update_memory(self, memory_id: str, scope: Scope, new_data: str) -> dict[str, Any]:
+        """编辑记忆（§13.4.3）：保留 ID 与 source，重算 hash / 向量 / 实体链接。"""
+        return self.management.update_memory(memory_id, scope, new_data)
+
+    def export_graph(
+        self, scope: Scope, *, max_nodes: int = 200, min_edge_weight: int = 1
+    ) -> dict[str, Any]:
+        """实体共现图导出（§13.5.3）：一跳共现，节点上限 200。"""
+        return self.management.export_graph(
+            scope, max_nodes=max_nodes, min_edge_weight=min_edge_weight
+        )
+
+    def export_snapshot(self, scope: Scope, *, include_vectors: bool = True) -> bytes:
+        """scope 级快照导出（§13.6.1），返回 UTF-8 JSON 字节。"""
+        return self.management.export_snapshot(scope, include_vectors=include_vectors)
+
+    def import_snapshot(
+        self,
+        snapshot_bytes: bytes,
+        scope: Scope,
+        *,
+        mode: str,
+        confirm: bool = False,
+        on_progress: Any = None,
+    ) -> dict[str, Any]:
+        """快照导入（§13.6.2）：merge / replace；replace 必须 confirm=True。"""
+        return self.management.import_snapshot(
+            snapshot_bytes,
+            scope,
+            mode=mode,
+            confirm=confirm,
+            on_progress=on_progress,
+        )
 
 
 def _context_from_payload(payload: dict[str, Any]) -> TaskContext:

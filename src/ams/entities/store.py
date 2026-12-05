@@ -18,10 +18,11 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Mapping, Sequence
 
 from ams.clock import utc_now_iso
 from ams.config import Config
+from ams.entities.extract import ENTITY_TYPES
 from ams.errors import SchemaValidationError
 from ams.scope import Scope
 from ams.storage import vec_index
@@ -231,6 +232,111 @@ class EntityStore:
             refreshed = self.get(existing.id) or existing
             return refreshed, ("appended" if outcome == "appended" else outcome)
 
+    def insert_snapshot(
+        self,
+        *,
+        scope: Scope,
+        payload: Mapping[str, Any],
+        vector: Sequence[float] | None,
+        linked_memory_ids: Sequence[str],
+        forgotten_memory_ids: Sequence[str] = (),
+        conn: Any = None,
+    ) -> str | None:
+        """按快照 payload 恢复一个实体（DSH 插件说明书 §13.6.2 第 5 步）。
+
+        链接列表由调用方先按当前库内真实存在的记忆 ID 过滤；``mention_count`` 直接取
+        有效链接数，避免恢复出一个计数与链接不一致的实体。``conn`` 非空时加入调用方事务。
+        """
+        if not isinstance(payload, Mapping):
+            raise SchemaValidationError("快照实体 payload 必须是对象")
+        canonical_name = str(payload.get("canonical_name") or "").strip()
+        if not canonical_name:
+            raise SchemaValidationError("快照实体缺少 canonical_name")
+        entity_type = str(payload.get("entity_type") or "other").strip().lower()
+        if entity_type not in ENTITY_TYPES:
+            entity_type = "other"  # §4.5.5：枚举外类型收敛，不自由扩展
+        entity_id = str(payload.get("id") or f"ent_{_short_id()}")
+        linked = _dedupe_ids(linked_memory_ids)
+        linked_set = set(linked)
+        forgotten = [item for item in _dedupe_ids(forgotten_memory_ids) if item not in linked_set]
+        now = utc_now_iso()
+        created_at = str(payload.get("created_at") or now)
+        updated_at = str(payload.get("updated_at") or now)
+        values = (
+            entity_id,
+            canonical_name,
+            entity_type,
+            scope.tenant_id,
+            scope.entity_user_scope(self.config.entity_scope_level),
+            json.dumps(linked, ensure_ascii=False),
+            len(linked),
+            1 if payload.get("truncated") else 0,
+            1 if payload.get("truncated_pending") else 0,
+            encode(vector) if vector is not None else None,
+            created_at,
+            updated_at,
+            json.dumps(forgotten, ensure_ascii=False),
+        )
+        sql = (
+            "INSERT INTO entities (id, canonical_name, entity_type, tenant_id, user_scope, "
+            "linked_memory_ids, mention_count, truncated, truncated_pending, vector, "
+            "created_at, updated_at, forgotten_memory_ids) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+        )
+        if conn is None:
+            changed = self.db.write(sql, values)
+        else:
+            changed = conn.execute(sql, values).rowcount
+        if not changed:
+            return None
+        if conn is None and vector is not None:
+            vec_index.upsert_entity(self.db, entity_id, scope.tenant_id, vector)
+        return entity_id
+
+    def merge_links(
+        self,
+        entity_id: str,
+        *,
+        linked_memory_ids: Sequence[str],
+        forgotten_memory_ids: Sequence[str] = (),
+        conn: Any = None,
+    ) -> EntityRecord | None:
+        """把快照里的链接并入已有实体（保留实体上指向其它作用域记忆的链接）。
+
+        合并是并集而不是覆盖：实体在 tenant 级共享，别的用户/项目的链接不能因为
+        一次导入被抹掉。``mention_count`` 按并集后的有效链接数重算。
+        """
+        record = self.get(entity_id)
+        if record is None:
+            return None
+        linked = _dedupe_ids((*record.linked_memory_ids, *linked_memory_ids))
+        linked_set = set(linked)
+        forgotten = _dedupe_ids(
+            item
+            for item in (*record.forgotten_memory_ids, *forgotten_memory_ids)
+            if item not in linked_set
+        )
+        if linked == list(record.linked_memory_ids) and forgotten == list(
+            record.forgotten_memory_ids
+        ):
+            return record
+        sql = (
+            "UPDATE entities SET linked_memory_ids = ?, forgotten_memory_ids = ?, "
+            "mention_count = ?, updated_at = ? WHERE id = ?"
+        )
+        params = (
+            json.dumps(linked, ensure_ascii=False),
+            json.dumps(forgotten, ensure_ascii=False),
+            len(linked),
+            utc_now_iso(),
+            entity_id,
+        )
+        if conn is None:
+            self.db.write(sql, params)
+        else:
+            conn.execute(sql, params)
+        return self.get(entity_id)
+
     def append_link(self, entity_id: str, memory_id: str) -> AppendOutcome:
         """原子追加（同语句内去重、自增、限容），返回实际结果。"""
         cap = self.config.entity_linked_memory_cap
@@ -296,6 +402,39 @@ class EntityStore:
     def purge_link(self, entity_id: str, memory_id: str, *, conn: Any = None) -> bool:
         """硬删除：从**两个**列表中都移除，有效链接被移除时才递减计数。"""
         return bool(self._execute(_PURGE_LINK_SQL, (memory_id, utc_now_iso(), entity_id), conn))
+
+    def purge_links(
+        self, entity_id: str, memory_ids: Sequence[str], *, conn: Any = None
+    ) -> int:
+        """批量剔除多条记忆链接（快照 replace 导入清场用），返回受影响行数。
+
+        与逐条 ``purge_link`` 相比少一圈往返；``mention_count`` 按过滤后的有效链接数
+        一次重算——批量场景下逐条递减既慢又容易和已有计数漂移。
+        """
+        ids = _dedupe_ids(memory_ids)
+        if not ids:
+            return 0
+        placeholders = ", ".join("?" for _ in ids)
+        sql = f"""
+        UPDATE entities
+           SET linked_memory_ids = COALESCE(
+                 (SELECT json_group_array(value) FROM json_each(entities.linked_memory_ids)
+                   WHERE value NOT IN ({placeholders})), '[]'),
+               forgotten_memory_ids = COALESCE(
+                 (SELECT json_group_array(value) FROM json_each(entities.forgotten_memory_ids)
+                   WHERE value NOT IN ({placeholders})), '[]'),
+               mention_count = (
+                 SELECT count(*) FROM json_each(entities.linked_memory_ids)
+                  WHERE value NOT IN ({placeholders})),
+               updated_at = ?
+         WHERE id = ?
+           AND (EXISTS (SELECT 1 FROM json_each(entities.linked_memory_ids)
+                         WHERE value IN ({placeholders}))
+                OR EXISTS (SELECT 1 FROM json_each(entities.forgotten_memory_ids)
+                            WHERE value IN ({placeholders})))
+        """
+        params = (*ids, *ids, *ids, utc_now_iso(), entity_id, *ids, *ids)
+        return int(self._execute(sql, params, conn))
 
     def _execute(self, sql: str, params: tuple[Any, ...], conn: Any) -> int:
         if conn is not None:
@@ -391,3 +530,16 @@ class EntityStore:
 
 def _short_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def _dedupe_ids(values: Sequence[str] | Any) -> list[str]:
+    """ID 列表去重并保持首次出现顺序（快照链接的稳定顺序由它保证）。"""
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        text = str(value)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result

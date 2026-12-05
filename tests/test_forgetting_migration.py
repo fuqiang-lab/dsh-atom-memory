@@ -22,7 +22,7 @@ from ams.memories.store import MemoryStore
 from ams.scope import Scope
 from ams.storage.db import Database
 
-LATEST_VERSION = 2
+LATEST_VERSION = 3
 DIM = baseline.DIM
 GOLDEN = json.loads(baseline.GOLDEN_PATH.read_text(encoding="utf-8"))
 

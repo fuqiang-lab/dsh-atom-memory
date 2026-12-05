@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ams.clock import add_days_iso, parse_iso, utc_now_iso
 from ams.config import Config
 from ams.entities.store import EntityStore
-from ams.errors import InvalidScopeError, SchemaValidationError
+from ams.errors import DuplicateMemoryError, InvalidScopeError, SchemaValidationError
 from ams.scope import Scope
 from ams.storage import vec_index
 from ams.storage.db import Database, row_field
@@ -29,6 +30,12 @@ ATTRIBUTED_TO_VALUES: tuple[str, ...] = ("user", "agent", "system", "external")
 MEMORY_TYPES: tuple[str, ...] = ("atomic_fact", "lesson", "procedural_memory")
 MEMORY_SOURCES: tuple[str, ...] = ("manual", "auto")
 FORGET_REASONS: tuple[str, ...] = ("user", "llm", "privacy", "expired")
+LESSON_KINDS: tuple[str, ...] = ("best_practice", "pitfall", "anti_pattern")
+OUTCOME_VALUES: tuple[str, ...] = ("success", "failure", "partial")
+ENTITY_LINK_STATUSES: tuple[str, ...] = ("linked", "skipped", "pending")
+# 插件列表的状态筛选词（DSH 插件说明书 §13.4.1）；由遗忘/取代/过期列**计算**得出。
+MEMORY_STATUSES: tuple[str, ...] = ("normal", "superseded", "expired", "forgotten")
+
 
 _INSERT_FACT_SQL = """
 INSERT INTO memories (id, memory_type, data, data_hash, text_lemmatized,
@@ -66,6 +73,22 @@ UPDATE memories
        success_count = success_count + ?,
        last_hit_at   = ?
  WHERE id = ? AND memory_type = 'procedural_memory'
+"""
+
+# 快照导入用的**整行**插入：保留导出时的 memory_type / 教训与程序性字段 / 溯源 /
+# 遗忘状态 / created_at 等，普通写入接口只覆盖各自类型需要的列，做不到 round-trip。
+# 冲突（同 scope+hash 或主键已存在）一律 DO NOTHING，由调用方计数为 skipped。
+_INSERT_SNAPSHOT_SQL = """
+INSERT INTO memories (
+  id, memory_type, data, data_hash, text_lemmatized,
+  tenant_id, user_id, agent_id, project_id, attributed_to,
+  lesson_kind, task_type, severity, outcome, tags_json, steps_json,
+  source_memory_ids, source_episode_ids, entity_link_status, solidified,
+  hit_count, success_count, last_hit_at, vector, created_at,
+  expires_at, superseded_by, superseded_at, forgotten_at, forget_reason,
+  retention_until, source, last_accessed_at, access_count, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT DO NOTHING
 """
 
 
@@ -119,6 +142,8 @@ class MemoryRecord:
     retention_until: str | None = None
     last_accessed_at: str | None = None
     access_count: int = 0
+    # ---- 003 迁移新增：最后编辑时间（未编辑过时为 NULL，读取侧回退 created_at）----
+    updated_at: str | None = None
 
     @property
     def forgotten(self) -> bool:
@@ -171,6 +196,7 @@ class MemoryRecord:
             retention_until=row_field(row, "retention_until"),
             last_accessed_at=row_field(row, "last_accessed_at"),
             access_count=int(row_field(row, "access_count", 0) or 0),
+            updated_at=row_field(row, "updated_at"),
         )
 
 
@@ -239,6 +265,13 @@ class MemoryStore:
         row = self.db.query_one("SELECT * FROM memories WHERE id = ?", (memory_id,))
         return None if row is None else MemoryRecord.from_row(row)
 
+    def get_owned(self, memory_id: str, scope: Scope) -> MemoryRecord | None:
+        """取记忆并校验归属；不存在返回 ``None``，跨作用域抛 ``InvalidScopeError``。"""
+        record = self.get(memory_id)
+        if record is not None:
+            _require_owner(record, scope)
+        return record
+
     def exists(self, memory_id: str) -> bool:
         return self.db.scalar("SELECT 1 FROM memories WHERE id = ?", (memory_id,)) is not None
 
@@ -265,6 +298,77 @@ class MemoryStore:
         if row is None or row["vector"] is None:
             return None
         return decode(row["vector"])
+
+    def ids_in_scope(self, scope: Scope, *, live_only: bool = False) -> set[str]:
+        """scope 内全部记忆 ID（``live_only`` 时排除已软删除的行）。
+
+        图谱导出与快照导入都用它过滤悬空/跨作用域的链接：链接里的 ID 在本集合中
+        不存在时一律丢弃，不把别的租户/用户的数据算进来。
+        """
+        clause, params = scope.memory_filter()
+        if live_only:
+            clause += " AND forgotten_at IS NULL"
+        rows = self.db.query(f"SELECT id FROM memories WHERE {clause}", params)
+        return {row["id"] for row in rows}
+
+    def browse(
+        self,
+        *,
+        scope: Scope,
+        offset: int = 0,
+        limit: int = 20,
+        query: str | None = None,
+        memory_type: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        now: str | None = None,
+    ) -> tuple[list[MemoryRecord], int]:
+        """管理页的浏览查询（DSH 插件说明书 §13.4.1）：分页 + 类型/来源/状态/时间筛选。
+
+        与 ``search`` 的分工：这里**不做相关性排序**，只按 created_at 倒序浏览；
+        ``query`` 是 data 上的大小写不敏感子串匹配（SQL LIKE），不走向量检索。
+
+        状态是**计算**出来的，不是独立列：遗忘 > 取代 > 过期 > 正常。
+        """
+        clause, params = scope.memory_filter()
+        where = [clause]
+        values: list[Any] = list(params)
+        moment = now or utc_now_iso()
+
+        if query is not None and str(query).strip():
+            where.append("data LIKE ? ESCAPE '\\'")
+            values.append(f"%{_escape_like(str(query).strip())}%")
+        if memory_type is not None:
+            _require_choice("memory_type", memory_type, MEMORY_TYPES)
+            where.append("memory_type = ?")
+            values.append(memory_type)
+        if source is not None:
+            _require_choice("source", source, MEMORY_SOURCES)
+            where.append("source = ?")
+            values.append(source)
+        if status is not None:
+            status_sql, status_params = _status_condition(status, moment)
+            where.append(status_sql)
+            values.extend(status_params)
+        if created_after is not None:
+            where.append("created_at >= ?")
+            values.append(created_after)
+        if created_before is not None:
+            where.append("created_at < ?")
+            values.append(created_before)
+
+        where_sql = " AND ".join(where)
+        total = int(
+            self.db.scalar(f"SELECT count(*) FROM memories WHERE {where_sql}", tuple(values)) or 0
+        )
+        rows = self.db.query(
+            f"SELECT * FROM memories WHERE {where_sql} ORDER BY created_at DESC, id DESC "
+            "LIMIT ? OFFSET ?",
+            (*values, int(limit), int(offset)),
+        )
+        return [MemoryRecord.from_row(row) for row in rows], total
 
     # ------------------------------------------------------------ 写入
 
@@ -429,6 +533,110 @@ class MemoryStore:
         vec_index.upsert_memory(self.db, new_id, columns["tenant_id"], vector)
         return new_id
 
+    def insert_snapshot(
+        self,
+        *,
+        scope: Scope,
+        payload: Mapping[str, Any],
+        vector: Sequence[float],
+        conn: Any = None,
+    ) -> str | None:
+        """按快照 payload 整行恢复一条记忆（DSH 插件说明书 §13.6.2）。
+
+        与 ``insert_fact`` / ``insert_lesson`` / ``insert_procedural`` 的区别：
+        这里要保留导出时的全部字段（溯源、命中计数、遗忘状态、created_at 等），
+        否则"导出 → 导入"无法做数量与关联的 round-trip。scope 以**目标 scope**
+        为准，不采信快照里的 scope 列。
+
+        ``conn`` 非空时加入调用方事务（批量导入用），此时向量索引由调用方在提交后回填。
+        返回写入的 memory_id；命中主键或 scope+hash 冲突时返回 ``None``。
+        """
+        if not isinstance(payload, Mapping):
+            raise SchemaValidationError("快照记忆 payload 必须是对象")
+        data = str(payload.get("data") or "").strip()
+        if not data:
+            raise SchemaValidationError("快照记忆缺少 data")
+        memory_type = str(payload.get("memory_type") or "atomic_fact")
+        _require_choice("memory_type", memory_type, MEMORY_TYPES)
+        attributed_to = str(payload.get("attributed_to") or "user")
+        _require_choice("attributed_to", attributed_to, ATTRIBUTED_TO_VALUES)
+        source = str(payload.get("source") or "auto")
+        _require_choice("source", source, MEMORY_SOURCES)
+        entity_link_status = str(payload.get("entity_link_status") or "pending")
+        _require_choice("entity_link_status", entity_link_status, ENTITY_LINK_STATUSES)
+
+        lesson_kind = _optional_text(payload.get("lesson_kind"))
+        if lesson_kind is not None:
+            _require_choice("lesson_kind", lesson_kind, LESSON_KINDS)
+        severity = _optional_text(payload.get("severity"))
+        if severity is not None:
+            _require_choice("severity", severity, ("low", "medium", "high"))
+        outcome = _optional_text(payload.get("outcome"))
+        if outcome is not None:
+            _require_choice("outcome", outcome, OUTCOME_VALUES)
+        forget_reason = _optional_text(payload.get("forget_reason"))
+        if forget_reason is not None:
+            _require_choice("forget_reason", forget_reason, FORGET_REASONS)
+
+        if len(vector) != self.config.embedding_dim:
+            raise SchemaValidationError(
+                "记忆向量维度不符",
+                expected=self.config.embedding_dim,
+                actual=len(vector),
+            )
+
+        columns = scope.columns()
+        memory_id = str(payload.get("id") or f"mem_{uuid.uuid4().hex[:12]}")
+        data_hash = str(payload.get("data_hash") or memory_hash(data))
+        text_lemmatized = str(payload.get("text_lemmatized") or data)
+        created_at = _optional_text(payload.get("created_at")) or utc_now_iso()
+        values = (
+            memory_id,
+            memory_type,
+            data,
+            data_hash,
+            text_lemmatized,
+            columns["tenant_id"],
+            columns["user_id"],
+            columns["agent_id"],
+            columns["project_id"],
+            attributed_to,
+            lesson_kind,
+            _optional_text(payload.get("task_type")),
+            severity,
+            outcome,
+            _json_dumps_list(payload.get("tags"), field="tags"),
+            _json_dumps_list(payload.get("steps"), field="steps"),
+            _json_dumps_list(payload.get("source_memory_ids"), field="source_memory_ids"),
+            _json_dumps_list(payload.get("source_episode_ids"), field="source_episode_ids"),
+            entity_link_status,
+            1 if payload.get("solidified") else 0,
+            _non_negative_int(payload.get("hit_count")),
+            _non_negative_int(payload.get("success_count")),
+            _optional_text(payload.get("last_hit_at")),
+            encode(vector),
+            created_at,
+            _optional_text(payload.get("expires_at")),
+            _optional_text(payload.get("superseded_by")),
+            _optional_text(payload.get("superseded_at")),
+            _optional_text(payload.get("forgotten_at")),
+            forget_reason,
+            _optional_text(payload.get("retention_until")),
+            source,
+            _optional_text(payload.get("last_accessed_at")),
+            _non_negative_int(payload.get("access_count")),
+            _optional_text(payload.get("updated_at")) or created_at,
+        )
+        if conn is None:
+            changed = self.db.write(_INSERT_SNAPSHOT_SQL, values)
+        else:
+            changed = conn.execute(_INSERT_SNAPSHOT_SQL, values).rowcount
+        if not changed:
+            return None
+        if conn is None:
+            vec_index.upsert_memory(self.db, memory_id, columns["tenant_id"], vector)
+        return memory_id
+
     def record_procedural_outcome(self, memory_id: str, success: bool) -> bool:
         """单条 UPDATE 完成命中/成功计数自增（组 C 裁决 C2）。"""
         changed = self.db.write(
@@ -462,6 +670,58 @@ class MemoryStore:
             raise SchemaValidationError("记忆不存在", memory_id=memory_id)
         self.db.write("UPDATE memories SET vector = ? WHERE id = ?", (encode(vector), memory_id))
         vec_index.upsert_memory(self.db, memory_id, record.tenant_id, vector)
+
+    def update_content(
+        self,
+        memory_id: str,
+        *,
+        scope: Scope,
+        text: str,
+        text_lemmatized: str,
+        data_hash: str,
+        vector: Sequence[float],
+        now: str | None = None,
+    ) -> str:
+        """原子替换记忆正文并迁移实体链接（DSH 插件说明书 §13.4.3 方案 B）。
+
+        - 归属校验：跨作用域调用抛 ``InvalidScopeError``；
+        - 旧实体链接从**两个**列表里移除（软删除迁出的已遗忘列表也清），不留悬空引用；
+        - ``entity_link_status`` 置回 ``pending``，由调用方重新抽取实体后改写为
+          ``linked`` / ``skipped``；
+        - 唯一索引挡住重复 hash 时抛 ``DuplicateMemoryError``（编辑不能绕过去重）。
+
+        返回新的 ``updated_at``。ID 与 ``source`` 保持不变。
+        """
+        record = self.get_owned(memory_id, scope)
+        if record is None:
+            raise SchemaValidationError("记忆不存在", memory_id=memory_id)
+        if len(vector) != self.config.embedding_dim:
+            raise SchemaValidationError(
+                "记忆向量维度不符",
+                expected=self.config.embedding_dim,
+                actual=len(vector),
+            )
+        moment = now or utc_now_iso()
+        entities = EntityStore(self.db, self.config)
+        memory_scope = _scope_of(record)
+        try:
+            with self.db.transaction() as conn:
+                # 先断旧链再改正文：中途失败时事务回滚，不会留下"正文已换、链接还是旧的"。
+                for entity in entities.entities_referencing(memory_scope, memory_id):
+                    entities.purge_link(entity.id, memory_id, conn=conn)
+                changed = conn.execute(
+                    "UPDATE memories SET data = ?, data_hash = ?, text_lemmatized = ?, "
+                    "vector = ?, entity_link_status = 'pending', updated_at = ? WHERE id = ?",
+                    (text, data_hash, text_lemmatized, encode(vector), moment, memory_id),
+                ).rowcount
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateMemoryError(
+                "编辑后的记忆与同作用域内已有记忆重复", memory_id=memory_id
+            ) from exc
+        if not changed:
+            raise SchemaValidationError("记忆不存在", memory_id=memory_id)
+        vec_index.upsert_memory(self.db, memory_id, record.tenant_id, vector)
+        return moment
 
     # ------------------------------------------------------------ 遗忘四形态
 
@@ -753,6 +1013,42 @@ class MemoryStore:
 
     # ------------------------------------------------------------ 清理
 
+    def delete_scope(self, scope: Scope, *, conn: Any = None) -> int:
+        """物理删除 scope 内**全部**记忆（快照 replace 导入的前置步骤）。
+
+        只按 ``scope.memory_filter()`` 命中本作用域，别的租户/用户/项目一行不动。
+        同一事务里先把这些记忆从实体的有效/已遗忘链接中剔除，再删主表；
+        向量索引是派生结构（ADR I2）：``conn`` 为空时提交后逐条删除，加入调用方
+        事务时由调用方在提交后重建索引（与插入同一事务，失败整体回滚）。
+        返回删除的记忆条数。
+        """
+        clause, params = scope.memory_filter()
+        rows = self.db.query(f"SELECT id FROM memories WHERE {clause}", params)
+        ids = [row["id"] for row in rows]
+        if not ids:
+            return 0
+        removed = set(ids)
+        entities = EntityStore(self.db, self.config)
+        statement = f"DELETE FROM memories WHERE {clause}"
+        if conn is not None:
+            for entity in entities.list_scoped(scope):
+                if removed.intersection(entity.linked_memory_ids) or removed.intersection(
+                    entity.forgotten_memory_ids
+                ):
+                    entities.purge_links(entity.id, ids, conn=conn)
+            return int(conn.execute(statement, params).rowcount)
+
+        with self.db.transaction() as own_conn:
+            for entity in entities.list_scoped(scope):
+                if removed.intersection(entity.linked_memory_ids) or removed.intersection(
+                    entity.forgotten_memory_ids
+                ):
+                    entities.purge_links(entity.id, ids, conn=own_conn)
+            changed = own_conn.execute(statement, params).rowcount
+        for memory_id in ids:
+            vec_index.delete_memory(self.db, memory_id)
+        return int(changed)
+
 
 def _scope_of(record: MemoryRecord) -> Scope:
     """由记忆记录复原其作用域（维护任务与内部调用用它做归属校验）。"""
@@ -774,3 +1070,72 @@ def _require_owner(record: MemoryRecord, scope: Scope) -> None:
         raise InvalidScopeError(
             "记忆不属于给定作用域", memory_id=record.id, memory_scope=actual, scope=scope.as_dict()
         )
+
+
+def _optional_text(value: Any) -> str | None:
+    """可选文本列归一：None / 空串都落 NULL，其余按字符串保留。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _non_negative_int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise SchemaValidationError("计数字段必须是整数", value=value)
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError("计数字段必须是整数", value=value) from exc
+    if number < 0:
+        raise SchemaValidationError("计数字段不得为负", value=value)
+    return number
+
+
+def _json_dumps_list(value: Any, *, field: str) -> str:
+    """把快照里的 tags / steps / 溯源 ID 列表规范化为 JSON 文本列。"""
+    if value is None:
+        items: Any = []
+    elif isinstance(value, str):
+        try:
+            items = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise SchemaValidationError(f"{field} 不是合法 JSON", field=field) from exc
+    else:
+        items = value
+    if not isinstance(items, (list, tuple)):
+        raise SchemaValidationError(f"{field} 必须是数组", field=field)
+    try:
+        return json.dumps(list(items), ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError(f"{field} 不是 JSON 可序列化的值", field=field) from exc
+
+
+def _escape_like(text: str) -> str:
+    """转义 LIKE 通配符：用户搜 "%" 时应当搜字符本身，而不是匹配全部。"""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _status_condition(status: str, moment: str) -> tuple[str, list[Any]]:
+    """把插件状态词翻译成 SQL 条件；优先级与 ``Management`` 的计算口径一致。"""
+    if status == "forgotten":
+        return "forgotten_at IS NOT NULL", []
+    if status == "superseded":
+        return "forgotten_at IS NULL AND superseded_by IS NOT NULL", []
+    if status == "expired":
+        return (
+            "forgotten_at IS NULL AND superseded_by IS NULL "
+            "AND expires_at IS NOT NULL AND expires_at <= ?",
+            [moment],
+        )
+    if status == "normal":
+        return (
+            "forgotten_at IS NULL AND superseded_by IS NULL "
+            "AND (expires_at IS NULL OR expires_at > ?)",
+            [moment],
+        )
+    raise SchemaValidationError(
+        "status 不在枚举内", value=status, allowed=list(MEMORY_STATUSES)
+    )

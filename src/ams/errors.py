@@ -38,6 +38,14 @@ class SchemaValidationError(AMSError):
     """payload / frontmatter 不满足 schema：缺必填、类型不符、枚举越界。"""
 
 
+class DuplicateMemoryError(AMSError):
+    """编辑后的记忆与同作用域内已有记忆 hash 重复（DSH 插件说明书 §13.4.3）。
+
+    单独成类而不是复用 ``SchemaValidationError``：插件要把"用户改成了已存在的记忆"
+    映射成自己的 DuplicateMemoryError 并给出可读提示，而不是笼统的 schema 错误。
+    """
+
+
 class StorageUnavailableError(AMSError):
     """SQLite 写入失败且重试耗尽（含 database is locked 超时）。"""
 
