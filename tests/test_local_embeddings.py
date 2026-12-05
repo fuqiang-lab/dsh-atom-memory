@@ -31,6 +31,13 @@ def tokenizer() -> local.WordPieceTokenizer:
     return local.WordPieceTokenizer({token: index for index, token in enumerate(VOCAB)})
 
 
+# 合法载荷的样子：ONNX 是 protobuf（首字节控制字符）且过百万字节；词表是文本。
+MODEL_PAYLOAD = b"\x08\x06" + b"\x00" * 1_000_000
+VOCAB_PAYLOAD = vocab_text().encode("utf-8") * 4
+TAMPERED_PAYLOAD = b"\x08\x06tampered" + b"\x00" * 1_000_000
+HTML_PAYLOAD = b'<!DOCTYPE html>\n<html lang="zh-CN"><head><title>404</title>' * 80
+
+
 # --------------------------------------------------------------------------- #
 # 分词
 # --------------------------------------------------------------------------- #
@@ -121,8 +128,8 @@ def spec(tmp_path: Path, *, model_sha: str = "") -> local.LocalModelSpec:
 
 def test_download_writes_files_and_records_first_seen_digests(tmp_path: Path) -> None:
     payloads = {
-        "https://hf.example.test/tiny/onnx/model.onnx": b"weights",
-        "https://hf.example.test/tiny/vocab.txt": vocab_text().encode("utf-8"),
+        "https://hf.example.test/tiny/onnx/model.onnx": MODEL_PAYLOAD,
+        "https://hf.example.test/tiny/vocab.txt": VOCAB_PAYLOAD,
     }
     calls: list[str] = []
 
@@ -138,7 +145,7 @@ def test_download_writes_files_and_records_first_seen_digests(tmp_path: Path) ->
     assert store.installed(target) is True
 
     manifest = __import__("json").loads((directory / "manifest.json").read_text("utf-8"))
-    assert manifest["model.onnx"]["sha256"] == hashlib.sha256(b"weights").hexdigest()
+    assert manifest["model.onnx"]["sha256"] == hashlib.sha256(MODEL_PAYLOAD).hexdigest()
     assert manifest["model.onnx"]["url"] == "https://hf.example.test/tiny/onnx/model.onnx"
     assert manifest["_source"] == "huggingface"
     assert store.active_source(target) == "huggingface"
@@ -150,7 +157,7 @@ def test_download_writes_files_and_records_first_seen_digests(tmp_path: Path) ->
 
 
 def test_pinned_digest_mismatch_is_refused_before_the_file_lands(tmp_path: Path) -> None:
-    store = local.LocalModelStore(tmp_path, fetch=lambda url, _timeout: b"tampered")
+    store = local.LocalModelStore(tmp_path, fetch=lambda url, _timeout: TAMPERED_PAYLOAD)
     target = spec(tmp_path, model_sha="0" * 64)
     with pytest.raises(local.LocalModelUnavailable) as excinfo:
         store.ensure(target)
@@ -168,8 +175,8 @@ def test_disabled_download_reports_the_directory_to_fill(tmp_path: Path) -> None
 
 def test_a_corrupted_file_is_refetched(tmp_path: Path) -> None:
     payloads = {
-        "https://hf.example.test/tiny/onnx/model.onnx": b"weights",
-        "https://hf.example.test/tiny/vocab.txt": vocab_text().encode("utf-8"),
+        "https://hf.example.test/tiny/onnx/model.onnx": MODEL_PAYLOAD,
+        "https://hf.example.test/tiny/vocab.txt": VOCAB_PAYLOAD,
     }
     calls: list[str] = []
 
@@ -191,8 +198,8 @@ def test_a_corrupted_file_is_refetched(tmp_path: Path) -> None:
 def test_auto_falls_back_to_the_next_mirror(tmp_path: Path) -> None:
     """默认 auto：Hugging Face 连不上就换魔搭，用户不用改配置。"""
     payloads = {
-        "https://ms.example.test/tiny/onnx/model.onnx": b"weights",
-        "https://ms.example.test/tiny/vocab.txt": vocab_text().encode("utf-8"),
+        "https://ms.example.test/tiny/onnx/model.onnx": MODEL_PAYLOAD,
+        "https://ms.example.test/tiny/vocab.txt": VOCAB_PAYLOAD,
     }
     calls: list[str] = []
 
@@ -233,7 +240,7 @@ def test_an_explicit_mirror_only_touches_that_mirror(tmp_path: Path) -> None:
 
     def fetch(url: str, _timeout: float) -> bytes:
         calls.append(url)
-        return b"x"
+        return MODEL_PAYLOAD
 
     store = local.LocalModelStore(tmp_path, fetch=fetch)
     target = spec(tmp_path)
@@ -260,7 +267,7 @@ def test_a_custom_mirror_replaces_the_built_in_bases(tmp_path: Path) -> None:
 
     def fetch(url: str, _timeout: float) -> bytes:
         calls.append(url)
-        return b"payload"
+        return MODEL_PAYLOAD
 
     store = local.LocalModelStore(tmp_path, fetch=fetch)
     target = spec(tmp_path)
@@ -305,12 +312,63 @@ def test_status_lists_mirrors_and_survives_a_bad_source(tmp_path: Path) -> None:
     )
     assert good["installed"] is False
     assert good["sources"][0]["base"] == "https://mirror.test/bge/"
-    assert [item["source_id"] for item in good["available_sources"]] == ["huggingface", "modelscope"]
+    assert [item["source_id"] for item in good["available_sources"]] == ["hf-mirror", "huggingface"]
     assert good["source_error"] == ""
 
     broken = local.local_model_status(cache_dir=tmp_path, source="nope")
     assert broken["source_error"]
-    assert [item["source_id"] for item in broken["sources"]] == ["huggingface", "modelscope"]
+    assert [item["source_id"] for item in broken["sources"]] == ["hf-mirror", "huggingface"]
+
+
+def test_an_html_page_is_refused_instead_of_recorded_as_weights(tmp_path: Path) -> None:
+    """自定义链接填成仓库网页时，服务端常常 200 + HTML——必须在落盘前挡住。"""
+    store = local.LocalModelStore(tmp_path, fetch=lambda url, _timeout: HTML_PAYLOAD)
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        store.ensure(spec(tmp_path))
+    message = str(excinfo.value)
+    assert "HTML 页面" in message
+    assert not list((tmp_path / "tiny").glob("*.onnx"))
+
+
+def test_a_json_error_response_is_refused(tmp_path: Path) -> None:
+    payload = b'{"Code": 404, "Message": "model not found"}' + b" " * 1_000_100
+    store = local.LocalModelStore(tmp_path, fetch=lambda url, _timeout: payload)
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        store.ensure(spec(tmp_path))
+    assert "文本内容" in str(excinfo.value)
+
+
+def test_a_pinned_size_mismatch_is_refused(tmp_path: Path) -> None:
+    target = spec(tmp_path)
+    pinned = local.LocalModelSpec(
+        model_id=target.model_id,
+        dim=target.dim,
+        max_tokens=target.max_tokens,
+        pooling=target.pooling,
+        normalize=target.normalize,
+        license=target.license,
+        homepage=target.homepage,
+        sources=target.sources,
+        files=(
+            local.LocalFile(target="model.onnx", path="onnx/model.onnx", artifact="model", bytes=len(MODEL_PAYLOAD) + 1),
+            local.LocalFile(target="vocab.txt", path="vocab.txt", artifact="vocab"),
+        ),
+    )
+    store = local.LocalModelStore(tmp_path, fetch=lambda url, _timeout: MODEL_PAYLOAD)
+    with pytest.raises(local.LocalModelUnavailable) as excinfo:
+        store.ensure(pinned)
+    assert "与清单登记的" in str(excinfo.value) or "期望" in str(excinfo.value)
+
+
+def test_files_left_behind_by_an_older_version_are_detected(tmp_path: Path) -> None:
+    """旧版把 404 页面存成了 model.onnx：状态必须报"未安装"，好让用户重下。"""
+    directory = tmp_path / "tiny"
+    directory.mkdir(parents=True)
+    (directory / "model.onnx").write_bytes(HTML_PAYLOAD)
+    (directory / "vocab.txt").write_bytes(VOCAB_PAYLOAD)
+    store = local.LocalModelStore(tmp_path)
+    assert store.installed(spec(tmp_path)) is False
+    assert "model.onnx" in store.missing(spec(tmp_path))
 
 
 # --------------------------------------------------------------------------- #
@@ -370,11 +428,29 @@ def test_provider_keeps_raw_values_when_normalization_is_off(tmp_path: Path) -> 
 # --------------------------------------------------------------------------- #
 
 
+def toy_spec() -> local.LocalModelSpec:
+    """清单没钉摘要的玩具模型：只用于"是否选中本地模型"的接线测试。"""
+    return local.LocalModelSpec(
+        model_id="bge-small-zh-v1.5",
+        dim=3,
+        max_tokens=8,
+        pooling="cls",
+        normalize=True,
+        license="MIT",
+        homepage="",
+        sources=(local.LocalSource("huggingface", "Hugging Face", "https://hf.example.test/bge-small-zh-v1.5/"),),
+        files=(
+            local.LocalFile(target="model.onnx", path="onnx/model.onnx", artifact="model"),
+            local.LocalFile(target="vocab.txt", path="vocab.txt", artifact="vocab"),
+        ),
+    )
+
+
 def installed_dir(tmp_path: Path) -> Path:
     target = tmp_path / "bge-small-zh-v1.5"
     target.mkdir(parents=True)
-    (target / "model.onnx").write_bytes(b"stub")
-    (target / "vocab.txt").write_text(vocab_text(), encoding="utf-8")
+    (target / "model.onnx").write_bytes(MODEL_PAYLOAD)
+    (target / "vocab.txt").write_bytes(VOCAB_PAYLOAD)
     return tmp_path
 
 
@@ -390,7 +466,9 @@ def test_endpoint_wins_over_a_local_model(tmp_path: Path) -> None:
     assert not isinstance(embeddings, local.LocalOnnxEmbeddings)
 
 
-def test_an_installed_local_model_becomes_the_default(tmp_path: Path) -> None:
+def test_an_installed_local_model_becomes_the_default(tmp_path: Path, monkeypatch) -> None:
+    # 真实清单钉了官方 24 MB 权重的摘要，玩具仓库过不了校验；这里换成不钉摘要的 spec。
+    monkeypatch.setattr(providers, "spec_for", lambda model_id, registry=None: toy_spec())
     _side, embeddings, facts = providers.build_providers(
         {"embedding": {"dim": 1024}, "local_embedding": {"dir": str(installed_dir(tmp_path))}}
     )

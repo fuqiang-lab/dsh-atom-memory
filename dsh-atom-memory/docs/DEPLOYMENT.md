@@ -67,20 +67,25 @@ ams_local_embedding_download: true
 - **推理依赖自动安装**：`onnxruntime` 由插件自己装（见 §2.2），用户不需要 `pip install`。
   它确实装不上时（平台没有 wheel）`providers.embedding` 回落 `hash`，
   `providers.embedding_detail` 写明原因，健康面板与设置页都会显示，不是静默降级。
-- **权重**：约 100 MB（`onnx/model.onnx` + `vocab.txt`），首次在设置页点「下载模型」
-  才下载，或把两个文件放进 `<dir>/bge-small-zh-v1.5/`（离线/内网安装就这么做）。
-- **下载源**：`ams_local_embedding_source` 默认 `auto`，会按 `bridge/local_models.json`
-  里的顺序逐个尝试——Hugging Face 连不上（`WinError 10060`、`Connection reset`）时
-  自动回退到魔搭，不用改配置。也可以指定镜像或自带目录链接：
+- **权重**：约 24 MB（int8 `onnx/model_quantized.onnx` + `vocab.txt`），来自
+  `Xenova/bge-small-zh-v1.5`（`BAAI/bge-small-zh-v1.5` 只发布 PyTorch 权重，没有 ONNX）。
+  首次在设置页点「下载模型」才下载，或把两个文件放进 `<dir>/bge-small-zh-v1.5/`
+  （离线/内网安装就这么做）。
+- **摘要**：清单钉了官方 `sha256` 与字节数，落盘前逐字节校验；下载到网页/错误页会在
+  写盘前被拒（不是 TOFU 直接收下）。
+- **下载源**：`ams_local_embedding_source` 默认 `auto`，按 `bridge/local_models.json`
+  的顺序尝试——先 `hf-mirror`（国内可用的 HF 镜像），再 `huggingface`。也可以指定
+  来源或自带目录链接：
 
   ```yaml
-  ams_local_embedding_source: modelscope    # huggingface | modelscope | custom | auto
+  ams_local_embedding_source: hf-mirror     # auto | hf-mirror | huggingface | custom
   ams_local_embedding_source_url: ""        # custom 时必填；也可给已命名源换代理
   ```
 
   自定义链接要填**目录**（末尾保留 `/`），下载时拼成 `{链接}{仓库内路径}`，例如
-  `https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/`。设置页的
-  「下载源」下拉里选「自定义下载链接」即可填；状态行会显示候选下载地址与上次成功用的源。
+  `https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/`。链接必须到
+  `…/resolve/<分支>/` 这一级：直接填仓库网页地址会拿到 200 + HTML，现在会被拒收并
+  在错误里说明。设置页「下载源」下拉可选，状态行显示候选地址与上次成功用的源。
 - **校验**：`bridge/local_models.json` 里登记了 `sha256` 就强校验；留空时把首次下载
   到的摘要记进 `<dir>/<model>/manifest.json`（TOFU），之后每次启动都按它校验。想固定
   供应链，把 manifest 里的摘要回填到 `local_models.json`。

@@ -141,7 +141,10 @@ onnxruntime`；权重按 `bridge/local_models.json` 下载到 `~/.dsh/atom-memor
 多个下载源（`sources`），只记仓库内相对路径，下载时拼 `{base}{path}`；默认 `auto` 按顺序
 回退，所以 Hugging Face 不可达时自动换魔搭，`source=custom` + `source_url` 则用自己的
 目录链接（内网镜像/代理）。成功用的源写进 `manifest.json` 的 `_source`，设置页据此显示
-"上次从哪下载"。模型维度与
+"上次从哪下载"。清单钉了官方 `sha256` + 字节数：下载内容在落盘前要过三道检查
+（`Content-Type` 不是 HTML/JSON → 开头字节不是文本形态 → 大小与登记一致），
+`installed()` 也跑同样的便宜检查，所以旧版本误存下来的网页会被判定为"未安装"并自动
+重下——避免直到推理时才炸 `INVALID_PROTOBUF`。模型维度与
 AMS 的 `embedding_dim` 不一致时补零对齐——补零不改变余弦/内积/L2 距离，所以换模型不必
 改库。下载是页面上的显式动作（`local_model_download`）：`configure` 里不下载，避免写入
 路径被百兆权重拖住，也让内网部署能把文件直接放进 `local_embedding.dir`。

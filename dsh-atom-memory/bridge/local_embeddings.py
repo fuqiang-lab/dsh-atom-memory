@@ -68,6 +68,8 @@ class LocalFile:
     url: str = ""
     sha256: str = ""
     artifact: str = ""
+    #: 官方文件字节数。钉住它（并配合 sha256）就能在写盘前识别"下载源返回了网页"。
+    bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,7 @@ class LocalModelSpec:
                 path = _path_from_url(url)
             if not target or not path:
                 raise LocalModelUnavailable(f"清单条目 {model_id} 缺少文件定义")
+            size = item.get("bytes")
             files.append(
                 LocalFile(
                     target=target,
@@ -109,6 +112,7 @@ class LocalModelSpec:
                     url=url,
                     sha256=str(item.get("sha256") or "").lower(),
                     artifact=str(item.get("artifact") or ""),
+                    bytes=int(size) if isinstance(size, int) and size > 0 else None,
                 )
             )
         if not files:
@@ -243,9 +247,17 @@ def resolve_sources(
 
 
 def _http_get(url: str, timeout_s: float) -> bytes:
-    request = urllib.request.Request(url, method="GET", headers={"Accept": "*/*"})
+    request = urllib.request.Request(
+        url, method="GET", headers={"Accept": "*/*", "User-Agent": "dsh-atom-memory"}
+    )
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            content_type = response.headers.get("Content-Type", "")
+            if "text/html" in content_type.lower():
+                raise LocalModelUnavailable(
+                    f"下载源返回了网页（{content_type}）",
+                    f"{url}；下载源要填目录直链（…/resolve/<分支>/），不要填仓库网页",
+                )
             chunks = []
             while True:
                 chunk = response.read(CHUNK_SIZE)
@@ -253,9 +265,72 @@ def _http_get(url: str, timeout_s: float) -> bytes:
                     break
                 chunks.append(chunk)
             return b"".join(chunks)
+    except LocalModelUnavailable:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise LocalModelUnavailable("下载本地模型失败", f"{url}: {exc}") from exc
 
+
+#: 清单没钉字节数时的最低可接受大小：网页/错误页都远小于此。
+_MIN_BYTES = {"model": 1_000_000, "vocab": 64}
+
+
+def _content_problem(item: LocalFile, head: bytes) -> str:
+    """看开头几个字节判断"这不是权重文件"，返回原因；空串表示没发现问题。
+
+    - HTML（`<`、`<!doctype`）对模型和词表都算错；
+    - 其余"文本形态"只用于 ONNX 权重：真正的 ONNX 是 protobuf，首字节是控制字符；
+    - 词表本身就是文本、而且第一行常是 `[PAD]`，所以不能套用文本判定。
+    """
+    if not head:
+        return ""
+    stripped = head.lstrip()
+    if stripped[:1] == b"<" or b"<!doctype" in head[:64].lower():
+        return "HTML 页面"
+    if item.artifact == "model" and (stripped[:1] in (b"{", b"[") or 0x20 <= head[0] <= 0x7E):
+        return "文本内容"
+    return ""
+
+
+def validate_payload(item: LocalFile, payload: bytes, url: str, content_type: str = "") -> None:
+    """写盘前判断"这真的是权重文件吗"。
+
+    自定义下载源最常见的事故是把链接填成了仓库网页：服务端返回 200 + HTML，旧实现会
+    照 TOFU 记一条摘要，直到推理时才炸 ``INVALID_PROTOBUF``。三层拒收：内容类型 →
+    开头字节形态 → 字节数（清单钉死的值，或 artifact 的最低值）。内容判定排在大小之前，
+    这样"网页"会报成网页，而不是含糊的"文件太小"。
+    """
+    lowered = (content_type or "").lower()
+    if "text/html" in lowered or "application/json" in lowered:
+        raise LocalModelUnavailable(
+            f"{item.target} 的响应是 {content_type}，不是文件",
+            f"{url}；下载源要填目录直链（…/resolve/<分支>/），不要填仓库网页",
+        )
+    if not payload:
+        raise LocalModelUnavailable(f"{item.target} 下载到的内容为空", url)
+    head = payload[:512]
+    problem = _content_problem(item, head)
+    if problem:
+        raise LocalModelUnavailable(
+            f"{item.target} 收到的是{problem}，不是权重文件",
+            f"首字节 0x{payload[0]:02x}，开头为 {head[:60]!r}；{url}",
+        )
+    if item.bytes and len(payload) != item.bytes:
+        raise LocalModelUnavailable(
+            f"{item.target} 大小是 {len(payload)} 字节，与清单登记的 {item.bytes} 不符",
+            f"{url}；该地址可能返回了错误页",
+        )
+    expected = item.bytes or _MIN_BYTES.get(item.artifact, 1_000)
+    if len(payload) < expected:
+        hint = (
+            f"期望 {item.bytes} 字节"
+            if item.bytes
+            else f"至少 {expected} 字节（{item.artifact} 的常识下限）"
+        )
+        raise LocalModelUnavailable(
+            f"{item.target} 只有 {len(payload)} 字节，{hint}",
+            f"{url}；该地址很可能返回的是网页或错误页",
+        )
 
 def _atomic_write(target: Path, payload: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -307,12 +382,21 @@ class LocalModelStore:
         """
         if not path.is_file():
             return False
+        size = path.stat().st_size
+        if item.bytes and size != item.bytes:
+            return False
         if item.sha256:
             return _digest(path) == item.sha256
         record = manifest.get(item.target) or {}
         expected_size = record.get("bytes")
-        if isinstance(expected_size, int) and path.stat().st_size != expected_size:
+        if isinstance(expected_size, int) and size != expected_size:
             return False
+        if size < _MIN_BYTES.get(item.artifact, 1_000):
+            return False
+        # 旧版把 404 页面当权重存下来过：开头像网页就当作未安装，下次自动重下。
+        with path.open("rb") as handle:
+            if _content_problem(item, handle.read(512)):
+                return False
         return True
 
     def installed(self, spec: LocalModelSpec) -> bool:
@@ -381,7 +465,9 @@ class LocalModelStore:
             return directory
         raise LocalModelUnavailable(
             f"从所有下载源都下载失败（{len(candidates)} 个）",
-            "；".join(attempts) + "。可在设置页改用魔搭镜像或填自定义下载链接",
+            "；".join(attempts)
+            + "。下载源要填到 …/resolve/<分支>/ 这一级目录（不是仓库网页）；"
+            + "国内推荐选「HF 镜像」，或用设置页的自定义下载链接指向自己的镜像",
         )
 
     def _download(self, spec: LocalModelSpec, directory: Path, source: LocalSource) -> None:
@@ -393,6 +479,7 @@ class LocalModelStore:
                 continue
             url = item.url if (source.source_id == "default" and item.url) else f"{source.base}{item.path}"
             payload = self._fetch(url, self.timeout_s)
+            validate_payload(item, payload, url)
             digest = hashlib.sha256(payload).hexdigest()
             if item.sha256 and digest != item.sha256:
                 raise LocalModelUnavailable(

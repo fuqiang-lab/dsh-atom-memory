@@ -1,32 +1,36 @@
 {
   "bge-small-zh-v1.5": {
-    "label": "BGE small 中文 v1.5",
+    "label": "BGE small 中文 v1.5（int8 ONNX，约 24 MB）",
     "dim": 512,
     "max_tokens": 512,
     "pooling": "cls",
     "normalize": true,
     "license": "MIT",
-    "homepage": "https://huggingface.co/BAAI/bge-small-zh-v1.5",
+    "homepage": "https://hf-mirror.com/Xenova/bge-small-zh-v1.5",
     "sources": {
+      "hf-mirror": {
+        "label": "HF 镜像（国内推荐）",
+        "base": "https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/"
+      },
       "huggingface": {
         "label": "Hugging Face",
-        "base": "https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main/"
-      },
-      "modelscope": {
-        "label": "魔搭 ModelScope",
-        "base": "https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/"
+        "base": "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/"
       }
     },
     "files": [
       {
         "target": "model.onnx",
-        "path": "onnx/model.onnx",
-        "artifact": "model"
+        "path": "onnx/model_quantized.onnx",
+        "artifact": "model",
+        "bytes": 24010842,
+        "sha256": "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc"
       },
       {
         "target": "vocab.txt",
         "path": "vocab.txt",
-        "artifact": "vocab"
+        "artifact": "vocab",
+        "bytes": 109540,
+        "sha256": "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c"
       }
     ]
   }
