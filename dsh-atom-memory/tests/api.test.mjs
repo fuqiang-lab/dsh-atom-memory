@@ -17,6 +17,8 @@ class FakeRuntime {
   constructor() {
     this.scope = { tenant_id: 'test', user_id: 'u1', project_id: null };
     this.calls = [];
+    this.updated = [];
+    this.forgotten = [];
     this.bridge = {
       call: async (method, params) => {
         this.calls.push({ method, params });
@@ -34,10 +36,12 @@ class FakeRuntime {
   }
   async ensureBackend() {}
   async updateMemory(id, data) {
+    this.updated.push({ id, data });
     if (data === 'dup') throw new BridgeError('DuplicateMemoryError', 'duplicate hash');
     return { memory_id: id, data, entity_link_status: 'linked' };
   }
   async forget(_state, id) {
+    this.forgotten.push(id);
     return { memory_id: id, status: 'forgotten' };
   }
   async exportGraph(maxNodes) {
@@ -103,13 +107,18 @@ test('health carries the actionable backend problem', async () => {
   assert.equal(body.backend.problem.command, 'python -m pip install jieba');
 });
 
-test('profile lists manual memories', async () => {
+test('profile lists manual memories with server-side paging', async () => {
   const { handler, runtime } = handlerWith();
-  const body = await (await handler(get('?action=profile'))).json();
+  const body = await (await handler(get('?action=profile&page=2&page_size=20'))).json();
   assert.equal(body.ok, true);
   assert.equal(body.memories.length, 1);
+  assert.equal(body.page, 2);
+  assert.equal(body.page_size, 20);
   const call = runtime.calls.find(item => item.method === 'list');
   assert.equal(call.params.source, 'manual');
+  assert.equal(call.params.status, 'normal');
+  assert.equal(call.params.page, 2);
+  assert.equal(call.params.page_size, 20);
 });
 
 test('list paginates and filters', async () => {
@@ -130,19 +139,22 @@ test('profile save writes through add_fact with manual source', async () => {
 });
 
 test('update maps a duplicate hash to a stable error code', async () => {
-  const { handler } = handlerWith();
+  const { handler, runtime } = handlerWith();
   const ok = await (await handler(post({ action: 'update', id: 'mem_1', data: 'new' }))).json();
   assert.equal(ok.ok, true);
+  assert.equal(runtime.updated[0].id, 'mem_1');
+  assert.equal(runtime.updated[0].data, 'new');
   const duplicate = await (await handler(post({ action: 'update', id: 'mem_1', data: 'dup' }))).json();
   assert.equal(duplicate.ok, false);
   assert.equal(duplicate.error.code, 'duplicate');
 });
 
 test('delete forwards to AMS forget', async () => {
-  const { handler } = handlerWith();
+  const { handler, runtime } = handlerWith();
   const body = await (await handler(post({ action: 'delete', id: 'mem_1' }))).json();
   assert.equal(body.ok, true);
   assert.equal(body.status, 'forgotten');
+  assert.deepEqual(runtime.forgotten, ['mem_1']);
 });
 
 test('export returns a download with the snapshot bytes', async () => {

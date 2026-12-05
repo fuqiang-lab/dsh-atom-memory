@@ -76,15 +76,24 @@ export function createSettingsHandler({ runtime, config, logger }) {
     }
 
     if (action === 'profile') {
+      // The profile list is the manual-fact slice of the memory list, so its rows
+      // are ordinary memories: the `update` and `delete` actions below address
+      // them by id. Paging stays server-side for the same reason.
       const result = await runtime.listMemories({
-        page: 1,
-        page_size: 20,
+        page: intParam(params, 'page', 1, 1, 100000),
+        page_size: intParam(params, 'page_size', 20, 1, 100),
         source: 'manual',
         status: 'normal',
         memory_type: null,
         query: null,
       });
-      return json({ ok: true, memories: result.items, total: result.total });
+      return json({
+        ok: true,
+        memories: result.items,
+        total: result.total,
+        page: result.page ?? 1,
+        page_size: result.page_size ?? 20,
+      });
     }
 
     if (action === 'list') {
@@ -187,7 +196,7 @@ export function createSettingsHandler({ runtime, config, logger }) {
           accepted: true,
           count: Array.isArray(receipt.memory_ids) ? receipt.memory_ids.length : 0,
           duplicates: receipt.duplicates ?? 0,
-          note: '记忆将在数秒内生效，可稍后在「记忆管理」查看和编辑。',
+          note: '记忆将在数秒内生效，可在下方画像列表直接编辑或删除。',
         });
       }
 

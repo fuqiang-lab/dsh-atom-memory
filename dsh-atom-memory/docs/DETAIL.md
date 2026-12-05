@@ -18,7 +18,8 @@ Long-term memory for DeepSeek Harness, backed by the Agent Memory System (AMS).
   session ends or the 10-turn / 20-message / 5-minute thresholds are reached, so a
   missed model decision does not lose the memory.
 - **Memory settings page.** Settings → Memory shows the user profile, the memory
-  list with edit/delete, the entity co-occurrence graph, and snapshot export/import.
+  list, the entity co-occurrence graph, and snapshot export/import. Every listed
+  memory — including each profile entry — can be edited in place or deleted.
 
 ## Requirements
 

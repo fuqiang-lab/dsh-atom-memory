@@ -51,7 +51,14 @@ window.__ModuleLoader__.load({
       profileSave: '保存到记忆',
       profileSaving: '保存中…',
       profileSaved: '✓ 已保存',
-      profileAsyncNote: '记忆将在数秒内生效，可稍后在「记忆管理」查看和编辑',
+      profileAsyncNote: '记忆将在数秒内生效，可在下方列表直接编辑或删除',
+      profileRowActions: '画像条目操作',
+      profileEditAria: '编辑画像条目',
+      profileDeleteConfirm: '删除这条画像？',
+      profileUpdated: '已保存画像修改。',
+      profileDeleted: '已删除这条画像，实体关联已同步清理。',
+      profileUpdateError: '保存失败：{message}',
+      profileDeleteError: '删除失败：{message}',
       profileNote: '后端提示：{note}',
       profileSaveError: '保存失败：{message}',
       profileListTitle: '已有画像',
@@ -189,7 +196,14 @@ window.__ModuleLoader__.load({
       profileSave: 'Save to memory',
       profileSaving: 'Saving…',
       profileSaved: '✓ Saved',
-      profileAsyncNote: 'Memories take effect within a few seconds. You can view and edit them later in Memories.',
+      profileAsyncNote: 'Memories take effect within a few seconds; edit or delete them in the list below.',
+      profileRowActions: 'Profile entry actions',
+      profileEditAria: 'Edit profile entry',
+      profileDeleteConfirm: 'Delete this entry?',
+      profileUpdated: 'Profile entry saved.',
+      profileDeleted: 'Entry deleted; its entity links were cleaned up.',
+      profileUpdateError: 'Could not save: {message}',
+      profileDeleteError: 'Could not delete: {message}',
       profileNote: 'Backend note: {note}',
       profileSaveError: 'Could not save: {message}',
       profileListTitle: 'Existing profile memories',
@@ -1067,6 +1081,14 @@ window.__ModuleLoader__.load({
       const [total, setTotal] = React.useState(0);
       const [loading, setLoading] = React.useState(true);
       const [loadError, setLoadError] = React.useState('');
+      const [notice, setNotice] = React.useState('');
+      const [rowError, setRowError] = React.useState('');
+      const [editingId, setEditingId] = React.useState(null);
+      const [editText, setEditText] = React.useState('');
+      const [editError, setEditError] = React.useState('');
+      const [savingId, setSavingId] = React.useState(null);
+      const [confirmId, setConfirmId] = React.useState(null);
+      const [deletingId, setDeletingId] = React.useState(null);
       const [page, setPage] = React.useState(1);
       const [reload, setReload] = React.useState(0);
       const [focusTick, setFocusTick] = React.useState(0);
@@ -1097,7 +1119,7 @@ window.__ModuleLoader__.load({
         }
         setLoading(true);
         setLoadError('');
-        apiGet({ action: 'profile' })
+        apiGet({ action: 'profile', page: page, page_size: pageSize })
           .then(function (data) {
             if (!alive) return;
             const list = Array.isArray(data.memories) ? data.memories : [];
@@ -1114,7 +1136,12 @@ window.__ModuleLoader__.load({
             if (alive) setLoading(false);
           });
         return function () { alive = false; };
-      }, [reload, disabled, t]);
+      }, [reload, page, disabled, t]);
+
+      React.useEffect(function () {
+        const pages = Math.max(1, Math.ceil(total / pageSize));
+        if (page > pages) setPage(pages);
+      }, [total, page]);
 
       function handleTextChange(event) {
         setText(event.target.value);
@@ -1150,9 +1177,82 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function startEdit(memory) {
+        setEditingId(memory.id);
+        setEditText(memoryText(memory));
+        setEditError('');
+        setConfirmId(null);
+        setNotice('');
+        setRowError('');
+      }
+
+      function cancelEdit() {
+        setEditingId(null);
+        setEditText('');
+        setEditError('');
+      }
+
+      async function saveEdit(id) {
+        const value = editText.trim();
+        if (!value || savingId !== null || deletingId !== null || disabled) return;
+        setSavingId(id);
+        setEditError('');
+        setRowError('');
+        setNotice('');
+        try {
+          const data = await apiPost({ action: 'update', id: id, data: value });
+          const returned = data.memory && typeof data.memory === 'object' ? data.memory : null;
+          setMemories(function (previous) {
+            return previous.map(function (memory) {
+              if (memory.id !== id) return memory;
+              const next = Object.assign({}, memory, returned || {});
+              next.data = returned && returned.data !== undefined ? returned.data : value;
+              return next;
+            });
+          });
+          setEditingId(null);
+          setEditText('');
+          setNotice(t('profileUpdated'));
+        } catch (error) {
+          setEditError(t('profileUpdateError', { message: errorMessage(error) }));
+        } finally {
+          setSavingId(null);
+        }
+      }
+
+      async function removeMemory(id) {
+        if (deletingId !== null || savingId !== null || disabled) return;
+        setDeletingId(id);
+        setRowError('');
+        setNotice('');
+        try {
+          await apiPost({ action: 'delete', id: id });
+          setMemories(function (previous) {
+            return previous.filter(function (memory) { return memory.id !== id; });
+          });
+          setTotal(function (previous) { return Math.max(0, Number(previous) - 1); });
+          setConfirmId(null);
+          setNotice(t('profileDeleted'));
+        } catch (error) {
+          setRowError(t('profileDeleteError', { message: errorMessage(error) }));
+        } finally {
+          setDeletingId(null);
+        }
+      }
+
+      function requestDelete(id) {
+        if (disabled || deletingId !== null || savingId !== null) return;
+        setConfirmId(id);
+        setEditingId(null);
+        setEditText('');
+        setEditError('');
+        setNotice('');
+        setRowError('');
+      }
+
       const pages = Math.max(1, Math.ceil(total / pageSize));
       const currentPage = Math.min(Math.max(1, page), pages);
-      const shown = memories.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+      const busy = savingId !== null || deletingId !== null;
       const chips = [
         { key: 'identity', label: t('profileChipIdentity'), template: t('profileTemplateIdentity') },
         { key: 'preference', label: t('profileChipPreference'), template: t('profileTemplatePreference') },
@@ -1207,6 +1307,8 @@ window.__ModuleLoader__.load({
               style: buttonStyle(false, disabled || loading),
               disabled: disabled || loading,
               onClick: function () {
+                setEditingId(null);
+                setConfirmId(null);
                 setPage(1);
                 setReload(function (value) { return value + 1; });
               },
@@ -1214,13 +1316,83 @@ window.__ModuleLoader__.load({
           ),
         ),
         loadError ? h(Banner, { kind: 'error' }, loadError) : null,
+        rowError ? h(Banner, { kind: 'error' }, rowError) : null,
+        notice ? h(Banner, { kind: 'success' }, notice) : null,
         loading && memories.length === 0 ? h('div', { style: S.empty }, t('loading')) : null,
         loading && memories.length > 0 ? h('div', { style: S.secondary }, t('loading')) : null,
         !loading && !loadError && memories.length === 0 ? h('div', { style: S.empty }, t('profileEmpty')) : null,
-        shown.map(function (memory, index) {
+        memories.map(function (memory, index) {
+          const isEditing = editingId === memory.id;
+          const isConfirming = confirmId === memory.id;
           return h('div', { key: memory.id || 'profile-' + index, style: S.row },
-            h('div', { style: S.memoryText }, memoryText(memory)),
-            h('div', { style: S.meta }, formatDateTime(memory.created_at) || '—'),
+            h('div', { style: S.rowHeader },
+              h('div', { style: S.meta }, formatDateTime(memory.created_at) || '—'),
+              isEditing ? null : h('div', {
+                role: 'group',
+                'aria-label': t('profileRowActions'),
+                style: S.rowActions,
+              },
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle(false, disabled || busy || !memory.id),
+                  disabled: disabled || busy || !memory.id,
+                  onClick: function () { startEdit(memory); },
+                }, t('edit')),
+                isConfirming
+                  ? h('span', {
+                    role: 'group',
+                    'aria-label': t('profileDeleteConfirm'),
+                    style: S.actionsRow,
+                  },
+                    h('span', { style: S.secondary }, t('profileDeleteConfirm')),
+                    h('button', {
+                      type: 'button',
+                      style: buttonStyle(false, disabled || deletingId !== null),
+                      disabled: disabled || deletingId !== null,
+                      onClick: function () { removeMemory(memory.id); },
+                    }, t('delete')),
+                    h('button', {
+                      type: 'button',
+                      style: buttonStyle(false, disabled || deletingId !== null),
+                      disabled: disabled || deletingId !== null,
+                      onClick: function () { setConfirmId(null); },
+                    }, t('cancel')),
+                  )
+                  : h('button', {
+                    type: 'button',
+                    style: buttonStyle(false, disabled || busy || !memory.id),
+                    disabled: disabled || busy || !memory.id,
+                    onClick: function () { requestDelete(memory.id); },
+                  }, t('delete')),
+              ),
+            ),
+            isEditing
+              ? h('div', { style: S.editBox },
+                h('textarea', {
+                  rows: 4,
+                  value: editText,
+                  onChange: function (event) { setEditText(event.target.value); setEditError(''); },
+                  'aria-label': t('profileEditAria'),
+                  disabled: disabled || savingId === memory.id,
+                  style: Object.assign({}, S.input, { resize: 'vertical', minHeight: 84 }),
+                }),
+                editError ? h(Banner, { kind: 'error' }, editError) : null,
+                h('div', { style: S.actionsRow },
+                  h('button', {
+                    type: 'button',
+                    style: buttonStyle(true, disabled || savingId === memory.id || !editText.trim()),
+                    disabled: disabled || savingId === memory.id || !editText.trim(),
+                    onClick: function () { saveEdit(memory.id); },
+                  }, savingId === memory.id ? t('saving') : t('save')),
+                  h('button', {
+                    type: 'button',
+                    style: buttonStyle(false, disabled || savingId === memory.id),
+                    disabled: disabled || savingId === memory.id,
+                    onClick: cancelEdit,
+                  }, t('cancel')),
+                ),
+              )
+              : h('div', { style: S.memoryText }, memoryText(memory)),
           );
         }),
         total > pageSize ? h(Pager, {

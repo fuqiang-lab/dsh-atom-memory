@@ -117,6 +117,13 @@ system-reminder（用户消息）
 浏览器 `fetch('/api/atom-memory?...')` → 认证的 `/api` 桥 → Host 路由 → sidecar →
 AMS 公开接口。页面不使用 iframe、不读 SQLite、不维护第二份记忆。
 
+**画像条目可编辑可删除**：画像列表不是独立存储，它就是 `source=manual & status=normal`
+的记忆切片，因此列表里每一行的"编辑/删除"直接复用 `update` / `delete` 两个动作
+（AMS `update_memory` / `forget_memory`）。`update_memory` 保留 id、source、
+attributed_to 与 created_at，只重建正文、hash、分词与向量，所以编辑后的画像条目
+仍在画像列表里，也不会因为改了文字而变成自动抽取的来源。删除是软删除（保留期内
+可恢复），与"记忆管理"页同一语义。分页在服务端（`page`/`page_size`），与列表页一致。
+
 ## 6. 与设计说明书的差异（必须知悉）
 
 1. **AMS 调用形态**：进程内 → stdio sidecar（原因见 §1）。
@@ -176,6 +183,7 @@ AMS 公开接口。页面不使用 iframe、不读 SQLite、不维护第二份�
 | 查询缓存、调用上限、超时 stale、pending 确认、缓冲 flush、重试、状态层 | `tests/runtime.test.mjs` |
 | sidecar 协议、异步写入、drain 后可见、后端缺失降级 | `tests/bridge.test.mjs` |
 | AMS 侧管理接口 | `tests/test_management.py`（AMS 仓库） |
+| 画像列表分页与编辑/删除动作 | `tests/api.test.mjs`、`tests/client.test.mjs` |
 
 未自动化的部分：真实浏览器中的设置页渲染、真实模型下的提示词行为、真实 AMS 数据库的
 端到端记忆覆盖度。这些需要在安装后的 DSH 会话里人工验证（见 `docs/DEPLOYMENT.md`）。

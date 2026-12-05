@@ -82,7 +82,19 @@ test('client registers its settings section, composer notice and locales', async
   const english = Object.keys(dictionaries.en).sort();
   const chinese = Object.keys(dictionaries.zh).sort();
   assert.deepEqual(english, chinese, 'locale dictionaries disagree on their keys');
-  for (const key of ['backendMissingDeps', 'dismiss', 'backendUnavailable', 'tabMemories']) {
+  for (const key of [
+    'backendMissingDeps',
+    'dismiss',
+    'backendUnavailable',
+    'tabMemories',
+    'edit',
+    'delete',
+    'profileRowActions',
+    'profileEditAria',
+    'profileDeleteConfirm',
+    'profileUpdated',
+    'profileDeleted',
+  ]) {
     assert.ok(english.includes(key), `locale dictionaries are missing ${key}`);
   }
   for (const language of ['en', 'zh']) {
