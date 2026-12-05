@@ -1,0 +1,207 @@
+"""SQLite 存储底座（ADR-0001、说明书 §9.2、§11 #1/#12）。
+
+并发策略（说明书组 B 裁决 B1）：
+- ``journal_mode=WAL`` + ``busy_timeout=5000`` + ``synchronous=NORMAL``；
+- 所有写事务用 ``BEGIN IMMEDIATE``，避免读事务升级写事务时的死锁；
+- ``linked_memory_ids`` 的追加与 ``mention_count`` 的自增在 **单条 SQL** 内完成
+  （``json_insert(..., '$[#]', ?)`` + ``mention_count = mention_count + 1``），
+  不做先读后写，因此不需要应用层 per-entity 锁；
+- ``database is locked`` 有界重试 3 次后抛 StorageUnavailableError。
+
+向量索引：``sqlite-vec`` 可用时维护 ``vec_memories`` / ``vec_entities`` 虚拟表，
+扩展不可用时降级为应用层余弦（``ams.storage.vectors``）。
+主表的 ``vector`` BLOB 列始终写入，是向量索引的重建来源。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from importlib import resources
+from pathlib import Path
+from typing import Any, Iterator, Sequence
+
+from ams.config import Config
+from ams.errors import SchemaValidationError, StorageUnavailableError
+
+_LOCKED_MARKERS = ("database is locked", "database table is locked", "busy")
+
+
+class Database:
+    """单个 SQLite 数据库文件的连接与迁移管理。"""
+
+    def __init__(self, config: Config, *, max_retries: int = 3, retry_backoff_s: float = 0.05) -> None:
+        self.config = config
+        self.path = str(config.db_path)
+        self._max_retries = max_retries
+        self._retry_backoff_s = retry_backoff_s
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self.vec_enabled = False
+        self.vector_index_rebuilt = False
+
+    # ---------------------------------------------------------------- 连接
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise StorageUnavailableError("数据库尚未连接，请先调用 open()")
+        return self._conn
+
+    def open(self) -> "Database":
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            self.path,
+            isolation_level=None,  # 手动管理事务
+            check_same_thread=False,
+            timeout=5.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        self._conn = conn
+        self._load_vector_extension()
+        self.migrate()
+        if self.vec_enabled:
+            self.ensure_vector_tables()
+        return self
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __enter__(self) -> "Database":
+        return self.open()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _load_vector_extension(self) -> None:
+        try:
+            import sqlite_vec  # type: ignore[import-not-found]
+        except ImportError:
+            self.vec_enabled = False
+            return
+        try:
+            self.conn.enable_load_extension(True)
+            sqlite_vec.load(self.conn)
+        except (sqlite3.Error, AttributeError):
+            self.vec_enabled = False
+        else:
+            self.vec_enabled = True
+        finally:
+            try:
+                self.conn.enable_load_extension(False)
+            except sqlite3.Error:
+                pass
+
+    # ---------------------------------------------------------------- 事务
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """``BEGIN IMMEDIATE`` 写事务；异常时回滚。"""
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.conn
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            else:
+                self.conn.execute("COMMIT")
+
+    @staticmethod
+    def _is_locked(exc: sqlite3.Error) -> bool:
+        message = str(exc).lower()
+        return any(marker in message for marker in _LOCKED_MARKERS)
+
+    def write(self, sql: str, params: Sequence[Any] = ()) -> int:
+        """单语句写入，自带 BEGIN IMMEDIATE 与锁定重试。返回受影响行数。
+
+        约束冲突（IntegrityError）不是存储故障，映射为 SchemaValidationError，
+        调用方据此走业务分支（例如 hash 重复即跳过写入）。
+        """
+        last_error: sqlite3.Error | None = None
+        for attempt in range(self._max_retries):
+            try:
+                with self.transaction() as conn:
+                    cursor = conn.execute(sql, params)
+                    return cursor.rowcount
+            except sqlite3.IntegrityError as exc:
+                raise SchemaValidationError(
+                    "SQLite 约束冲突", sql=sql, params=list(params), error=str(exc)
+                ) from exc
+            except sqlite3.Error as exc:
+                if not self._is_locked(exc):
+                    raise StorageUnavailableError(
+                        "SQLite 写入失败", sql=sql, error=str(exc)
+                    ) from exc
+                last_error = exc
+                time.sleep(self._retry_backoff_s * (attempt + 1))
+        raise StorageUnavailableError(
+            "SQLite 持续锁定，重试耗尽", sql=sql, error=str(last_error)
+        )
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self.conn.execute(sql, params).fetchall()
+
+    def query_one(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def scalar(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        row = self.query_one(sql, params)
+        return None if row is None else row[0]
+
+    # ---------------------------------------------------------------- 迁移
+
+    def migrate(self) -> None:
+        """按文件名顺序应用 ``migrations/*.sql``，用 ``PRAGMA user_version`` 记录进度。
+
+        ``executescript`` 会先隐式提交，因此不能包在显式事务里；
+        脚本自身用 ``IF NOT EXISTS`` 保证可重入。
+        """
+        applied = self.scalar("PRAGMA user_version") or 0
+        with self._lock:
+            for index, script in enumerate(_migration_scripts(), start=1):
+                if index <= applied:
+                    continue
+                self.conn.executescript(script)
+                self.conn.execute(f"PRAGMA user_version = {index}")
+
+    # ---------------------------------------------------------------- 向量索引
+
+    def ensure_vector_tables(self) -> None:
+        """建/校验 sqlite-vec 索引表；维度变化时重建空表并置 vector_index_rebuilt。"""
+        dim = self.config.embedding_dim
+        stored = self.scalar("SELECT value FROM schema_meta WHERE key = 'vec_dim'")
+        if stored is not None and int(stored) != dim:
+            self.vector_index_rebuilt = True
+            for table in ("vec_memories", "vec_entities"):
+                self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+        for table, key in (("vec_memories", "memory_id"), ("vec_entities", "entity_id")):
+            self.conn.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS {table} "
+                f"USING vec0({key} TEXT PRIMARY KEY, embedding FLOAT[{dim}])"
+            )
+        self.write(
+            "INSERT INTO schema_meta(key, value) VALUES ('vec_dim', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(dim),),
+        )
+
+
+def _migration_scripts() -> list[str]:
+    migrations = resources.files("ams.storage").joinpath("migrations")
+    return [
+        entry.read_text(encoding="utf-8")
+        for entry in sorted(migrations.iterdir(), key=lambda item: item.name)
+        if entry.name.endswith(".sql")
+    ]

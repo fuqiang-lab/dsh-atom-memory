@@ -1,0 +1,64 @@
+# ADR-0001 基础选型与接口契约
+
+- 状态：已接受
+- 依据：《记忆系统设计说明书》v1.0 + 2026 年 5 组问题裁决
+- 影响范围：§4.1、§4.5.4、§5.1.5、§5.2、§5.3、§6.1、§6.3、§6.5、§7.1、§7.1.1、§7.1.2、§7.2.1、§9.2、§10、§12.3
+
+## 1. 存储与并发（组 B）
+
+| 决策 | 内容 |
+| :--- | :--- |
+| 存储引擎 | SQLite + `sqlite-vec`（`vec0` 虚拟表）；扩展不可用时降级为 BLOB + 应用层余弦 |
+| 并发 | WAL + `busy_timeout=5000` + `BEGIN IMMEDIATE`；`linked_memory_ids` 追加与 `mention_count+1` 单条 SQL 完成；`database is locked` 有界重试 3 次 |
+| BM25 | 应用层自建倒排索引，内存驻留、增量更新、定期全量重建 |
+| 中文分词 | 本地 jieba（`-W ignore` 抑制 pkg_resources 告警）；项目级词典 `{project}/.agents/dict.txt` |
+| 链接容量淘汰 | 写入路径只打 `truncated_pending=true`，淘汰由维护任务异步执行 |
+
+**验证纪要**：`sqlite-vec 0.1.9` 的 `vec0(memory_id TEXT PRIMARY KEY, embedding FLOAT[N])` + `WHERE embedding MATCH ? AND k=?` 在本机 Python 3.14.5 / SQLite 3.50.4 下实测可用；`json_insert(linked,'$[#]',?)` 与 `mention_count+1` 同语句实测可用。
+
+## 2. 接口与边界（组 A）
+
+- 交付形态：Python 库，进程内，不内置网络层。
+- 审批回调：`ApprovalCallback` Protocol 注入，库不感知传输方式。
+- 异步写入：SQLite `task_queue` 表承载，任务完成即物理删除，重启扫描重放。**待办队列 ≠ 审计历史**（不违反 §1.2）。
+- scope：调用方每次显式传入，禁止隐式上下文注入；库只校验格式与执行过滤，鉴权由 Agent 运行时前置完成。
+- 异常层级见 `ams.errors`：`InvalidScopeError` / `SchemaValidationError` / `StorageUnavailableError` / `LLMUnavailableError` / `ApprovalNotFoundError` / `ApprovalRequiredError`。
+
+## 3. 数据模型（组 C）
+
+- `procedural_memory` payload 新增 `task_type` / `steps` / `hit_count` / `success_count` / `last_hit_at` / `source_episode_ids`。
+- 固化触发：`hit_count >= solidification_threshold` 且 `success_count / hit_count >= success_rate_threshold`（默认 0.8）。
+- 检索路径**不回写**计数；新增接口 `record_procedural_outcome(memory_id, success)` 由 Agent 运行时在任务结束后调用。
+- 新增写入管道 §5.1.5 `add_procedural(trace, scope, success)`，来源是 Agent 运行时的执行轨迹。
+- `TaskContext` 由 Agent 运行时构造，`outcome ∈ {success, failure, partial}`；记忆系统不自行判定成败。
+- `attributed_to ∈ {user, agent, system, external}`。
+
+## 4. 检索（组 D）
+
+- top-N：`top_n_semantic=50`、`top_n_bm25=50`、`top_n_entity=50`、`top_n_rule=20`（且 ≤ `rule_injection_cap`）。
+- `sim(q, e) = max_{qe ∈ Q_ents} cosine(embed(qe), embed(e))`，是查询实体对匹配实体的相似度。
+- 软上限："第二名" = 排除被限幅条后的最高分；启用条件 = 某条在 ≥3 路进入 top-10；`score = min(score, 1.5 × second_highest)`。
+- 规则路关键词 = jieba 分词后的实词（n/v/a 前缀词性）+ 停用词过滤，与 `Q_ents` 不等价。
+- `degraded` 由布尔改为 `list[str]`，取值如 `entity_extraction_timeout` / `task_type_inference_timeout`。
+
+## 5. Skill 与一致性（组 E）
+
+- 审批状态四态：`pending` / `approved` / `rejected` / `timeout`；`timeout ≠ rejected`（只有 rejected 累计到"连续被拒 3 次暂停固化"）。
+- 一致性校验元数据放旁挂文件 `{skill}/.consistency.json`（`source_hash` / `skill_content_hash` / `last_checked_at` / `schema_version`），不混入 frontmatter。
+- 新增 `restore_skill(skill_name, scope_level)`：项目级直接恢复 `active`，全局重新进入 `pending_approval`。
+- SKILL.md 正文成为硬契约：`## Steps`（有序列表，编号从 1 连续）+ `## Notes`（可空但标题必须存在），固化时校验，不合格拒绝落盘；破坏性更新判定基于解析后的 Steps 数组。
+
+## 6. 实现层自定契约（说明书未覆盖，实现所需）
+
+| # | 决定 | 理由 |
+| :--- | :--- | :--- |
+| I1 | scope 的 `user_id` / `agent_id` / `project_id` 缺省落库为空串，不用 NULL | SQLite 唯一索引把 NULL 视为互不相等，`project_id IS NULL` 的全局记忆无法按 hash 去重；`Scope` 对外仍以 `None` 表示全局 |
+| I2 | 主表 `vector` BLOB 与 `vec_*` 索引双写 | BLOB 是索引重建来源，也是 sqlite-vec 缺失时的检索路径；两处任缺其一都会让降级不可用 |
+| I3 | `approvals` / `skills` 表是**文件状态的索引**，权威数据是 `request.json` / `SKILL.md` + `.consistency.json`；启动时全量扫描重建 | §11 #12 要求重启恢复；文件是 Agent 运行时可见的事实源，表只做查询加速 |
+| I4 | 同 scope 内 `canonical_name` 唯一（唯一索引） | 并发写入下防止同一实体被重复创建；相近但不同名的实体仍各自成记录（§4.5.7 不做别名合并） |
+| I5 | 时间统一 UTC ISO8601 文本（`2026-12-05T10:00:00Z`） | 便于字符串比较排序，且与 frontmatter 示例一致 |
+
+## 7. 遗留待定（不阻塞当前开发）
+
+1. 离线评测集来源（§12.3 的检索相关性、实体链接精确率/召回率均依赖它）。
+2. 会话 LLM 零调用的验证方式：库侧只能断言"未使用会话端点"，需要 Agent 运行时配合做端点级 mock。

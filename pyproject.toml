@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ams"
+version = "0.1.0"
+description = "Agent 记忆系统（AMS）：向量记忆 + 文件规则 + Skill 生命周期"
+requires-python = ">=3.11"
+dependencies = [
+  "jieba>=0.42",
+  "sqlite-vec>=0.1.9",
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"ams.storage" = ["migrations/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
