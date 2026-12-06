@@ -65,43 +65,26 @@ export class AmsBridge {
   }
 
   /**
+   * Switch the interpreter used for the sidecar.
+   * The dependency bootstrap (lib/deps.js) may resolve a plugin-managed venv, and
+   * the sidecar has to spawn with that interpreter instead of the configured one.
+   * @param {string} python
+   */
+  setPython(python) {
+    const next = String(python ?? '').trim();
+    if (next) this.#options.python = next;
+  }
+
+  /** Raise/extend the `configure` budget (first run may install deps or weights). */
+  setStartTimeoutMs(timeoutMs) {
+    const next = Number(timeoutMs);
+    if (Number.isFinite(next) && next > 0) this.#options.startTimeoutMs = next;
+  }
+
+  /**
    * Configure (and lazily start) the sidecar. Repeated calls reuse the process.
    * @param {object} settings bridge settings built from plugin config
    */
-  /**
-   * Switch the interpreter used for the sidecar.
-   * The dependency bootstrap (lib/deps.js) may resolve a plugin-managed venv, and
-   * the sidecar has to spawn with that interpreter instead of the configured one.
-   * @param {string} python
-   */
-  setPython(python) {
-    const next = String(python ?? '').trim();
-    if (next) this.#options.python = next;
-  }
-
-  /** Raise/extend the `configure` budget (first run may install deps or weights). */
-  setStartTimeoutMs(timeoutMs) {
-    const next = Number(timeoutMs);
-    if (Number.isFinite(next) && next > 0) this.#options.startTimeoutMs = next;
-  }
-
-  /**
-   * Switch the interpreter used for the sidecar.
-   * The dependency bootstrap (lib/deps.js) may resolve a plugin-managed venv, and
-   * the sidecar has to spawn with that interpreter instead of the configured one.
-   * @param {string} python
-   */
-  setPython(python) {
-    const next = String(python ?? '').trim();
-    if (next) this.#options.python = next;
-  }
-
-  /** Raise/extend the `configure` budget (first run may install deps or weights). */
-  setStartTimeoutMs(timeoutMs) {
-    const next = Number(timeoutMs);
-    if (Number.isFinite(next) && next > 0) this.#options.startTimeoutMs = next;
-  }
-
   async configure(settings) {
     this.#settings = settings;
     if (this.available) return this.#health;

@@ -30,12 +30,6 @@ def memory_index_size(db: Database) -> int:
     return int(db.scalar(f"SELECT count(*) FROM {VEC_MEMORIES}") or 0)
 
 
-def entity_index_size(db: Database) -> int:
-    if not index_available(db):
-        return 0
-    return int(db.scalar(f"SELECT count(*) FROM {VEC_ENTITIES}") or 0)
-
-
 def upsert_memory(db: Database, memory_id: str, tenant_id: str, vector: Sequence[float]) -> None:
     _upsert(db, VEC_MEMORIES, "memory_id", memory_id, tenant_id, vector)
 
@@ -57,12 +51,6 @@ def knn_memories(
 ) -> list[tuple[str, float]]:
     """返回 ``[(memory_id, 余弦相似度)]``，按相似度降序。"""
     return _knn(db, VEC_MEMORIES, "memory_id", tenant_id, vector, k)
-
-
-def knn_entities(
-    db: Database, tenant_id: str, vector: Sequence[float], k: int
-) -> list[tuple[str, float]]:
-    return _knn(db, VEC_ENTITIES, "entity_id", tenant_id, vector, k)
 
 
 def rebuild(db: Database, config: Config) -> dict[str, int]:

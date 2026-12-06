@@ -422,7 +422,7 @@ class Ams:
         与 ``reindex_entity`` 同一口径——同一 provider、同一编码文本、同一维度，
         只是覆盖全部记忆与实体。写回走 ``memories.attach_vector`` /
         ``entities.set_vector``，因此 float32 BLOB 与 vec0 索引同步更新，不需要再
-        单独 ``rebuild_vector_index``。
+        单独重建向量索引。
 
         记忆包含已取代/已过期/已软删的行：它们仍在库里、也能被恢复，向量必须与
         当前模型一致，否则恢复后的相似度是错的。返回各表重算条数。
@@ -590,11 +590,6 @@ class Ams:
     ) -> ForgettingSummary:
         """单独跑遗忘五任务（过期转软删 / 保留期清除 / 取代链压缩 / 孤实体 / 溯源告警）。"""
         return self.scheduler.run_forgetting(project_root, now=now)
-
-    def rebuild_vector_index(self) -> dict[str, int]:
-        from ams.storage import vec_index
-
-        return vec_index.rebuild(self.db, self.config)
 
     # ------------------------------------------------------------ §13.4–§13.6 管理接口
     #

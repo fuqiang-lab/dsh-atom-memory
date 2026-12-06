@@ -15,7 +15,6 @@ import {
 } from './backend-settings.js';
 import { join } from 'node:path';
 
-import { BridgeError } from './bridge.js';
 import { ensurePythonEnvironment } from './deps.js';
 import { conversationOf } from './dsh-model.js';
 import { normalizeConfig } from './config.js';

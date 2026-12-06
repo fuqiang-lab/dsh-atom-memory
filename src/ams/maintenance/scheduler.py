@@ -40,10 +40,6 @@ class MaintenanceSummary:
     deprecation_reminders: tuple[str, ...] = ()
     forgetting: ForgettingSummary = field(default_factory=ForgettingSummary)
 
-    @property
-    def inconsistent(self) -> tuple[ConsistencyReport, ...]:
-        return tuple(report for report in self.consistency if not report.ok)
-
 
 @dataclass(slots=True)
 class Scheduler:
@@ -126,13 +122,6 @@ class Scheduler:
         """孤实体清理：无有效链接、无已遗忘链接、且超过孤实体保留期。"""
         assert self.forgetting is not None
         return self.forgetting.run_orphan_entities(now=now, limit=limit)
-
-    def run_provenance_check(
-        self, project_root: str | Path | None = None, *, now: str | None = None
-    ) -> tuple[str, ...]:
-        """溯源一致性：溯源全部已遗忘时告警，不级联删除。"""
-        assert self.forgetting is not None
-        return self.forgetting.check_provenance(project_root, now=now)
 
     def run_forgetting(
         self,

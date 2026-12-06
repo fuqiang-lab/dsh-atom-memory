@@ -19,10 +19,6 @@ def utc_now_iso() -> str:
     return to_iso(utc_now())
 
 
-def plus_days_iso(days: int) -> str:
-    return to_iso(utc_now() + timedelta(days=days))
-
-
 def parse_iso(text: str) -> datetime:
     """解析 ``2026-12-05T10:00:00Z``；格式不符抛 ``ValueError``。"""
     return datetime.strptime(text, _ISO_FORMAT).replace(tzinfo=timezone.utc)

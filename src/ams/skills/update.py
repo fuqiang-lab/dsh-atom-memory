@@ -19,7 +19,6 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
-from ams import frontmatter
 from ams.clock import utc_now_iso
 from ams.config import Config
 from ams.errors import LLMUnavailableError, SchemaValidationError

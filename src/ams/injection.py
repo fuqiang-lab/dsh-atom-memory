@@ -10,11 +10,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Literal, Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 from ams.config import Config
-from ams.retrieval.pipeline import MemoryHit, RuleHit, SearchResult
+from ams.retrieval.pipeline import RuleHit, SearchResult
 
 MAX_ENTRY_CHARS = 600
 TRUNCATION_MARKER = "…（已截断）"
@@ -99,14 +99,6 @@ def _severity_rank(hit: RuleHit) -> int:
 
 def injected_memory_ids(block: InjectionBlock) -> tuple[str, ...]:
     return tuple(entry.identifier for entry in block.entries if entry.kind == "memory")
-
-
-def injected_rule_ids(block: InjectionBlock) -> tuple[str, ...]:
-    return tuple(entry.identifier for entry in block.entries if entry.kind == "rule")
-
-
-def injection_char_count(block: InjectionBlock) -> int:
-    return sum(len(entry.text) for entry in block.entries)
 
 
 def as_messages(block: InjectionBlock) -> list[dict[str, str]]:

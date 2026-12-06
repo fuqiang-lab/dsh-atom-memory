@@ -65,10 +65,3 @@ def _match_weight(entry: RuleEntry, task_type: str | None, keywords: set[str]) -
     if keywords and {tag.casefold() for tag in entry.tags} & keywords:
         weight = max(weight, TAG_WEIGHT)
     return weight
-
-
-def rule_entries(project_root: str | Path | None) -> tuple[RuleEntry, ...]:
-    """按 ID 取回命中规则的完整条目（供注入层使用）。"""
-    if project_root is None:
-        return ()
-    return load_rules(rules_dir_for(project_root)).entries

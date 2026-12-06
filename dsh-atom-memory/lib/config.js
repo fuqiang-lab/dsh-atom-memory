@@ -42,10 +42,6 @@ const DEFAULTS = Object.freeze({
   ams_python_venv: '~/.dsh/atom-memory/pyenv',
   ams_auto_install_deps: true,
   ams_model_prefetch: true,
-  // 插件自管的 Python 环境：缺依赖时自动装进来，用户不需要手动 pip install
-  ams_python_venv: '~/.dsh/atom-memory/pyenv',
-  ams_auto_install_deps: true,
-  ams_model_prefetch: true,
   tenant_id: 'dsh',
   user_id: 'local',
 
@@ -215,12 +211,6 @@ export function normalizeConfig(raw, context) {
       source: asString('ams_local_embedding_source', input.ams_local_embedding_source).toLowerCase() || 'auto',
       sourceUrl: asString('ams_local_embedding_source_url', input.ams_local_embedding_source_url),
     },
-    // Plugin-managed Python environment (auto-created on first use).
-    pythonVenv: asString('ams_python_venv', input.ams_python_venv).trim()
-      ? resolvePath(cwd, asString('ams_python_venv', input.ams_python_venv))
-      : '',
-    autoInstallDeps: asBool('ams_auto_install_deps', input.ams_auto_install_deps),
-    modelPrefetch: asBool('ams_model_prefetch', input.ams_model_prefetch),
     // Plugin-managed Python environment (auto-created on first use).
     pythonVenv: asString('ams_python_venv', input.ams_python_venv).trim()
       ? resolvePath(cwd, asString('ams_python_venv', input.ams_python_venv))

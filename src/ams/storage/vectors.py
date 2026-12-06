@@ -27,14 +27,6 @@ def decode(blob: bytes | memoryview) -> list[float]:
     return list(struct.unpack(f"<{len(raw) // 4}f", raw))
 
 
-def validate_dim(vector: Sequence[float], dim: int, *, field: str = "vector") -> None:
-    """维度不一致会让 sqlite-vec 与余弦计算同时失效，必须在写入前拦住。"""
-    if len(vector) != dim:
-        raise SchemaValidationError(
-            f"{field} 维度不符：期望 {dim}，实际 {len(vector)}", dim=dim, actual=len(vector)
-        )
-
-
 def as_vec_literal(vector: Iterable[float]) -> str:
     """sqlite-vec 的 MATCH 参数格式：``'[0.1,0.2,...]'``。"""
     return "[" + ",".join(f"{float(value):.7g}" for value in vector) + "]"
