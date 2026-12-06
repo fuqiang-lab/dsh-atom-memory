@@ -140,6 +140,12 @@ class Bm25Index:
             return []
         total = len(subset)
         average_length = sum(doc.length for doc in subset.values()) / total or 1.0
+        # df 只依赖 term、与文档无关：必须在文档循环外算一次，
+        # 否则每个文档、每个词都重扫一遍 scoped 文档集，退化成 O(N²·Q)。
+        idf_by_term: dict[str, float] = {}
+        for term in dict.fromkeys(query_tokens):
+            df = sum(1 for other in subset.values() if term in other.tokens)
+            idf_by_term[term] = math.log(1 + (total - df + 0.5) / (df + 0.5))
         results: list[tuple[str, float]] = []
         for memory_id, doc in subset.items():
             score = 0.0
@@ -147,10 +153,8 @@ class Bm25Index:
                 frequency = doc.tokens.get(term, 0)
                 if not frequency:
                     continue
-                df = sum(1 for other in subset.values() if term in other.tokens)
-                idf = math.log(1 + (total - df + 0.5) / (df + 0.5))
                 denominator = frequency + K1 * (1 - B + B * doc.length / average_length)
-                score += idf * frequency * (K1 + 1) / denominator
+                score += idf_by_term[term] * frequency * (K1 + 1) / denominator
             if score > 0.0:
                 results.append((memory_id, score))
         results.sort(key=lambda item: (-item[1], item[0]))
