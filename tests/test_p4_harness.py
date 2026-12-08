@@ -79,3 +79,37 @@ def test_reflection_is_cheaper_than_the_induction(summary: dict) -> None:
     counted = summary["summary"]
     assert counted["mean_lookup_ms"] < counted["mean_live_ms"]
     assert counted["mean_induction_benefit"] > 0.9
+
+
+# ------------------------------------------------------- retrieval integration
+
+
+def test_degradation_rate_moves_when_views_expire(summary: dict) -> None:
+    """A metric that cannot move is not a metric."""
+    retrieval = summary["retrieval"]
+    assert retrieval["degradation_rate_fresh"] == 0.0
+    assert retrieval["degradation_rate_expired"] == 1.0
+
+
+def test_unrelated_queries_do_not_count_as_degraded(summary: dict) -> None:
+    assert summary["retrieval"]["degradation_rate_unrelated"] == 0.0
+
+
+def test_each_query_claims_exactly_one_view(summary: dict) -> None:
+    """The slot-subset rule: with CJK bigrams a looser rule claims a dozen views per query."""
+    retrieval = summary["retrieval"]
+    assert retrieval["views_due"] == retrieval["queries"]
+    assert retrieval["view_hits"] == retrieval["queries"]
+
+
+def test_the_view_channel_reaches_the_answer(summary: dict) -> None:
+    retrieval = summary["retrieval"]
+    assert retrieval["channel_facts_contributed"] > 0
+    assert retrieval["channel_precision_at_3"] > 0.5
+
+
+def test_the_channel_overhead_is_reported(summary: dict) -> None:
+    """Reflection is not free on the read path; the cost has to be in the report."""
+    retrieval = summary["retrieval"]
+    assert retrieval["channel_overhead_ratio"] is not None
+    assert retrieval["channel_overhead_ratio"] > 1.0

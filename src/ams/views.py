@@ -335,10 +335,11 @@ def check(
     *,
     now: str | None = None,
     inducers: Mapping[ViewKind, Inducer] | None = None,
+    verify: bool = True,
 ) -> ViewCheck:
     """Decide whether to serve the view, or fall through to the live path.
 
-    The rules are ordered cheapest-first, and each one has a different remedy:
+    The rules are ordered cheapest-first, and each has a different remedy:
 
     ``stale_status`` / ``empty``  — nothing to do but stop serving it.
     ``expired``                   — the induction is due again; rerun it.
@@ -348,6 +349,12 @@ def check(
     ``unverifiable``              — no inducer was supplied, so reproducibility was not
                                     checked. Reported rather than treated as usable,
                                     because "we did not check" is not "it holds".
+
+    ``verify=False`` skips the replay and treats everything above the replay as sufficient.
+    That is the serving decision, not the governance one: the replay is what *proves* a
+    view reproducible, and running it on every lookup would make reflection cost exactly
+    what it replaces. What the hot path may skip is bounded by ``coverage_end`` — the
+    deadline exists so that skipping has an expiry.
     """
     if view.status in DEAD_STATUSES:
         return ViewCheck(view.view_id, ViewState.STALE_STATUS, f"status={view.status}")
@@ -358,9 +365,8 @@ def check(
             view.view_id, ViewState.EXPIRED, f"coverage_end={view.coverage_end} < {now}"
         )
 
-    missing = tuple(
-        fact_id for fact_id in view.evidence_facts if fact_id not in live_subset(store, view.evidence_facts)
-    )
+    live = live_subset(store, view.evidence_facts)
+    missing = tuple(fact_id for fact_id in view.evidence_facts if fact_id not in live)
     if missing:
         return ViewCheck(
             view.view_id,
@@ -368,6 +374,9 @@ def check(
             f"{len(missing)} of {len(view.evidence_facts)} evidence facts are not live",
             missing=missing,
         )
+
+    if not verify:
+        return ViewCheck(view.view_id, ViewState.USABLE, "deadline and evidence only")
 
     if inducers is None:
         return ViewCheck(view.view_id, ViewState.UNVERIFIABLE, "no inducer supplied")
@@ -394,6 +403,7 @@ def serve(
     project_id: str | None = None,
     now: str | None = None,
     inducers: Mapping[ViewKind, Inducer] | None = None,
+    verify: bool = True,
 ) -> tuple[View | None, ViewCheck | None]:
     """The first usable view of a kind, or ``(None, None)`` so the caller goes live.
 
@@ -403,7 +413,7 @@ def serve(
     path is.
     """
     for view in by_kind(store, kind, project_id=project_id):
-        verdict = check(store, view, now=now, inducers=inducers)
+        verdict = check(store, view, now=now, inducers=inducers, verify=verify)
         if verdict.usable:
             return view, verdict
     return None, None

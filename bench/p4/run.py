@@ -118,7 +118,9 @@ def measure() -> dict:
                 _query(store, view, live[view.project_id], induction_ms[view.project_id])
                 for view in sorted(stored, key=lambda view: view.view_id)
             ]
+            retrieval = measure_retrieval(store, stored)
 
+            summary = _summary(queries, facts=len(mapping))
             return {
                 "corpus": "synthetic-v0",
                 "facts": len(mapping),
@@ -130,12 +132,125 @@ def measure() -> dict:
                     project: round(value, 4) for project, value in induction_ms.items()
                 },
                 "queries": queries,
-                "summary": _summary(queries, facts=len(mapping)),
-                "decision": _decision(_summary(queries, facts=len(mapping))),
-                "gates": _gates(coverage, queries),
+                "retrieval": retrieval,
+                "summary": summary,
+                "decision": _decision(summary),
+                "gates": {**_gates(coverage, queries), **_retrieval_gates(retrieval)},
             }
         finally:
             database.close()
+
+
+def measure_retrieval(store: FactStore, views: list) -> dict:
+    """The retrieval path with the view channel on and off.
+
+    Two numbers that are worth having and are not circular:
+
+    ``degradation_rate``
+        Of the queries a view claimed, how many still had to go live. Measured twice, fresh
+        and after expiring every view, because a metric that cannot move is not a metric.
+    ``channel_precision``
+        Of the facts the view channel contributed, how many survived into the final answer.
+        This is the one test of the channel that is not circular: the queries here are built
+        from the views' own slots, so recall is guaranteed — what is not guaranteed is that
+        the channel's facts beat the lexical and semantic paths into the top ``limit``.
+    """
+    from ams.index import Indexer
+    from ams.retrieve import Retriever, degradation_rate
+
+    indexer = Indexer(store)
+    indexer.repair()
+    retriever = Retriever(store, indexer)
+
+    claimed = [
+        retriever.search(
+            _q(view),
+            project_id=view.project_id,
+        )
+        for view in sorted(views, key=lambda view: view.view_id)
+    ]
+    # A tight limit on purpose: with ``limit=10`` and evidence sets of three to six facts,
+    # precision would be near 1 by construction. At three, the channel has to outrank the
+    # lexical and semantic paths to be seen at all.
+    tight = [
+        retriever.search(_q(view), project_id=view.project_id, limit=3)
+        for view in sorted(views, key=lambda view: view.view_id)
+    ]
+    unrelated = [
+        retriever.search(text, project_id=views[0].project_id if views else None)
+        for text in ("数据库连接池超时配置", "打款回调重试策略")
+    ]
+
+    contributed = sum(len(result.view_facts) for result in tight)
+    survived = sum(
+        len(set(result.view_facts) & {hit.fact_id for hit in result.hits}) for result in tight
+    )
+
+    with_views = _median_ms(
+        lambda: [retriever.search(_q(view), project_id=view.project_id) for view in views]
+    )
+    without_views = _median_ms(
+        lambda: [
+            retriever.search(_q(view), project_id=view.project_id, use_views=False)
+            for view in views
+        ]
+    )
+
+    expired = _expire_all(store, views)
+    after_expiry = [
+        retriever.search(_q(view), project_id=view.project_id) for view in views
+    ]
+    per_query_with = with_views / len(views) if views else 0.0
+    per_query_without = without_views / len(views) if views else 0.0
+
+    return {
+        "queries": len(claimed),
+        "views_due": sum(result.views_due for result in claimed),
+        "view_hits": sum(1 for result in claimed if result.view_hit),
+        "degradation_rate_fresh": round(degradation_rate(claimed), 4),
+        "degradation_rate_expired": round(degradation_rate(after_expiry), 4),
+        "degradation_rate_unrelated": round(degradation_rate(unrelated), 4),
+        "channel_facts_contributed": contributed,
+        "channel_facts_in_answer": survived,
+        "channel_precision_at_3": round(survived / contributed, 4) if contributed else 0.0,
+        "search_ms_per_query_with_views": round(per_query_with, 4),
+        "search_ms_per_query_without_views": round(per_query_without, 4),
+        "channel_overhead_ratio": (
+            round(per_query_with / per_query_without, 4) if per_query_without else None
+        ),
+        "expired_views": expired,
+    }
+
+
+def _q(view) -> str:
+    return f"{view.derivation.get('subject', '')} {view.derivation.get('predicate', '')}".strip()
+
+
+def _expire_all(store: FactStore, views: list) -> int:
+    with store.db.transaction() as connection:
+        cursor = connection.execute(
+            "UPDATE views SET coverage_end = '2026-01-01' WHERE coverage_end >= '2026-01-02'"
+        )
+        return cursor.rowcount or 0
+
+
+def _retrieval_gates(retrieval: dict) -> dict[str, dict[str, object]]:
+    return {
+        "degradation_rate_is_observable": {
+            "value": [retrieval["degradation_rate_fresh"], retrieval["degradation_rate_expired"]],
+            "pass": retrieval["views_due"] > 0
+            and retrieval["degradation_rate_fresh"] == 0.0
+            and retrieval["degradation_rate_expired"] == 1.0,
+        },
+        "view_channel_reaches_the_answer": {
+            "value": retrieval["channel_precision_at_3"],
+            "pass": retrieval["channel_precision_at_3"] > 0.0,
+        },
+        "unrelated_queries_are_not_degraded": {
+            "value": retrieval["degradation_rate_unrelated"],
+            "pass": retrieval["degradation_rate_unrelated"] == 0.0,
+        },
+    }
 
 
 def _slot_key(derivation) -> tuple[str, str, str]:

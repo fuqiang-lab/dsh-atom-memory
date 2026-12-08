@@ -34,7 +34,9 @@ from typing import Sequence
 
 from ams.models.fact import Fact
 from ams.store import FactStore
-from ams.text import to_fts_query
+from ams.text import query_tokens, to_fts_query
+from ams.views import ViewKind, check, rebuild
+from ams.views import by_kind as views_of_kind
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +103,36 @@ class RetrievalResult:
     degraded: tuple[str, ...] = ()
     tombstones: tuple[str, ...] = ()
 
+    # L4 reflection telemetry (§7, §9). ``views_due`` counts the stored views whose slot
+    # matched the query — those are answers a reflection layer already had an opinion
+    # about. ``view_hit`` says whether one of them could be served. The gap between the two
+    # is 查询降级率, which cannot be computed without both counters, and is the reason they
+    # are per-result rather than a global gauge.
+    view_id: str | None = None
+    view_kind: str | None = None
+    views_due: int = 0
+    view_states: tuple[str, ...] = ()
+    view_facts: tuple[str, ...] = ()
+    view_rebuilt: bool = False
+
+    @property
+    def view_hit(self) -> bool:
+        return self.view_id is not None
+
+
+def degradation_rate(results: Sequence[RetrievalResult]) -> float:
+    """§9's 查询降级率: of the queries a view could have answered, how many went live.
+
+    The denominator is queries with ``views_due > 0``, not all queries. A query no view
+    claims was never going to be answered from memory, so counting it as degraded would
+    make the metric rise by asking more unrelated questions — and a metric that improves
+    when you ask worse questions is worse than no metric.
+    """
+    due = [result for result in results if result.views_due]
+    if not due:
+        return 0.0
+    return sum(1 for result in due if not result.view_hit) / len(due)
+
 
 class Retriever:
     """Read path over the L3 indexes plus the fact table."""
@@ -123,12 +155,22 @@ class Retriever:
         now: str | None = None,
         entity_anchors: Sequence[str] = (),
         include_superseded: bool = False,
+        use_views: bool = True,
+        rebuild_views: bool = False,
     ) -> RetrievalResult:
         """Run the pipeline.
 
         ``depth=0`` is the fast path (recall -> fuse -> prune); ``depth>=1`` adds edge
         expansion between fuse and prune. ``expand`` bounds how many seeds are expanded
         and is deliberately small: expansion is a precision risk, not a recall fix.
+
+        ``use_views`` adds L4 as a fifth recall path: a stored view whose slot the query
+        names contributes its evidence facts. It is one channel among five rather than a
+        short-circuit, because a view says "these facts are what this project learned about
+        this subject" — which is strong evidence of relevance but not proof that the query
+        wanted the lesson rather than a specific fact. ``rebuild_views`` lets the live path
+        rerun an expired induction (§7 grants it that right), off by default because a read
+        should not write unless the caller means it.
         """
         started = time.perf_counter()
         now = now or _now()
@@ -141,6 +183,19 @@ class Retriever:
 
         ranking = self._recall(query, project_id=project_id, limit=candidate_limit,
                                entity_anchors=entity_anchors)
+        views = (
+            self._recall_views(
+                query,
+                project_id=project_id,
+                now=now,
+                limit=candidate_limit,
+                rebuild_views=rebuild_views,
+            )
+            if use_views
+            else _ViewRecall()
+        )
+        if views.fact_ids:
+            ranking["view"] = views.fact_ids
         fused = _rrf(ranking)
         path_sizes = {name: len(hits) for name, hits in ranking.items()}
 
@@ -174,7 +229,77 @@ class Retriever:
             path_sizes=path_sizes,
             degraded=degraded,
             tombstones=tombstones,
+            view_id=views.served.view_id if views.served else None,
+            view_kind=str(views.served.kind) if views.served else None,
+            views_due=views.due,
+            view_states=tuple(views.states),
+            view_facts=tuple(views.fact_ids),
+            view_rebuilt=views.rebuilt,
         )
+
+    # ------------------------------------------------------------------ views
+
+    def _recall_views(
+        self,
+        query: str,
+        *,
+        project_id: str | None,
+        now: str,
+        limit: int,
+        rebuild_views: bool,
+    ) -> "_ViewRecall":
+        """L4 as a recall path: a view's evidence facts, when the query names its slot.
+
+        Matching asks the query to contain *every* token of the view's slot names
+        (``derivation.subject`` and ``derivation.predicate``) — not merely one. A looser
+        rule looks reasonable and is not: with CJK bigrams, "插件 状态" shares a token with
+        every view whose subject contains 插, so a one-token rule made 34 views look "due"
+        for 34 queries and then served whichever sorted first. Requiring the full slot means
+        a query claims a view only when it actually names it.
+
+        The claim skeleton is not used for matching: its remaining words are template filler
+        that no question contains. Views are ranked by how specific the matched slot is, then
+        by id, so the order cannot depend on row order.
+        """
+        recall = _ViewRecall()
+        tokens = set(query_tokens(query))
+        if not tokens:
+            return recall
+
+        scored: list[tuple[int, str, object]] = []
+        for kind in (ViewKind.LESSON, ViewKind.PLAYBOOK):
+            for view in views_of_kind(self.store, kind, project_id=project_id):
+                slot = _slot_tokens(view)
+                if slot and slot <= tokens:
+                    scored.append((-len(slot), view.view_id, view))
+        if not scored:
+            return recall
+
+        scored.sort(key=lambda item: (item[0], item[1]))
+        recall.due = len(scored)
+        inducers = _inducers() if rebuild_views else None
+
+        for _, _, view in scored:
+            verdict = check(
+                self.store, view, now=now, inducers=inducers, verify=rebuild_views
+            )
+            recall.states.append(str(verdict.state))
+            if verdict.usable:
+                recall.served = view
+                recall.fact_ids.extend(view.evidence_facts)
+                break
+            if rebuild_views:
+                refreshed = rebuild(self.store, view, inducers=_inducers(), now=now)
+                if refreshed is not None:
+                    recall.rebuilt = True
+                    recall.served = refreshed
+                    recall.fact_ids.extend(refreshed.evidence_facts)
+                    break
+
+        recall.fact_ids = list(dict.fromkeys(recall.fact_ids))[:limit]
+        return recall
+
+
 
     # ---------------------------------------------------------------- recall
 
@@ -487,3 +612,50 @@ def _now() -> str:
     from ams.store import now_iso
 
     return now_iso()
+
+
+@dataclass(slots=True)
+class _ViewRecall:
+    """What the reflection path found, including the cases where it found nothing.
+
+    ``due`` and ``states`` are carried even when no view is served: an expired view and no
+    view at all are different situations, and only the first is a degradation.
+    """
+
+    fact_ids: list[str] = field(default_factory=list)
+    served: object | None = None
+    due: int = 0
+    states: list[str] = field(default_factory=list)
+    rebuilt: bool = False
+
+
+def _slot_tokens(view) -> set[str]:
+    """The words a question would use to name this view's slot.
+
+    Only the slot's names, not the claim skeleton: the skeleton's remaining words are
+    template filler that no real question contains, so matching on them would make a view
+    fire on queries that share nothing with its subject.
+    """
+    parts = [
+        str(view.derivation.get("subject", "")),
+        str(view.derivation.get("predicate", "")),
+    ]
+    return set(query_tokens(" ".join(part for part in parts if part)))
+
+
+_INDUCERS: dict | None = None
+
+
+def _inducers() -> dict:
+    """The inducer registry, resolved once.
+
+    Imported lazily because ``ams.reflect`` imports ``ams.views`` and building the registry
+    pulls in the induction pipeline; the retrieval path only needs it when it has decided
+    to verify or rebuild.
+    """
+    global _INDUCERS
+    if _INDUCERS is None:
+        from ams.reflect import inducers
+
+        _INDUCERS = inducers()
+    return _INDUCERS
