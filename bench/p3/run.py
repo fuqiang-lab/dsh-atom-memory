@@ -136,11 +136,14 @@ def edge_set(store: FactStore) -> set[tuple[str, str, str, str]]:
 def measure() -> dict:
     """Run every P3 gate against the corpus and return the summary.
 
-    Separated from ``main`` so a test can assert the gates without writing a report file.
+    Separated from ``main`` so ``bench/check.py`` and the tests can assert the gates without
+    writing a report file. Narration is collected into ``log`` rather than printed, because a
+    caller that runs this in-process wants the result, not this script's progress lines.
     """
+    log: list[str] = []
     corpus = load_corpus()
     index = source_index()
-    print(f"blocks indexed      : {len(index)}")
+    log.append(f"blocks indexed      : {len(index)}")
 
     with tempfile.TemporaryDirectory() as tmp:
         database = open_database(Path(tmp) / "p3.sqlite3")
@@ -148,11 +151,11 @@ def measure() -> dict:
             store = FactStore(database)
             mapping, missing = seed(store, corpus["labels"], index)
             EdgeGenerator(store).generate()
-            print(f"facts seeded        : {len(mapping)}  (unmapped labels {missing})")
+            log.append(f"facts seeded        : {len(mapping)}  (unmapped labels {missing})")
 
             current = current_of(index)
             baseline = audit(store, current=current)
-            print(
+            log.append(
                 f"baseline            : edges {baseline.edges_active}, dangling "
                 f"{baseline.dangling_edge_rate:.4f}, mismatch "
                 f"{baseline.evidence_mismatch_rate}, breaches {baseline.breaches()}"
@@ -181,7 +184,7 @@ def measure() -> dict:
             deleted = reconcile_block(store, block_id=deleted_block, current_hash=None)
 
             damaged = audit(store, current=after_edit)
-            print(
+            log.append(
                 f"after source change : mismatch {damaged.evidence_mismatch_rate:.4f}, "
                 f"tombstoned {damaged.tombstoned}, dangling {damaged.dangling_edge_rate:.4f}, "
                 f"breaches {damaged.breaches()}"
@@ -196,20 +199,20 @@ def measure() -> dict:
                 and str(store.get(fact.fact_id).visibility) == "tombstoned"
             )
             retention = retained / len(cited_facts) if cited_facts else 1.0
-            print(
+            log.append(
                 f"tombstone retention : {retained}/{len(cited_facts)} = {retention:.4f}"
                 f"  (tombstoned by triage: {len(deleted.tombstoned)})"
             )
 
             # ---- repair: automatic first, then operator-confirmed
             automatic = repair(store, current=after_edit)
-            print(
+            log.append(
                 f"auto repair         : levels {[int(level) for level in automatic.attempts]}, "
                 f"changed {automatic.changed}, resolved {automatic.resolved}"
             )
             operated = operator_repair(store, current=after_edit)
             repaired = audit(store, current=after_edit)
-            print(
+            log.append(
                 f"operator repair     : levels {[int(level) for level in operated.attempts]}, "
                 f"dangling {repaired.dangling_edge_rate:.4f}, "
                 f"breaches {repaired.breaches()}"
@@ -218,7 +221,7 @@ def measure() -> dict:
             # ---- gate 5: idempotence
             again = operator_repair(store, current=after_edit)
             healed = edge_set(store)
-            print(f"second repair       : changed {again.changed}, resolved {again.resolved}")
+            log.append(f"second repair       : changed {again.changed}, resolved {again.resolved}")
 
             # ---- gate 4: rollback restores the pre-rebuild derived layer
             #
@@ -226,7 +229,6 @@ def measure() -> dict:
             # derived layer is first damaged the way a bad incremental update would: a
             # batch of generated edges goes missing. Level 3 puts them back, and the
             # rollback has to take them away again.
-            print()
             with database.transaction() as connection:
                 connection.execute(
                     "DELETE FROM edges WHERE id IN"
@@ -243,12 +245,12 @@ def measure() -> dict:
                 rolled_back = report.as_dict()
                 rolled_back["rebuild_changed_something"] = post_rebuild != pre_rebuild
                 rolled_back["restores_state"] = edge_set(store) == pre_rebuild
-            print(f"rollback            : {rolled_back}")
+            log.append(f"rollback            : {rolled_back}")
 
             # ---- the source comes back: the eligible facts must return
             restored = operator_repair(store, current=current)
             final = audit(store, current=current)
-            print(
+            log.append(
                 f"source restored     : reactivated {restored.reactivated}, "
                 f"mismatch {final.evidence_mismatch_rate}, breaches {final.breaches()}"
             )
@@ -302,6 +304,7 @@ def measure() -> dict:
                 "rollback": rolled_back,
                 "gates": gates,
                 "all_gates_pass": all(gate["pass"] for gate in gates.values()),
+                "log": log,
             }
             return summary
         finally:
@@ -310,6 +313,9 @@ def measure() -> dict:
 
 def main() -> int:
     summary = measure()
+    for line in summary["log"]:
+        print(line)
+    print()
     REPORT.mkdir(parents=True, exist_ok=True)
     (REPORT / "synthetic-v0-p3.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

@@ -92,11 +92,11 @@
     "edited_block": "sess0000-t1-b0",
     "deleted_block": "sess0015-t1-b0",
     "tombstoned": [
-      "f_6d0ee6f71c8740a7",
-      "f_b3157f70fc4b42a3",
-      "f_932a2984166b4c38",
-      "f_64212f76f9d0408b",
-      "f_b5e119d8fab849d7"
+      "f_9a473506a56c4e76",
+      "f_fad6ebaf1d3143de",
+      "f_bbb81d9011624e5c",
+      "f_15726902a9e9408b",
+      "f_c36a17c8a40f4e33"
     ]
   },
   "automatic_repair": {
@@ -178,8 +178,8 @@
     "changed": true,
     "resolved": false,
     "rebuild_ids": [
-      "rb_12121703c2cc44e5",
-      "rb_309c0af2bbde4256"
+      "rb_35fa10bca6a84a00",
+      "rb_49c08b93ca9d4e93"
     ],
     "notes": [
       "repair left breaches open: evidence_mismatch"
@@ -230,7 +230,7 @@
     }
   },
   "rollback": {
-    "rebuild_id": "rb_e06a240ac60c4510",
+    "rebuild_id": "rb_6df2575e00a74157",
     "edges_dropped": 709,
     "edges_restored": 684,
     "facts_restored": 564,
@@ -264,5 +264,17 @@
       "pass": true
     }
   },
-  "all_gates_pass": true
+  "all_gates_pass": true,
+  "log": [
+    "blocks indexed      : 180",
+    "facts seeded        : 624  (unmapped labels 0)",
+    "baseline            : edges 715, dangling 0.0000, mismatch 0.0, breaches []",
+    "after source change : mismatch 0.0177, tombstoned 5, dangling 0.0000, breaches ['stale_edges', 'evidence_mismatch']",
+    "tombstone retention : 5/5 = 1.0000  (tombstoned by triage: 5)",
+    "auto repair         : levels [1], changed True, resolved False",
+    "operator repair     : levels [2, 3], dangling 0.0000, breaches ['evidence_mismatch']",
+    "second repair       : changed False, resolved False",
+    "rollback            : {'rebuild_id': 'rb_6df2575e00a74157', 'edges_dropped': 709, 'edges_restored': 684, 'facts_restored': 564, 'ok': True, 'notes': [], 'rebuild_changed_something': True, 'restores_state': True}",
+    "source restored     : reactivated 5, mismatch 0.0, breaches []"
+  ]
 }

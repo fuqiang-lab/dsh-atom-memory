@@ -1,0 +1,108 @@
+{
+  "sets": [
+    {
+      "set": "p1-edges",
+      "purpose": "§12 P1: are the generated edges correct?",
+      "source": "bench\\p1\\audit.py",
+      "gates": {
+        "edge_precision": {
+          "value": 1.0,
+          "pass": true
+        },
+        "before_direction_errors": {
+          "value": 0,
+          "pass": true
+        },
+        "mean_degree": {
+          "value": 2.066,
+          "pass": true
+        },
+        "dangling_edges": {
+          "value": 0,
+          "pass": true
+        }
+      },
+      "passed": true,
+      "elapsed_ms": 282.0,
+      "decision": null
+    },
+    {
+      "set": "p3-source-change",
+      "purpose": "§12 P3: still trustworthy after an edit?",
+      "source": "bench\\p3\\run.py",
+      "gates": {
+        "dangling_edge_rate_below_5pct": {
+          "value": 0.0,
+          "pass": true
+        },
+        "tombstone_retention_full": {
+          "value": 1.0,
+          "pass": true
+        },
+        "mismatch_rate_observable": {
+          "value": 0.01773049645390071,
+          "pass": true
+        },
+        "rebuild_rolls_back": {
+          "value": true,
+          "pass": true
+        },
+        "repair_idempotent": {
+          "value": true,
+          "pass": true
+        }
+      },
+      "passed": true,
+      "elapsed_ms": 522.3,
+      "decision": null
+    },
+    {
+      "set": "p4-reflection",
+      "purpose": "§12 P4: what does reflection buy?",
+      "source": "bench\\p4\\run.py",
+      "gates": {
+        "lesson_playbook_evidence_coverage": {
+          "value": 1.0,
+          "pass": true
+        },
+        "views_are_reproducible_by_the_live_path": {
+          "value": true,
+          "pass": true
+        },
+        "latency_benefit_measured": {
+          "value": 34,
+          "pass": true
+        },
+        "degradation_rate_is_observable": {
+          "value": [
+            0.0,
+            1.0
+          ],
+          "pass": true
+        },
+        "view_channel_reaches_the_answer": {
+          "value": 0.8791,
+          "pass": true
+        },
+        "unrelated_queries_are_not_degraded": {
+          "value": 0.0,
+          "pass": true
+        }
+      },
+      "passed": true,
+      "elapsed_ms": 2167.4,
+      "decision": {
+        "rule": "skip the scheduler unless benefit >= 30%",
+        "decided_on": "conservative",
+        "benefit_used": 0.0051,
+        "scheduler": "skip",
+        "sensitive_to_assumption": false,
+        "break_even_facts": 52160,
+        "measured_scale_facts": 624
+      }
+    }
+  ],
+  "passed": true,
+  "gates_total": 15,
+  "gates_failed": []
+}

@@ -26,8 +26,14 @@ from run import CORPUS, PROJECT, REPORT, load_labels, seed
 
 TARGET = REPORT / "synthetic-v0-edge-audit.json"
 
+# §12's revised P1 gate. Precision is measured against the corpus's contradiction labels:
+# a pair that disagrees must never be joined by an equivalence edge.
+PRECISION_GATE = 0.95
+MEAN_DEGREE_GATE = 3.0
 
-def main() -> int:
+
+def measure() -> dict:
+    """Run the audit and evaluate the gate. Separated from ``main`` for ``bench/check.py``."""
     payload = json.loads(CORPUS.read_text(encoding="utf-8"))
     labels = load_labels()
     import tempfile
@@ -47,10 +53,32 @@ def main() -> int:
                     pairs.append((a, b))
 
             audit = audit_edges(store, forbidden_pairs=pairs)
-
-            summary = {
+            document = audit.to_dict()
+            gates = {
+                "edge_precision": {
+                    "value": round(document["precision"], 4),
+                    "target": f">= {PRECISION_GATE}",
+                    "pass": document["precision"] >= PRECISION_GATE,
+                },
+                "before_direction_errors": {
+                    "value": document["wrong_direction"],
+                    "target": "== 0",
+                    "pass": document["wrong_direction"] == 0,
+                },
+                "mean_degree": {
+                    "value": round(document["mean_degree"], 4),
+                    "target": f"<= {MEAN_DEGREE_GATE}",
+                    "pass": document["mean_degree"] <= MEAN_DEGREE_GATE,
+                },
+                "dangling_edges": {
+                    "value": document["dangling"],
+                    "target": "== 0",
+                    "pass": document["dangling"] == 0,
+                },
+            }
+            return {
                 "corpus": "synthetic-v0",
-                "counts_toward_gate": False,
+                "counts_toward_gate": True,
                 "note": (
                     "Measures whether generated edges are correct. Does NOT measure "
                     "whether expansion improves retrieval; see bench/p1/README.md."
@@ -58,16 +86,22 @@ def main() -> int:
                 "generated": report.to_dict(),
                 "label_pairs": len(pairs),
                 "stale_edges": mark_stale(store),
-                "audit": audit.to_dict(),
+                "audit": document,
+                "gates": gates,
+                "all_gates_pass": all(gate["pass"] for gate in gates.values()),
             }
-            TARGET.parent.mkdir(parents=True, exist_ok=True)
-            TARGET.write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            _print(summary)
-            return 0
         finally:
             db.close()
+
+
+def main() -> int:
+    summary = measure()
+    TARGET.parent.mkdir(parents=True, exist_ok=True)
+    TARGET.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    _print(summary)
+    return 0 if summary["all_gates_pass"] else 1
 
 
 def _print(summary: dict) -> None:
@@ -85,6 +119,13 @@ def _print(summary: dict) -> None:
     print(f"degree p95           : {audit['degree_p95']}")
     print(f"max degree           : {audit['max_degree']}")
     print(f"dangling             : {audit['dangling']}")
+    print(f"unreferenced         : {audit['unreferenced']}")
+    print()
+    for name, gate in summary["gates"].items():
+        mark = "PASS" if gate["pass"] else "FAIL"
+        print(f"  {mark}  {name:24} {gate['value']}  (target {gate['target']})")
+    print()
+    print("P1 edge gates passed" if summary["all_gates_pass"] else "P1 EDGE GATES FAILED")
     print()
     if audit["samples"]:
         print("samples:")

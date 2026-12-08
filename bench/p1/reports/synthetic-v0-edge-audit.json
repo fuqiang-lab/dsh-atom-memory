@@ -1,6 +1,6 @@
 {
   "corpus": "synthetic-v0",
-  "counts_toward_gate": false,
+  "counts_toward_gate": true,
   "note": "Measures whether generated edges are correct. Does NOT measure whether expansion improves retrieval; see bench/p1/README.md.",
   "generated": {
     "proposed": 685,
@@ -24,11 +24,35 @@
     "max_degree": 5,
     "degree_p95": 4,
     "dangling": 0,
+    "unreferenced": 0,
     "per_type": {
       "before": 32,
       "contradicts": 30,
       "same_entity": 653
     },
     "samples": []
-  }
+  },
+  "gates": {
+    "edge_precision": {
+      "value": 1.0,
+      "target": ">= 0.95",
+      "pass": true
+    },
+    "before_direction_errors": {
+      "value": 0,
+      "target": "== 0",
+      "pass": true
+    },
+    "mean_degree": {
+      "value": 2.066,
+      "target": "<= 3.0",
+      "pass": true
+    },
+    "dangling_edges": {
+      "value": 0,
+      "target": "== 0",
+      "pass": true
+    }
+  },
+  "all_gates_pass": true
 }

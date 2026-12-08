@@ -99,6 +99,7 @@ class EdgeAuditReport:
             "max_degree": self.max_degree,
             "degree_p95": round(self.degree_p95, 3),
             "dangling": self.dangling,
+            "unreferenced": self.unreferenced,
             "per_type": dict(sorted(self.per_type.items())),
             "samples": self.samples[:10],
         }
