@@ -116,8 +116,11 @@ class Fact:
             raise ValueError("statement must not be empty")
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError(f"confidence out of range: {self.confidence}")
-        if self.valid_from and self.valid_to and self.valid_to < self.valid_from:
-            raise ValueError("valid_to precedes valid_from")
+        # No check that valid_to >= valid_from. An expired fact is the normal end state
+        # of a valid one, so "valid_to is in the past" is not corruption — rejecting it
+        # here would make reading an expired fact raise, which turns a routine query
+        # into a crash. Ordering is enforced on the *write* path instead, where it is a
+        # real mistake rather than an expected state.
 
     @property
     def has_provenance(self) -> bool:

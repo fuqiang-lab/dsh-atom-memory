@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from ams.dedup import SlotKey, normalize_text_hash
-from ams.errors import DuplicateFactError, ProvenanceError
+from ams.errors import DuplicateFactError, ProvenanceError, SchemaError
 from ams.lifecycle import activate, supersede
 from ams.models.fact import (
     AttributedTo,
@@ -84,6 +84,12 @@ class FactStore:
         """
         if not fact.sources:
             raise ProvenanceError(f"fact {fact.fact_id} has no source refs")
+        if fact.valid_from and fact.valid_to and fact.valid_to < fact.valid_from:
+            # Enforced here, not in the model: an expired fact is a normal end state and
+            # must stay readable. A malformed window is only a mistake at write time.
+            raise SchemaError(
+                f"fact {fact.fact_id} has valid_to {fact.valid_to} before valid_from {fact.valid_from}"
+            )
 
         key = SlotKey.build(
             project_id=fact.project_id,

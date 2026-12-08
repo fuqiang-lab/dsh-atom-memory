@@ -33,7 +33,7 @@ from ams.models.fact import (
     Validity,
     Visibility,
 )
-from ams.storage.db import open_database
+from ams.storage.db import LATEST_VERSION, open_database
 
 NOW = "2026-12-08T00:00:00Z"
 
@@ -69,16 +69,21 @@ def make_fact(**overrides: object) -> Fact:
 def test_migrations_apply_once() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         db = open_database(Path(tmp) / "ams.sqlite3")
-        assert db.version == 1
-        assert db.migrate() == []
-        tables = {
-            row[0]
-            for row in db.connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-        assert {"facts", "fact_sources", "edges", "views", "llm_calls"} <= tables
-        db.close()
+        try:
+            assert db.version == LATEST_VERSION
+            assert db.migrate() == []
+            tables = {
+                row[0]
+                for row in db.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            assert {"facts", "fact_sources", "edges", "views", "llm_calls"} <= tables
+        finally:
+            # Closing in ``finally`` matters on Windows: a leaked handle makes
+            # TemporaryDirectory cleanup fail with PermissionError, which surfaces as an
+            # unrelated test error only when the whole suite runs.
+            db.close()
 
 
 def test_facts_reject_unknown_state() -> None:

@@ -156,6 +156,23 @@ def script_path_name(number: int) -> str:
     return f"{number:04d}"
 
 
+def latest_version() -> int:
+    """Highest migration number on disk.
+
+    Derived from the files rather than hardcoded, so adding a migration cannot leave a
+    stale expectation behind in a test.
+    """
+    numbers = []
+    for path in MIGRATIONS_DIR.glob("*.sql"):
+        prefix = path.name.split("_", 1)[0]
+        if prefix.isdigit():
+            numbers.append(int(prefix))
+    return max(numbers, default=0)
+
+
+LATEST_VERSION = latest_version()
+
+
 def open_database(path: str | Path) -> Database:
     """Open and migrate in one step."""
     database = Database.open(path)
