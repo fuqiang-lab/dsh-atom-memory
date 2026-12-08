@@ -14,6 +14,9 @@ from pathlib import Path
 
 import pytest
 
+from ams.blocks import segment_session
+from ams.evalset import encode_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SCORE = ROOT / "bench" / "eval" / "score.py"
 
@@ -114,3 +117,195 @@ def test_prompt_version_is_read_from_the_extractor() -> None:
         "the prompt changed when related_projects was added, and a report that cites the old"
         " version is not comparable with one produced before"
     )
+
+
+# ------------------------------------------------------------- the success path
+
+
+SENTENCE = "{subject} 当前状态记为 {object}，来源是第 {index} 轮复盘记录。"
+
+STRATA_CYCLE = (
+    "normal",
+    "normal",
+    "correction",
+    "normal",
+    "blocked",
+    "contradiction",
+    "normal",
+    "long",
+    "adversarial",
+    "normal",
+)
+PER_SESSION = 15
+SESSIONS = 20
+
+
+def _fixture(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """A 20-session, 300-label eval set that passes validation.
+
+    Generated rather than checked in: it is not an eval set, it is a fixture for the
+    measurement tool. ``docs/评估集规范.md`` requires the real labels to be human, and a
+    generated set that looked like one would be worse than no set at all.
+    """
+    sessions, labels, truth = [], [], {}
+    files = tmp_path / "sessions"
+    files.mkdir(parents=True)
+
+    for session_index in range(SESSIONS):
+        session_id = f"sess{session_index:04d}"
+        layer = STRATA_CYCLE[session_index % len(STRATA_CYCLE)]
+        sentences = [
+            SENTENCE.format(subject=f"主题{index}", object=f"状态{index}", index=index)
+            for index in range(PER_SESSION)
+        ]
+        body = "\n\n### User\n\n".join(sentences)
+        text = (
+            f"# Session {session_id}\n\nproject: p1\n\n## 轮次 1\n\n### User\n\n{body}\n"
+        )
+        path = files / f"{session_id}.md"
+        path.write_text(text, encoding="utf-8")
+
+        blocks = segment_session(text, session_id, file_path=f"sessions/{session_id}.md")
+        ranges = {block.block_id: (block.char_start, block.char_end) for block in blocks}
+        sessions.append(
+            {
+                "session_id": session_id,
+                "file": f"sessions/{session_id}.md",
+                "layer": layer,
+                "adversarial": ["negation"] if layer == "adversarial" else [],
+                "notes": "",
+            }
+        )
+        for index, sentence in enumerate(sentences):
+            block = next(
+                block
+                for block in blocks
+                if block.char_start <= text.index(sentence) < block.char_end
+            )
+            start = text.index(sentence)
+            labels.append(
+                {
+                    "statement": sentence,
+                    "sources": [encode_source(block.block_id, start, start + len(sentence))],
+                    "fact_type": "progress",
+                    "attributed_to": "user",
+                    "subject": f"主题{index}",
+                    "predicate": "状态",
+                    "object": f"状态{index}",
+                }
+            )
+            truth[sentence] = {
+                "statement": sentence,
+                "quote": sentence,
+                "fact_type": "progress",
+                "attributed_to": "user",
+                "subject": f"主题{index}",
+                "predicate": "状态",
+                "object": f"状态{index}",
+                "valid_from": None,
+                "confidence": 0.9,
+            }
+        assert ranges
+
+    payload = {
+        "eval_set": "eval-fixture",
+        "frozen": False,
+        "sessions": sessions,
+        "labels": labels,
+        "contradiction_pairs": [],
+    }
+    target = tmp_path / "eval.json"
+    target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return target, truth
+
+
+def _transport(truth: dict[str, dict]) -> object:
+    """A stub transport that answers with the labelled facts found in the prompt.
+
+    It scans the user message rather than assuming one fact per block: the splitter merges
+    short paragraphs, so a per-block assumption would make the fixture measure the splitter.
+    """
+
+    def call(endpoint: str, payload: dict, headers: dict) -> dict:
+        user = payload["messages"][-1]["content"]
+        found = [fact for sentence, fact in truth.items() if sentence in user]
+        body = json.dumps({"facts": found}, ensure_ascii=False)
+        return {
+            "choices": [{"message": {"content": body}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }
+
+    return call
+
+
+def test_the_scorer_produces_a_report_end_to_end(tmp_path: Path, capsys, monkeypatch) -> None:
+    """The path that has never run: labels in, extraction, score, report file out."""
+    monkeypatch.setenv("AMS_SIDE_LLM_ENDPOINT", "https://side.example/v1")
+    monkeypatch.setenv("AMS_SIDE_LLM_MODEL", "stub-model")
+    monkeypatch.setenv("AMS_SESSION_LLM_ENDPOINT", "https://session.example/v1")
+
+    eval_set, truth = _fixture(tmp_path)
+    reports = tmp_path / "reports"
+
+    code = _module().main(
+        [str(eval_set), "--root", str(tmp_path), "--json"],
+        transport=_transport(truth),
+        reports=reports,
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0, payload
+    assert payload["eval_set"] == "eval-fixture"
+    assert payload["sessions"] == SESSIONS
+    assert payload["precision"] == 1.0
+    assert payload["recall"] == 1.0
+    assert payload["provenance_coverage"] == 1.0
+    assert payload["eval_set_validated"] is True
+    assert (reports / f"{payload['extractor_version']}.json").is_file()
+
+
+def test_the_report_carries_the_versions_that_make_it_comparable(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """§6: a report that does not name its eval set and prompt version is not a report."""
+    monkeypatch.setenv("AMS_SIDE_LLM_ENDPOINT", "https://side.example/v1")
+    monkeypatch.setenv("AMS_SIDE_LLM_MODEL", "stub-model")
+    monkeypatch.setenv("AMS_SESSION_LLM_ENDPOINT", "https://session.example/v1")
+
+    eval_set, truth = _fixture(tmp_path)
+    _module().main(
+        [str(eval_set), "--root", str(tmp_path), "--json"],
+        transport=_transport(truth),
+        reports=tmp_path / "reports",
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    from ams.extract import EXTRACT_PROMPT_VERSION
+
+    assert payload["eval_set"] == "eval-fixture"
+    assert payload["prompt_version"] == EXTRACT_PROMPT_VERSION
+    assert payload["model"] == "stub-model"
+    assert "failures_by_type" in payload
+
+
+def test_a_bad_extractor_fails_the_gate(tmp_path: Path, capsys, monkeypatch) -> None:
+    """The gate has to be able to fail, or the success path proves nothing."""
+    monkeypatch.setenv("AMS_SIDE_LLM_ENDPOINT", "https://side.example/v1")
+    monkeypatch.setenv("AMS_SIDE_LLM_MODEL", "stub-model")
+    monkeypatch.setenv("AMS_SESSION_LLM_ENDPOINT", "https://session.example/v1")
+
+    eval_set, _ = _fixture(tmp_path)
+
+    def empty(endpoint: str, payload: dict, headers: dict) -> dict:
+        return {"choices": [{"message": {"content": '{"facts": []}'}}]}
+
+    code = _module().main(
+        [str(eval_set), "--root", str(tmp_path), "--json"],
+        transport=empty,
+        reports=tmp_path / "reports",
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 1
+    assert payload["precision"] == 0.0
+    assert payload["recall"] == 0.0

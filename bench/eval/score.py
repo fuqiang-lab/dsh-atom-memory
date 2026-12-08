@@ -46,7 +46,20 @@ from ams.store import FactStore
 REPORTS = ROOT / "bench" / "reports"
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    transport: object | None = None,
+    reports: Path | None = None,
+) -> int:
+    """Score an extractor. ``transport`` and ``reports`` exist for the executable test.
+
+    The success path of this script calls a model, so without a seam it can only ever be
+    reviewed by reading it — and a measurement tool that has never produced a report is a
+    tool nobody should trust with the project's central gate. The two keyword arguments let
+    a test drive the whole path with a stub transport and a temporary report directory; the
+    command line surface does not expose them.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("eval_set", type=Path)
     parser.add_argument("--project", default="eval")
@@ -80,7 +93,9 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     labels, pairs = load_labels(args.eval_set)
-    predictions, prompt_version = _extract(evalset, config, args.root, project=args.project)
+    predictions, prompt_version = _extract(
+        evalset, config, args.root, project=args.project, transport=transport
+    )
 
     report = score(
         labels=labels,
@@ -101,8 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     payload["sessions"] = len(evalset.sessions)
     payload["eval_set_validated"] = True
 
-    REPORTS.mkdir(parents=True, exist_ok=True)
-    target = REPORTS / f"{payload['extractor_version']}.json"
+    destination = reports or REPORTS
+    destination.mkdir(parents=True, exist_ok=True)
+    target = destination / f"{payload['extractor_version']}.json"
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if args.json:
@@ -134,12 +150,15 @@ def _prompt_version() -> str:
     return EXTRACT_PROMPT_VERSION
 
 
-def _extract(evalset, config: Config, root: Path, *, project: str) -> tuple[list[Prediction], str]:
+def _extract(
+    evalset, config: Config, root: Path, *, project: str, transport: object | None = None
+) -> tuple[list[Prediction], str]:
     """Run the extractor over every annotated session and collect its predictions."""
     database = open_database(Path(tempfile.mkdtemp()) / "score.sqlite3")
     try:
         store = FactStore(database)
-        extractor = Extractor(SideLlmClient(config.llm, db=database), store)
+        client = SideLlmClient(config.llm, transport=transport, db=database)  # type: ignore[arg-type]
+        extractor = Extractor(client, store)
         predictions: list[Prediction] = []
         for session in evalset.sessions:
             path = root / session.file_path

@@ -11,7 +11,17 @@ $env:PYTHONPATH="src"; python bench/eval/validate.py --template <会话目录> >
 
 # 2. 校验标注结果（冻结前跑一次，之后进 CI）
 $env:PYTHONPATH="src"; python bench/eval/validate.py <eval-v0.json>
+
+# 3. 打分（需要旁路 LLM 的端点与模型）
+$env:PYTHONPATH="src"; python bench/eval/score.py bench/eval/eval-v0.json --project p1
 ```
+
+`score.py` 的退出码是四态：**0** 通过、**1** 未达标、**2** 评估集缺失或不可用、**3** 无法测量
+（例如没有配旁路 LLM）。`3` 存在的理由是：让"没测"永远无法被读成"通过"或"失败"。
+
+评分链路本身已被端到端验证——`tests/test_eval_score.py` 用一个假传输端到端跑完
+「评估集 → 抽取 → 评分 → 报告文件」，并且验证了它**能失败**（空抽取 → 退出码 1）。
+未经执行过的测量工具等于没有。
 
 退出码：有 error 则 1，否则 0。**warning 永不导致失败**——比例超出容差是抽样误差，
 把容差变成硬闸门的后果是它最终只会被绕过。
@@ -43,8 +53,12 @@ $env:PYTHONPATH="src"; python bench/eval/validate.py <eval-v0.json>
 
 ## 未做的事
 
+- **没有 `eval-v0` 本体。** 它需要 1–2 人日的真实会话标注，不是代码能替代的。`score.py`
+  在缺数据时返回 3，所以"没测"不会被读成"通过"。
 - **没有标注工具**。`ams.evalset.block_ranges()` 已经能让工具按块给出字符区间（点选句子
   而不是手算偏移，而手算正是错误引文的来源），但界面没写，因为设计里的非目标包含"不做 UI"。
-- **没有 `eval-v0` 本体**。它需要 1–2 人日的真实会话标注，不是代码能替代的。
 - **语义等价的"命中"判定**仍未自动化（§4 明确要求人工在评审时判定），所以
   `ams.bench.score()` 用的是槽位归一后的一致性作为代理，这个代理的误差没有被测过。
+- **矛盾识别率**（§4 的第六项指标）在 `score.py` 里固定传 `found_contradictions=None`：
+  存储层的矛盾按事实 ID 记，评估集的矛盾对按标签语句记，在测量内部再做一次匹配会把
+  第二个匹配问题塞进指标里。这一项要等一次按语句对齐的抽取结果。
