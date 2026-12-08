@@ -74,6 +74,7 @@ class Block:
     block_hash: str
     in_code_fence: bool = False
     correction_of: str | None = None
+    file_path: str = ""
 
     @property
     def length(self) -> int:
@@ -422,6 +423,7 @@ def segment_session(
     text: str,
     session_id: str,
     *,
+    file_path: str = "",
     max_tokens: int = MAX_TOKENS,
     min_tokens: int = MIN_TOKENS,
 ) -> list[Block]:
@@ -429,7 +431,8 @@ def segment_session(
 
     Block ids are ``<session8>-t<round>-b<index>`` where ``index`` counts blocks in
     that round. They are derived from position, not content, so appending to a
-    session never renumbers existing blocks.
+    session never renumbers existing blocks. ``file_path`` is carried onto every block
+    because facts cite a file, not just a block id.
     """
     if max_tokens < min_tokens:
         raise ValueError("max_tokens must be >= min_tokens")
@@ -475,6 +478,7 @@ def segment_session(
                 block_hash=block_hash(segment.text),
                 in_code_fence=segment.in_code_fence,
                 correction_of=segment.correction_of,
+                file_path=file_path,
             )
         )
     return blocks
