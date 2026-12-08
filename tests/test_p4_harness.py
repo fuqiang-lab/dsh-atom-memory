@@ -95,16 +95,17 @@ def test_unrelated_queries_do_not_count_as_degraded(summary: dict) -> None:
     assert summary["retrieval"]["degradation_rate_unrelated"] == 0.0
 
 
-def test_every_query_that_names_a_subject_gets_a_view(summary: dict) -> None:
-    """The channel has to fire on the kind of query a caller writes, not on one tuned to it.
+def test_no_query_with_a_due_view_is_missed(summary: dict) -> None:
+    """The channel has to fire on the kind of query a caller writes, not one tuned to it.
 
-    It no longer claims *exactly* one view per query: matching is on the subject, and several
-    views in the synthetic corpus share one. What must hold is that a query naming a subject
-    a view covers is answered from that view rather than falling through.
+    Not "every query gets a view": a query for a subject no view covers is not a failure,
+    and with three view kinds the corpus has queries outside all of them. What must hold is
+    the degradation rate — of the queries a view *claimed*, none fell through.
     """
     retrieval = summary["retrieval"]
-    assert retrieval["views_due"] >= retrieval["queries"]
-    assert retrieval["view_hits"] == retrieval["queries"]
+    assert retrieval["views_due"] > 0
+    assert retrieval["degradation_rate_fresh"] == 0.0
+    assert retrieval["view_hits"] > 0
 
 
 def test_the_view_channel_reaches_the_answer(summary: dict) -> None:

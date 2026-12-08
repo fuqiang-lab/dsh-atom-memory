@@ -313,8 +313,13 @@ def test_restatements_are_one_observation(store: FactStore) -> None:
     assert detect_patterns(store, cluster_events(store)) == []
 
 
-def test_progress_facts_alone_produce_no_view(store: FactStore) -> None:
-    """A timeline is not an induction."""
+def test_progress_facts_produce_a_skeleton_that_expires_with_the_day(store: FactStore) -> None:
+    """§7: a progress view is a skeleton the live path recomputes, not a lesson.
+
+    It exists so the third declared kind is reachable — a state the schema declares and no
+    code can enter is a state that cannot be governed. Its refresh budget is zero days, so
+    it is a same-day cache rather than a claim about the project.
+    """
     for day in ("2026-12-08", "2026-12-09", "2026-12-10"):
         _add(
             store,
@@ -323,7 +328,14 @@ def test_progress_facts_alone_produce_no_view(store: FactStore) -> None:
             fact_type=FactType.PROGRESS,
             day=day,
         )
-    assert detect_patterns(store, cluster_events(store)) == []
+    patterns = detect_patterns(store, cluster_events(store))
+    assert [pattern.kind for pattern in patterns] == [ViewKind.PROGRESS]
+
+    views = consolidate(store)
+    assert views[0].kind is ViewKind.PROGRESS
+    assert views[0].is_single_case is False
+    # ``refresh budget 0`` means the cache does not outlive the day it was made.
+    assert views[0].coverage_end is not None
 
 
 def test_attribution_defaults_to_speculation(store: FactStore) -> None:

@@ -439,6 +439,7 @@ def build_fact(
     confidence: float = 0.5,
     extractor_version: str = "",
     entity_anchors: Sequence[str] = (),
+    related_projects: Sequence[str] = (),
     fact_id: str | None = None,
 ) -> Fact:
     """Assemble a fact with a fresh id.
@@ -462,6 +463,7 @@ def build_fact(
         confidence=confidence,
         extractor_version=extractor_version,
         entity_anchors=tuple(entity_anchors),
+        related_projects=tuple(related_projects),
     )
 
 

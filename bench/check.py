@@ -1,12 +1,14 @@
 """One entry point for every gate that is actually measured.
 
-There are five bench scripts and only four of them decide anything:
+There are six bench scripts and only five of them decide anything:
 
 ``bench/p1/audit.py``   edge quality — precision against the contradiction labels, no
                         direction errors, bounded fan-out, no dangling citations.
 ``bench/p2/run.py``     the project fence — zero leaks, and fencing as a pure filter.
 ``bench/p3/run.py``     source-change safety — five gates on an edited and repaired store.
 ``bench/p4/run.py``     reflection — evidence coverage, and the scheduler decision.
+``bench/p5/run.py``     the answer boundary — contradiction co-presentation, packing budgets,
+                        governance, and the CLI's exit codes.
 
 ``bench/p1/run.py`` is deliberately excluded. Its lift and noise figures are produced by
 a probe set built from the graph, so they test whether the graph helps by asking the
@@ -38,6 +40,7 @@ SETS = (
     ("p2-fence", ROOT / "bench" / "p2" / "run.py", "§12 P2: does the project fence hold?"),
     ("p3-source-change", ROOT / "bench" / "p3" / "run.py", "§12 P3: still trustworthy after an edit?"),
     ("p4-reflection", ROOT / "bench" / "p4" / "run.py", "§12 P4: what does reflection buy?"),
+    ("p5-operational", ROOT / "bench" / "p5" / "run.py", "the answer boundary: co-presentation, budgets, governance, CLI"),
 )
 
 

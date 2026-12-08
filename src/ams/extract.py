@@ -31,7 +31,7 @@ from ams.store import FactStore, WriteResult, build_fact
 
 logger = logging.getLogger(__name__)
 
-EXTRACT_PROMPT_VERSION = "extract_v1"
+EXTRACT_PROMPT_VERSION = "extract_v2"
 
 SYSTEM_PROMPT = """You extract atomic facts from one conversation block.
 
@@ -48,11 +48,14 @@ Rules:
 6. attributed_to: "user" when the user asserts it, "agent" when the assistant
    asserts or infers it, "system" for tooling output.
 7. output nothing for small talk, acknowledgements or restatements.
+8. related_projects: other projects this block mentions in passing. The fact still
+   belongs to the project being discussed; never restate it as a fact about them.
 
 Return JSON only:
 {"facts": [{"statement": str, "quote": str, "fact_type": str,
             "attributed_to": str, "subject": str, "predicate": str, "object": str,
-            "valid_from": str|null, "confidence": float}]}
+            "valid_from": str|null, "confidence": float,
+            "related_projects": [str]}]}
 
 fact_type is one of: progress, plan, blocker, decision, risk, cancelled, discussion."""
 
@@ -88,6 +91,10 @@ class Candidate:
     object: str = ""
     valid_from: str | None = None
     confidence: float = 0.5
+    # §5's cross-project case: a session about project A that mentions B. The fact belongs to
+    # A and the mention is recorded, never promoted into a second fact — the fence is part of
+    # identity (G6), so the same statement in two projects is two facts, not one.
+    related_projects: tuple[str, ...] = ()
 
 
 @dataclass
@@ -193,6 +200,11 @@ def _parse_candidates(payload: object) -> list[Candidate]:
                 object=str(item.get("object", "") or ""),
                 valid_from=item.get("valid_from") or None,
                 confidence=max(0.0, min(1.0, confidence_value)),
+                related_projects=tuple(
+                    str(name).strip()
+                    for name in (item.get("related_projects") or ())
+                    if str(name).strip()
+                ),
             )
         )
     return candidates
@@ -323,4 +335,7 @@ class Extractor:
             valid_from=candidate.valid_from,
             confidence=confidence,
             extractor_version=self.prompt_version,
+            related_projects=tuple(
+                name for name in candidate.related_projects if name != project_id
+            ),
         )

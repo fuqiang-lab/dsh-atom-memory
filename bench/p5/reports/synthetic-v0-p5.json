@@ -1,0 +1,99 @@
+{
+  "corpus": "synthetic-v0",
+  "facts": 624,
+  "consistency": {
+    "facts": 564,
+    "facts_active": 563,
+    "edges_active": 715,
+    "dangling": 0,
+    "dangling_edge_rate": 0.0,
+    "unreferenced": 0,
+    "unreferenced_edge_rate": 0.0,
+    "stale_pending": 0,
+    "orphan_active": 71,
+    "orphan_active_rate": 0.12611,
+    "dirty_facts": 0,
+    "dirty_subgraph": 0,
+    "tombstoned": 1,
+    "tombstone_density": 0.001773,
+    "evidence_mismatch_rate": null,
+    "provenance_coverage": null,
+    "breaches": [],
+    "repair_level": 0
+  },
+  "contradictions": {
+    "labelled_pairs": 30,
+    "recorded_pairs": 30,
+    "labelled_pairs_reach_the_store": 1.0,
+    "copresented": 30,
+    "copresented_rate": 1.0,
+    "missing_samples": []
+  },
+  "packing": {
+    "query": "插件 上线",
+    "hits": 25,
+    "items": 8,
+    "tokens": 116,
+    "facts": 8,
+    "uncited": 0,
+    "dropped_facts": 17,
+    "dropped_for": "tokens",
+    "states": [
+      "fact"
+    ]
+  },
+  "forgetting": {
+    "was_retrievable": true,
+    "gone_from_search": true,
+    "still_exists": true,
+    "evidence_kept": true,
+    "text_not_quotable": true,
+    "removal_visible": true,
+    "logged": true
+  },
+  "cli": {
+    "exit_codes": [
+      0,
+      1
+    ]
+  },
+  "gates": {
+    "every_recorded_contradiction_is_copresented": {
+      "value": 1.0,
+      "target": "== 1.0",
+      "pass": true
+    },
+    "packing_respects_both_budgets": {
+      "value": 116,
+      "target": "<= 400 tokens, <= 8 nodes",
+      "pass": true
+    },
+    "nothing_is_packed_without_a_citation": {
+      "value": 0,
+      "target": "== 0",
+      "pass": true
+    },
+    "forget_hides_the_text_and_keeps_the_existence": {
+      "value": {
+        "was_retrievable": true,
+        "gone_from_search": true,
+        "still_exists": true,
+        "evidence_kept": true,
+        "text_not_quotable": true,
+        "removal_visible": true,
+        "logged": true
+      },
+      "target": "all four properties",
+      "pass": true
+    },
+    "cli_exit_codes_are_trustworthy": {
+      "value": [
+        0,
+        1
+      ],
+      "target": "0 for a healthy read, 1 for a refused operation",
+      "pass": true
+    }
+  },
+  "all_gates_pass": true
+}

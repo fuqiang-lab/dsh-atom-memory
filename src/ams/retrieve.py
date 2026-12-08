@@ -32,7 +32,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Sequence
 
-from ams.models.fact import Fact
+from ams.models.fact import Fact, Visibility
 from ams.store import FactStore
 from ams.text import query_tokens, to_fts_query
 from ams.views import ViewKind, check, rebuild
@@ -69,6 +69,16 @@ VECTOR_SIMILARITY_FLOOR = 0.2
 # contradiction is surfaced with the retrieved fact as a co-presented alternative, not
 # smuggled in as supporting context.
 EXPANDABLE_EDGES = ("refines", "supports", "depends_on", "before", "same_entity")
+# ``maps_to`` is the only cross-project edge type (§8). It stays out of the default set and
+# is admitted only through ``search(cross_project=True)``, which is what "explicitly
+# authorised" has to mean if the default is going to hold.
+CROSS_PROJECT_EDGES = ("maps_to",)
+# How many unresolved disagreements to surface with an answer. Small on purpose: this is a
+# notice attached to the result, not a second ranked list.
+CONTRADICTION_NOTICES = 8
+# §6's node budget for expansion. Truncation is the specified behaviour when the budget
+# runs out; a timeout would leave the caller unable to tell "nothing more" from "gave up".
+NODE_BUDGET = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +104,33 @@ class Hit:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Contradiction:
+    """Two facts that disagree, presented together and never arbitrated.
+
+    Invariant 5 has two halves and only the first was implemented: a contradiction is
+    recorded as an edge and never resolved. The second half is that it is *surfaced* — a
+    reader who retrieves one side must be able to see the other, or the system silently
+    picks a winner by returning whichever fact ranked higher.
+
+    Deliberately not scored, ranked or resolved: there is no ``preferred`` field, because
+    the moment this type can express a winner, some caller will use it.
+    """
+
+    fact_id: str
+    other_id: str
+    statement: str
+    other_statement: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "fact_id": self.fact_id,
+            "other_id": self.other_id,
+            "statement": self.statement,
+            "other_statement": self.other_statement,
+        }
+
+
 @dataclass(slots=True)
 class RetrievalResult:
     query: str
@@ -114,6 +151,9 @@ class RetrievalResult:
     view_states: tuple[str, ...] = ()
     view_facts: tuple[str, ...] = ()
     view_rebuilt: bool = False
+
+    #: Unresolved disagreements touching the returned facts (invariant 5, second half).
+    contradictions: tuple[Contradiction, ...] = ()
 
     @property
     def view_hit(self) -> bool:
@@ -157,6 +197,7 @@ class Retriever:
         include_superseded: bool = False,
         use_views: bool = True,
         rebuild_views: bool = False,
+        cross_project: bool = False,
     ) -> RetrievalResult:
         """Run the pipeline.
 
@@ -210,7 +251,7 @@ class Retriever:
         expanded: dict[str, Hit] = {}
         if depth > 0 and fused:
             expanded = self._expand(fused, limit=expand or 5, project_id=project_id,
-                                    now=now, blocked=set(fused))
+                                    now=now, blocked=set(fused), cross_project=cross_project)
 
         # Expand first, prune once. Pruning the flat candidates to ``limit`` before
         # merging expansion truncates the direct hits to exactly the result size, so an
@@ -229,6 +270,7 @@ class Retriever:
         if self.indexer is None or self.indexer.embedder is None:
             degraded = ("vector",)
         tombstones = self._tombstone_notices(fused, project_id=project_id, limit=5)
+        contradictions = self._contradictions(ordered, limit=CONTRADICTION_NOTICES)
         elapsed = (time.perf_counter() - started) * 1000.0
         return RetrievalResult(
             query=query,
@@ -237,6 +279,7 @@ class Retriever:
             path_sizes=path_sizes,
             degraded=degraded,
             tombstones=tombstones,
+            contradictions=contradictions,
             view_id=views.served.view_id if views.served else None,
             view_kind=str(views.served.kind) if views.served else None,
             views_due=views.due,
@@ -244,6 +287,63 @@ class Retriever:
             view_facts=tuple(views.fact_ids),
             view_rebuilt=views.rebuilt,
         )
+
+    # ---------------------------------------------------------- contradictions
+
+    def _contradictions(
+        self, hits: Sequence[Hit], *, limit: int
+    ) -> tuple[Contradiction, ...]:
+        """Unresolved disagreements touching the answer, in a stable order.
+
+        Read *after* pruning, so the notice is about facts the caller is actually getting
+        rather than about candidates that did not survive the cut. The other side of a
+        disagreement is included even when it is not itself retrievable by this query: a
+        fact that disagrees with the answer is exactly the fact the reader needs to see,
+        and ranking has no way to know that.
+
+        Nothing here sorts by relevance or picks a side. ``contradicts`` edges carry a NULL
+        ``resolution`` by construction (see ``FactStore._record_contradictions``), so the
+        only honest presentation is both statements, side by side.
+        """
+        if not hits:
+            return ()
+        notices: list[Contradiction] = []
+        seen: set[str] = set()
+        for hit in hits:
+            if hit.fact is None:
+                continue
+            for other_id in self._contradicting(hit.fact_id):
+                if other_id in seen:
+                    continue
+                other = self.store.get(other_id)
+                if other is None or other.visibility is Visibility.TOMBSTONED:
+                    # A deleted counterpart is reported as a tombstone notice, not as a
+                    # statement: showing its text would undo the deletion.
+                    continue
+                seen.add(other_id)
+                notices.append(
+                    Contradiction(
+                        fact_id=hit.fact_id,
+                        other_id=other_id,
+                        statement=hit.fact.statement,
+                        other_statement=other.statement,
+                    )
+                )
+                if len(notices) >= limit:
+                    return tuple(notices)
+        return tuple(notices)
+
+    def _contradicting(self, fact_id: str) -> list[str]:
+        """Both directions: a contradiction has no orientation."""
+        rows = self.store.db.connection.execute(
+            "SELECT src_fact, dst_fact FROM edges WHERE etype = 'contradicts'"
+            " AND state = 'active' AND (src_fact = ? OR dst_fact = ?)"
+            " ORDER BY src_fact, dst_fact",
+            (fact_id, fact_id),
+        ).fetchall()
+        return [
+            row["dst_fact"] if row["src_fact"] == fact_id else row["src_fact"] for row in rows
+        ]
 
     # ------------------------------------------------------------------ views
 
@@ -419,6 +519,8 @@ artefact that would otherwise be returned simply for existing.
         project_id: str | None,
         now: str,
         blocked: set[str],
+        cross_project: bool = False,
+        node_budget: int = NODE_BUDGET,
     ) -> dict[str, Hit]:
         """One hop along whitelisted edges from the top seeds.
 
@@ -434,8 +536,13 @@ artefact that would otherwise be returned simply for existing.
         seed_ids = list(seeds)[:limit]
         if not seed_ids:
             return {}
+        # §8: ``maps_to`` is the one cross-project edge type and it is walked only when the
+        # caller authorises it. The fence below still applies unless the caller also asked
+        # for no fence, so authorising cross-project *edges* is not the same as authorising
+        # cross-project *results* — two separate decisions, and both have to be made.
+        edge_types = EXPANDABLE_EDGES + (CROSS_PROJECT_EDGES if cross_project else ())
         placeholders = ",".join("?" for _ in seed_ids)
-        types = ",".join("?" for _ in EXPANDABLE_EDGES)
+        types = ",".join("?" for _ in edge_types)
         # The fence is checked on the *neighbour* fact's project, not on the edge's. An
         # edge records the project it was created in, which is the source's; a
         # cross-project edge therefore passes an edge-level filter and leaks the
@@ -454,7 +561,7 @@ artefact that would otherwise be returned simply for existing.
             f" WHERE e.src_fact IN ({placeholders}) AND e.etype IN ({types})"
             " AND e.state = 'active'"
         )
-        params: list[object] = [*seed_ids, *EXPANDABLE_EDGES]
+        params: list[object] = [*seed_ids, *edge_types]
         rows = self.db.connection.execute(sql, params).fetchall()
 
         # Reverse direction: edges whose *destination* is a seed.
@@ -510,6 +617,8 @@ artefact that would otherwise be returned simply for existing.
                 paths=tuple(f"edge:{etype}" for etype in types),
                 expanded_from=hit.expanded_from,
             )
+            if len(found) >= node_budget:
+                break
         return found
 
     @staticmethod

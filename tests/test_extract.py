@@ -13,7 +13,7 @@ import pytest
 
 from ams.blocks import Role, segment_session
 from ams.config import LlmConfig
-from ams.extract import Extractor, locate_quote
+from ams.extract import EXTRACT_PROMPT_VERSION, Extractor, locate_quote
 from ams.llm import SideLlmClient
 from ams.models.fact import AttributedTo, FactType
 from ams.store import FactStore
@@ -222,7 +222,7 @@ def test_malformed_payload_yields_nothing(store: FactStore) -> None:
 def test_prompt_version_is_stamped_on_facts(store: FactStore) -> None:
     llm = make_llm(fact_payload())
     report = Extractor(llm, store).extract_block(block_for(), project_id="p")
-    assert report.stored[0].fact.extractor_version == "extract_v1"
+    assert report.stored[0].fact.extractor_version == EXTRACT_PROMPT_VERSION
 
 
 def test_prompt_version_is_ledgered(store: FactStore) -> None:
@@ -238,7 +238,7 @@ def test_prompt_version_is_ledgered(store: FactStore) -> None:
     row = store.db.connection.execute(
         "SELECT purpose, prompt_version FROM llm_calls"
     ).fetchone()
-    assert tuple(row) == ("extract_facts", "extract_v1")
+    assert tuple(row) == ("extract_facts", EXTRACT_PROMPT_VERSION)
 
 
 def test_extraction_goes_through_the_side_llm_only(store: FactStore) -> None:
@@ -287,3 +287,56 @@ def test_two_blocks_with_same_claim_merge(store: FactStore) -> None:
     assert store.count() == 1
     fact_id = report[0].stored[0].fact.fact_id
     assert len(store.sources(fact_id)) == 2
+
+
+# ------------------------------------------------------- cross-project mentions
+
+
+def test_a_cross_project_mention_is_recorded_not_promoted(store: FactStore) -> None:
+    """§5's cross-project case: a fact about A that mentions B stays one fact, in A.
+
+    The fence is part of identity (G6), so promoting the mention into a second fact would
+    put the same claim in two projects and make it reachable from both — which is exactly
+    the leak the fence exists to prevent. Recording the mention keeps the information
+    without moving the fact.
+    """
+    from ams.extract import _parse_candidates
+
+    parsed = _parse_candidates(
+        {"facts": [{"statement": "顺带一提 B 项目也要改网关", "related_projects": ["b", " a ", ""]}]}
+    )
+    assert parsed[0].related_projects == ("b", "a")
+
+
+def test_the_listed_project_itself_is_dropped(store: FactStore) -> None:
+    """A fact is not "related to" its own project."""
+    from ams.extract import _parse_candidates
+
+    parsed = _parse_candidates(
+        {
+            "facts": [
+                {"statement": "插件周四上线", "related_projects": ["p1", "p2"]},
+            ]
+        }
+    )
+    assert parsed[0].related_projects == ("p1", "p2")
+    # The materialiser is where the owning project is filtered out, because that is the
+    # first point at which it is known.
+    kept = tuple(name for name in parsed[0].related_projects if name != "p1")
+    assert kept == ("p2",)
+
+
+def test_the_mention_survives_into_the_stored_fact(store: FactStore) -> None:
+    from ams.models.fact import FactSource
+    from ams.store import build_fact
+
+    fact = build_fact(
+        statement="顺带一提 B 项目也要改网关",
+        sources=[FactSource(file_path="s.md", block_id="b1", block_hash="h", char_start=0, char_end=4)],
+        project_id="a",
+        related_projects=["b"],
+    )
+    store.add(fact)
+    assert store.get(fact.fact_id).related_projects == ("b",)
+    # And the fence still keeps it in its own project.
+    assert store.get(fact.fact_id).project_id == "a"

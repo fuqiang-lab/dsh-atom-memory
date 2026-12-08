@@ -87,6 +87,9 @@ ATTRIBUTION_CEILING: dict[Attribution, ViewStatus] = {
 DISTRESS_TYPES = frozenset({FactType.RISK, FactType.BLOCKER, FactType.CANCELLED})
 # Fact types that describe a way of doing things.
 PLAYBOOK_TYPES = frozenset({FactType.DECISION, FactType.PLAN})
+# Fact types that are only ever a status update. A slot made entirely of these is a
+# timeline, and its view is a skeleton the live path recomputes (§7), not a lesson.
+PROGRESS_TYPES = frozenset({FactType.PROGRESS, FactType.DISCUSSION})
 # Edges that assert an ordering or a cause, as opposed to observing one.
 ASSERTED_EDGES = ("depends_on", "supersedes")
 
@@ -200,15 +203,25 @@ def _distinct_observations(facts: Sequence[Fact]) -> list[Fact]:
 def _kind_for(facts: Sequence[Fact]) -> ViewKind | None:
     """Which kind of view a recurring slot deserves, if any.
 
-    Distress recurring on one slot is a lesson; decisions recurring on one slot are a
-    playbook. Anything else — ordinary progress — is a timeline, and inventing a view for
-    it would fill L4 with restatements of L1.
+    Distress recurring on one slot is a lesson; decisions recurring on it are a playbook;
+    plain progress recurring on it is a timeline *skeleton*.
+
+    The third case is easy to get wrong in both directions. Excluding it leaves
+    ``ViewKind.PROGRESS`` declared in the schema, registered in the inducers and given a
+    refresh budget, with no way to ever produce one — a state the system can represent and
+    never enter. Including it unconditionally floods L4 with restatements of L1. The line
+    taken here is §7's own: a progress view stores only a skeleton and the live path
+    recomputes the state, so its refresh budget is zero days. It is a same-day cache of a
+    derivation, not a claim about the project, which is exactly what makes it safe to
+    produce for any slot that recurs.
     """
     types = {fact.fact_type for fact in facts}
     if types & DISTRESS_TYPES:
         return ViewKind.LESSON
     if types & PLAYBOOK_TYPES:
         return ViewKind.PLAYBOOK
+    if types <= set(PROGRESS_TYPES):
+        return ViewKind.PROGRESS
     return None
 
 
