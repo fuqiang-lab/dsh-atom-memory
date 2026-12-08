@@ -37,7 +37,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 
-from ams.edges import dangling_edges, unreferenced_edges
+from ams.edges import dangling_edges, stale_edges, unreferenced_edges
 from ams.provenance import BlockState, provenance_metrics
 from ams.store import FactStore
 
@@ -74,6 +74,7 @@ class ConsistencyReport:
     edges_active: int = 0
     dangling: int = 0
     unreferenced: int = 0
+    stale_pending: int = 0
     orphan_active: int = 0
     dirty_facts: int = 0
     dirty_subgraph: int = 0
@@ -116,6 +117,11 @@ class ConsistencyReport:
         failures: list[str] = []
         if self.dangling_edge_rate > DANGLING_GATE:
             failures.append("dangling_edges")
+        if self.stale_pending > 0:
+            # An edge still claims to be live while an endpoint is not. §9 makes that a
+            # ``stale`` note rather than a deletion, so this is the cheapest possible fix
+            # and it is the one that keeps expansion from offering a fact it may not use.
+            failures.append("stale_edges")
         if self.unreferenced > 0:
             # A write-path defect, not a source-change one: nothing is dangling, an edge
             # was simply written without a citation. Only regenerating the layer fixes it.
@@ -150,6 +156,7 @@ class ConsistencyReport:
             "dangling_edge_rate": round(self.dangling_edge_rate, 6),
             "unreferenced": self.unreferenced,
             "unreferenced_edge_rate": round(self.unreferenced_edge_rate, 6),
+            "stale_pending": self.stale_pending,
             "orphan_active": self.orphan_active,
             "orphan_active_rate": round(self.orphan_active_rate, 6),
             "dirty_facts": self.dirty_facts,
@@ -210,6 +217,7 @@ def audit(
         edges_active=edges_active,
         dangling=len(dangling_edges(store)),
         unreferenced=len(unreferenced_edges(store)),
+        stale_pending=len(stale_edges(store)),
         orphan_active=_orphan_active(store),
         dirty_facts=dirty_facts,
         dirty_subgraph=_dirty_subgraph(store),

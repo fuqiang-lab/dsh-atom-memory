@@ -190,6 +190,23 @@ def test_unreferenced_edge_escalates_to_rebuild(store: FactStore) -> None:
     assert report.escalate() is RepairLevel.REBUILD
 
 
+def test_stale_pending_is_the_cheapest_breach(store: FactStore) -> None:
+    """An edge that says "live" about a dead endpoint is a level-1 problem, not a rebuild."""
+    ids = _graph(store)
+    EdgeGenerator(store).generate()
+    assert audit(store).stale_pending == 0
+
+    fact = store.get(ids[0])
+    store.db.connection.execute(
+        "UPDATE facts SET validity = ? WHERE id = ?", (str(invalidate(fact).validity), ids[0])
+    ).connection.commit()
+
+    report = audit(store)
+    assert report.stale_pending >= 1
+    assert "stale_edges" in report.breaches()
+    assert report.escalate() is RepairLevel.RELINK
+
+
 # -------------------------------------------------------------------- orphans
 
 

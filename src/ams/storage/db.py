@@ -37,6 +37,13 @@ class Database:
     def __init__(self, connection: sqlite3.Connection, path: Path) -> None:
         self.connection = connection
         self.path = path
+        # Nesting depth of Database.transaction(), so an inner unit of work becomes a
+        # savepoint instead of a second BEGIN. Level-3 repair runs the edge generator
+        # inside one transaction precisely so readers keep seeing the old graph until
+        # the swap commits (design §9 "新图原子切换"); without this the generator's own
+        # record_edge calls would fail with "cannot start a transaction within a
+        # transaction" and the switch would stop being atomic.
+        self._depth = 0
 
     @classmethod
     def open(cls, path: str | Path) -> Database:
@@ -104,13 +111,34 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """All-or-nothing unit of work.
+        """All-or-nothing unit of work, nestable.
 
         A change set touching facts, provenance and edges must land atomically: a
         half-applied correction would leave an invalidated fact with no replacement,
         which is exactly the dangling state the design forbids.
+
+        Nesting uses a savepoint rather than a second ``BEGIN``. Callers are allowed to
+        compose atomic operations — a full repair needs one transaction around a
+        generator that writes each edge in its own — and SQLite has no nested BEGIN.
         """
+        if self._depth:
+            name = f"ams_sp_{self._depth}"
+            self.connection.execute(f"SAVEPOINT {name}")
+            self._depth += 1
+            try:
+                yield self.connection
+            except BaseException:
+                self.connection.execute(f"ROLLBACK TO {name}")
+                self.connection.execute(f"RELEASE {name}")
+                raise
+            else:
+                self.connection.execute(f"RELEASE {name}")
+            finally:
+                self._depth -= 1
+            return
+
         self.connection.execute("BEGIN IMMEDIATE")
+        self._depth = 1
         try:
             yield self.connection
         except BaseException:
@@ -118,6 +146,8 @@ class Database:
             raise
         else:
             self.connection.execute("COMMIT")
+        finally:
+            self._depth = 0
 
     # ----------------------------------------------------------------- utils
 
