@@ -49,6 +49,8 @@ def oracle_extract(session: RenderedSession, store: FactStore) -> list[dict[str,
     (anchoring, dedup, contradiction, state) from model quality. If this arm shows a
     defect, the defect is in our code, not in a prompt.
     """
+    from ams.models.fact import FactSource
+
     outcomes: list[dict[str, object]] = []
     text = session.text
     blocks = segment_session(text, session.session_id, file_path=session.source_path)
@@ -65,14 +67,13 @@ def oracle_extract(session: RenderedSession, store: FactStore) -> list[dict[str,
         predicate = fact.predicate_template.format(
             day=fact.day, o=fact.object, n=fact.object
         )
-        obj = fact.object
         attributed = AttributedTo.AGENT if fact.attributed_to == "agent" else AttributedTo.USER
         fact_type = FactType(fact.fact_type) if fact.fact_type else FactType.DISCUSSION
 
         record = build_fact(
             statement=text[start:end].rstrip("。"),
             sources=[
-                __import__("ams.models.fact", fromlist=["FactSource"]).FactSource(
+                FactSource(
                     file_path=session.source_path,
                     block_id=block_id,
                     block_hash=block.block_hash,
@@ -85,8 +86,8 @@ def oracle_extract(session: RenderedSession, store: FactStore) -> list[dict[str,
             attributed_to=attributed,
             subject=fact.subject,
             predicate=predicate,
-            object_=obj,
-            valid_from="2026-12-08T00:00:00Z",
+            object_=fact.object,
+            valid_from=fact.valid_from or None,
             confidence=0.9,
         )
         result = store.add(record)
@@ -193,6 +194,36 @@ def _verify_anchor_precision(sessions, store, db) -> tuple[int, int]:
     return exact, missed
 
 
+def _per_block_transport(answers_by_block: dict[str, list[dict[str, object]]], session):
+    """A transport that answers with the facts belonging to the block it was asked about.
+
+    The block id is recovered from the request payload, so the stand-in model sees
+    exactly the input a real model would and answers only about it.
+    """
+
+    def transport(endpoint: str, body: dict, headers: dict) -> dict:
+        user_content = ""
+        for message in body.get("messages", []):
+            if message.get("role") == "user":
+                user_content = message.get("content", "")
+        block_id = ""
+        try:
+            payload = json.loads(user_content)
+            block_id = str(payload.get("block_id", ""))
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        answers = answers_by_block.get(block_id, [])
+        return {
+            "model": "oracle-standin",
+            "choices": [
+                {"message": {"content": json.dumps({"facts": answers}, ensure_ascii=False)}}
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+        }
+
+    return transport
+
+
 def run_model_arm(
     sessions: list[RenderedSession], *, limit: int | None = None
 ) -> tuple[ScoreReport, list[str]]:
@@ -212,7 +243,11 @@ def run_model_arm(
     for session in taken:
         blocks = segment_session(session.text, session.session_id, file_path=session.source_path)
         by_id = {b.block_id: b for b in blocks}
-        answers = []
+
+        # The stand-in model answers per block, with the answers whose anchor actually
+        # lives in that block. Feeding the whole session's answers to every block would
+        # make the quote unlocatable in all but one block and measure nothing but that.
+        answers_by_block: dict[str, list[dict[str, object]]] = {b.block_id: [] for b in blocks}
         for fact in session.facts:
             if fact.kind is Kind.ACK:
                 continue
@@ -220,8 +255,7 @@ def run_model_arm(
             if anchor is None:
                 continue
             block_id, start, end = anchor
-            block = by_id[block_id]
-            answers.append(
+            answers_by_block[block_id].append(
                 {
                     "statement": session.text[start:end].rstrip("。"),
                     "quote": session.text[start:end],
@@ -232,22 +266,14 @@ def run_model_arm(
                         day=fact.day, o=fact.object, n=fact.object
                     ),
                     "object": fact.object,
+                    "valid_from": fact.valid_from or None,
                     "confidence": 0.9,
                 }
             )
 
-        def transport(endpoint, body, headers, _answers=answers):
-            return {
-                "model": "oracle-standin",
-                "choices": [
-                    {"message": {"content": json.dumps({"facts": _answers}, ensure_ascii=False)}}
-                ],
-                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
-            }
-
         llm = SideLlmClient(
             LlmConfig(side_llm_endpoint="http://side:1/v1", side_llm_model="oracle-standin"),
-            transport=transport,
+            transport=_per_block_transport(answers_by_block, session),
         )
         extractor = Extractor(llm, store)
         for block in blocks:

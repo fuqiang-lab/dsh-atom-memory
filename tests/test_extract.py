@@ -153,15 +153,42 @@ def test_hypothetical_cannot_be_typed_as_plan(store: FactStore) -> None:
     assert store.count() == 0
 
 
-def test_hypothetical_as_discussion_is_capped(store: FactStore) -> None:
+def test_counterfactual_as_discussion_is_capped(store: FactStore) -> None:
     llm = make_llm(
         fact_payload(
-            statement="可能改成 SQLite", quote="插件计划周四上线", fact_type="discussion", confidence=0.9
+            statement="如果改成 SQLite 就可能周四上线",
+            quote="插件计划周四上线",
+            fact_type="discussion",
+            confidence=0.9,
         )
     )
     report = Extractor(llm, store).extract_block(block_for(), project_id="p")
     assert report.stored_count == 1
     assert report.stored[0].fact.confidence <= 0.35
+
+
+def test_hedged_risk_is_not_treated_as_counterfactual(store: FactStore) -> None:
+    """'可能受 X 影响' is an ordinary risk claim, not a conditional.
+
+    Regression: the counterfactual pattern used to include the bare hedge 可能, which
+    rejected real risk facts and made a whole class of assertions disappear.
+    """
+    llm = make_llm(
+        fact_payload(statement="调度器可能受gRPC影响", quote="插件计划周四上线", fact_type="risk")
+    )
+    report = Extractor(llm, store).extract_block(block_for(), project_id="p")
+    assert report.stored_count == 1
+    assert report.rejected.get("hypothetical_promoted") is None
+
+
+def test_hedged_plan_is_kept_but_low_confidence(store: FactStore) -> None:
+    """A plan nobody committed to must not be presented as a committed one."""
+    llm = make_llm(
+        fact_payload(statement="插件可能周四上线", quote="插件计划周四上线", fact_type="plan", confidence=0.9)
+    )
+    report = Extractor(llm, store).extract_block(block_for(), project_id="p")
+    assert report.stored_count == 1
+    assert report.stored[0].fact.confidence <= 0.5
 
 
 def test_unknown_fact_type_falls_back_to_discussion(store: FactStore) -> None:

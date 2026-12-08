@@ -213,13 +213,31 @@ def _split_paragraphs(text: str, base: int) -> list[tuple[int, int, str, bool]]:
     return segments
 
 
-def _merge_small(segments: list[_Segment], max_tokens: int) -> list[_Segment]:
-    """Merge undersized neighbours, but only within the same round and role."""
+def _merge_small(segments: list[_Segment], max_tokens: int, text: str) -> list[_Segment]:
+    """Merge undersized neighbours, but only within the same round and role.
+
+    The merged text is taken from the source slice ``text[start:end]`` rather than by
+    concatenating the two chunks. Concatenation drops the blank line that separated
+    them, so the merged block's text would be shorter than its own character range and
+    every citation inside it would drift.
+    """
     if not segments:
         return []
 
     merged: list[_Segment] = []
     pending: _Segment | None = None
+
+    def stitch(left: _Segment, right: _Segment) -> _Segment:
+        return _Segment(
+            round_index=left.round_index,
+            role=left.role,
+            char_start=left.char_start,
+            char_end=right.char_end,
+            text=text[left.char_start : right.char_end],
+            in_code_fence=left.in_code_fence,
+            correction_of=left.correction_of,
+            tokens=estimate_tokens(text[left.char_start : right.char_end]),
+        )
 
     for segment in segments:
         if pending is None:
@@ -231,20 +249,11 @@ def _merge_small(segments: list[_Segment], max_tokens: int) -> list[_Segment]:
             and pending.correction_of == segment.correction_of
             and pending.in_code_fence == segment.in_code_fence
         )
-        combined = pending.tokens + segment.tokens
+        combined = estimate_tokens(text[pending.char_start : segment.char_end])
         if same_scope and combined <= max_tokens and (
             pending.tokens < MIN_TOKENS or segment.tokens < MIN_TOKENS
         ):
-            pending = _Segment(
-                round_index=pending.round_index,
-                role=pending.role,
-                char_start=pending.char_start,
-                char_end=segment.char_end,
-                text=pending.text + segment.text,
-                in_code_fence=pending.in_code_fence,
-                correction_of=pending.correction_of,
-                tokens=combined,
-            )
+            pending = stitch(pending, segment)
             continue
         merged.append(pending)
         pending = segment
@@ -457,7 +466,7 @@ def segment_session(
     expanded: list[_Segment] = []
     for segment in raw:
         expanded.extend(_hard_split(segment, max_tokens))
-    merged = _merge_small(expanded, max_tokens)
+    merged = _merge_small(expanded, max_tokens, text)
 
     blocks: list[Block] = []
     per_round: dict[int, int] = {}

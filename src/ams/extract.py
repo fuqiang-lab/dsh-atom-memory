@@ -62,7 +62,17 @@ _ACKNOWLEDGEMENTS = frozenset(
         "谢谢", "thanks", "了解", "收到", "明白",
     }
 )
-_HYPOTHETICAL = re.compile(r"(如果|假如|假设|要是|可能|也许|或许|maybe|might|if\s)", re.IGNORECASE)
+_HYPOTHETICAL = re.compile(
+    # A counterfactual marker: the claim is conditional on something that may not hold.
+    # Bare hedges are deliberately excluded -- "可能受 X 影响" is an ordinary risk fact,
+    # and rejecting it loses real assertions while catching nothing.
+    r"(如果|假如|假设|要是|倘若|万一"
+    r"|if\s+(?:we|you|it|they|I)\b"
+    r"|would\s+(?:be|have)\b"
+    r"|might\s+(?:be|have)\b)",
+    re.IGNORECASE,
+)
+_HEDGE = re.compile(r"(可能|也许|或许|大概|maybe|might|probably|could)", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,13 +279,20 @@ class Extractor:
             return None
 
         if _HYPOTHETICAL.search(candidate.statement):
-            # A hypothetical may still be recorded, but only as low-confidence
+            # A counterfactual may still be recorded, but only as low-confidence
             # discussion: promoting it to plan or progress would let a rejected idea
             # drive the timeline.
             if fact_type is not FactType.DISCUSSION:
                 report.reject("hypothetical_promoted")
                 return None
             confidence = min(confidence, 0.35)
+        elif _HEDGE.search(candidate.statement) and fact_type in {
+            FactType.PLAN,
+            FactType.PROGRESS,
+        }:
+            # A hedge on a dated claim ("可能周四上线") is not a counterfactual, so it is
+            # kept -- but a plan nobody committed to must not be presented as one.
+            confidence = min(confidence, 0.5)
 
         located = locate_quote(block, candidate.quote)
         if located is None:

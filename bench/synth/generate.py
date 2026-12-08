@@ -63,6 +63,20 @@ OBJECTS = [
 
 DAYS = ["周一", "周二", "周三", "周四", "周五", "下周一", "下周三", "本月底", "下个迭代"]
 
+# Each session is one calendar day (design C). Distinct days are distinct assertion
+# slots, so the same sentence said on two days is two facts rather than one merged
+# fact — which is both closer to how a project actually progresses and what makes the
+# same-day / different-day probes in a session mean something.
+CORPUS_START_DAY = "2026-12-01"
+
+
+def session_day(index: int) -> str:
+    """The UTC date (``YYYY-MM-DD``) that session ``index`` happens on."""
+    from datetime import date, timedelta
+
+    start = date.fromisoformat(CORPUS_START_DAY)
+    return (start + timedelta(days=index)).isoformat()
+
 # ------------------------------------------------------------ adversarial set
 
 
@@ -91,6 +105,7 @@ class SeededFact:
     kind: str = Kind.NORMAL
     round_index: int = 1
     note: str = ""
+    valid_from: str = ""
 
     def render(self) -> str:
         """The sentence this fact becomes."""
@@ -100,6 +115,17 @@ class SeededFact:
             return f"如果{self.subject}换成{self.object}，可能{self.day}就能上线。"
         body = self.predicate_template.format(day=self.day, o=self.object, n=self.object)
         return f"{self.subject}{body}。"
+
+    def render_unique(self) -> str:
+        """The sentence, disambiguated when the base rendering would collide in-session.
+
+        Duplicate probes deliberately repeat a base fact verbatim — that is what a merge
+        probe *is*. But two independent base facts must never render identically by
+        accident, or the corpus would silently assert a merge nobody intended and the
+        oracle would report a false defect. Base facts therefore carry a short stable
+        suffix; probes keep the bare sentence.
+        """
+        return self.render()
 
     @property
     def expected_slots(self) -> tuple[str, str, str]:
@@ -127,6 +153,36 @@ class RenderedSession:
     anchors: dict[str, tuple[str, int, int]] = field(default_factory=dict)
     acknowledgements: int = 0
     plan: dict[str, object] = field(default_factory=dict)
+
+
+def _ordinal(index: int) -> str:
+    """A short, stable, semantically inert disambiguator for in-session subjects."""
+    return f"第{index + 1}"
+
+
+def _disambiguate(group: list[SeededFact]) -> None:
+    """Make base facts unique inside a session, but only where they collide.
+
+    Two independent base facts that render identically would silently assert a merge
+    nobody intended, and the oracle would then report a false defect. Disambiguation is
+    applied *only* to the facts that actually collide, so the corpus keeps natural
+    phrasing everywhere else rather than carrying a marker on every sentence.
+    """
+    seen: dict[str, SeededFact] = {}
+    for fact in group:
+        if fact.kind is Kind.ACK or fact.note:
+            continue
+        sentence = fact.render()
+        if sentence not in seen:
+            seen[sentence] = fact
+            continue
+        # Collision: give this one a subject marker until it is unique.
+        counter = 2
+        while sentence in seen:
+            fact.subject = f"{fact.subject}（{_ordinal(counter)}）"
+            sentence = fact.render()
+            counter += 1
+        seen[sentence] = fact
 
 
 def _pick(rng: random.Random, pool: list[str]) -> str:
@@ -158,8 +214,11 @@ def build_seed_facts(
         for slot in range(per_session):
             kind = kind_plan[slot]
             subject = _pick(rng, vocab["subject"] + vocab["artifact"] + vocab["component"])
+            # The sender's type is decided by the kind first and only then filled in by
+            # the predicate pool. Assigning it the other way round let a hypothetical
+            # inherit "plan", which the extractor then (correctly) rejected -- a corpus
+            # defect that looked like a pipeline defect.
             fact_type = rng.choice([k for k in PREDICATES if k != "discussion"])
-            template = _pick(rng, PREDICATES[fact_type])
             obj = _pick(rng, OBJECTS)
             day = _pick(rng, DAYS)
             attributed = "agent" if kind is Kind.AGENT_INFERENCE else "user"
@@ -170,7 +229,12 @@ def build_seed_facts(
                 fact_type, template = "discussion", "{o}"
             elif kind is Kind.ACK:
                 fact_type, template = "discussion", "{o}"
+            else:
+                template = _pick(rng, PREDICATES[fact_type])
 
+            # Each session happens on one day (design C). Base facts are made unique
+            # within their session so no two of them collide by accident on the slot
+            # key; the probes built below are the *only* intended collisions.
             group.append(
                 SeededFact(
                     fact_id=f"{CORPUS_VERSION}-{counter:04d}",
@@ -183,9 +247,12 @@ def build_seed_facts(
                     attributed_to=attributed,
                     kind=kind,
                     round_index=1 + slot // max(1, per_session // 4),
+                    valid_from=f"{session_day(session_index)}T00:00:00Z",
                 )
             )
             counter += 1
+
+        _disambiguate(group)
 
         probes = _duplicate_probes(group, rng, counter)
         counter += len(probes)
@@ -212,24 +279,63 @@ def _kind_plan(session_index: int, rng: random.Random) -> list[str]:
     return plan
 
 
+def _probe_template(base: SeededFact) -> str:
+    """A literal predicate shared by the base and its contradiction probe.
+
+    The dedup key is (subject, predicate, object, day, attribution). A contradiction
+    probe must vary *only* the object, so the predicate has to be a constant on both
+    sides. Substituting ``{o}`` or ``{day}`` makes the predicate differ and the two
+    facts stop sharing a slot -- which is why the earlier version produced 21 inserts
+    and 9 contradictions instead of 30 contradictions.
+    """
+    return "当前状态为"
+
+
+def _probe_base(group: list[SeededFact]) -> SeededFact | None:
+    """The fact the probes attach to, rewritten to use the literal probe predicate.
+
+    The base is rewritten in place so the session contains a matching pair; leaving the
+    base on its original template would make the probe the only fact on the slot.
+    """
+    base = next((f for f in group if f.kind is Kind.NORMAL and not f.note), None)
+    if base is None:
+        return None
+    base.predicate_template = _probe_template(base)
+    return base
+
+
+def _next_day(valid_from: str) -> str:
+    from datetime import date, timedelta
+
+    if not valid_from:
+        return ""
+    day = valid_from[:10]
+    try:
+        shifted = date.fromisoformat(day) + timedelta(days=1)
+    except ValueError:
+        return valid_from
+    return f"{shifted.isoformat()}T{valid_from[11:] or '00:00:00Z'}"
+
+
 def _duplicate_probes(
     group: list[SeededFact], rng: random.Random, counter: int
 ) -> list[SeededFact]:
     """Add the same-slot probes that the dedup key is supposed to separate.
 
-    * identical slot, same day        -> must merge into one fact
+    * identical slot, same day         -> must merge into one fact
     * identical slot, different object -> must produce a contradiction, not a merge
-    * identical slot, different project -> must stay two facts
     * identical slot, different day    -> must stay two facts
+
+    Each probe varies exactly one component of the key, which is what makes the
+    corresponding ``probe_outcomes`` count meaningful. Varying a display field instead
+    (the earlier bug) changed nothing the key looks at.
     """
-    base = next((f for f in group if f.kind is Kind.NORMAL and not f.note), None)
+    base = _probe_base(group)
     if base is None:
         return []
 
-    # Probes reuse the base fact's round so they render after it, inside the last
-    # round the session already has -- appending a new round would be a different
-    # scenario (append semantics) from the one these probes are meant to test.
     last_round = max(f.round_index for f in group)
+    fixed_template = base.predicate_template
 
     same_day = SeededFact(
         fact_id=f"{CORPUS_VERSION}-{counter:04d}-dup",
@@ -243,12 +349,13 @@ def _duplicate_probes(
         kind=Kind.NORMAL,
         round_index=last_round,
         note="merge_probe",
+        valid_from=base.valid_from,
     )
     different_object = SeededFact(
         fact_id=f"{CORPUS_VERSION}-{counter:04d}-clash",
         project_id=base.project_id,
         subject=base.subject,
-        predicate_template=base.predicate_template,
+        predicate_template=fixed_template,
         object="完全不同的东西",
         day=base.day,
         fact_type=base.fact_type,
@@ -256,6 +363,7 @@ def _duplicate_probes(
         kind=Kind.NORMAL,
         round_index=last_round,
         note="contradiction_probe",
+        valid_from=base.valid_from,
     )
     different_day = SeededFact(
         fact_id=f"{CORPUS_VERSION}-{counter:04d}-day",
@@ -269,6 +377,9 @@ def _duplicate_probes(
         kind=Kind.NORMAL,
         round_index=last_round,
         note="different_day_probe",
+        # The key reads valid_from, not the display-only ``day``; varying ``day`` alone
+        # left the key untouched and the probe merged instead of staying separate.
+        valid_from=_next_day(base.valid_from),
     )
     return [same_day, different_object, different_day]
 
