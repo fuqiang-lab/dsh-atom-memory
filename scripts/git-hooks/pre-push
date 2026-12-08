@@ -1,0 +1,38 @@
+#!/bin/sh
+# pre-push: refuse to publish a branch whose gates do not pass.
+#
+# This file is deliberately almost empty. The checks live in Python - `python -m pytest`
+# and `bench/check.py` - because a shell script is the one part of this repository that
+# cannot be unit-tested here (Git for Windows ships its own sh, but it is not on PATH in
+# this environment), so the less it does the less there is to be wrong.
+#
+# Install once per clone:
+#
+#     git config core.hooksPath scripts/git-hooks
+#
+# Bypass for a genuine emergency, and say why in the commit:
+#
+#     git push --no-verify
+#
+# Why pre-push rather than pre-commit: the suite plus the gate set is about ten seconds,
+# and a hook that slows every commit is a hook people learn to bypass.
+
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+export PYTHONPATH=src
+export PYTHONIOENCODING=utf-8
+
+echo "pre-push: test suite"
+if ! python -m pytest -q; then
+    echo "pre-push: tests failed; not pushing" >&2
+    exit 1
+fi
+
+echo "pre-push: measured gates"
+if ! python bench/check.py; then
+    echo "pre-push: gates failed; not pushing" >&2
+    exit 1
+fi
+
+exit 0
