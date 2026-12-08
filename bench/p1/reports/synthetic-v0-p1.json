@@ -1,0 +1,40 @@
+{
+  "corpus": "synthetic-v0",
+  "counts_toward_gate": false,
+  "facts": 564,
+  "edges": {
+    "proposed": 2511,
+    "written": 2511,
+    "skipped_duplicate": 0,
+    "by_type": {
+      "before": 32,
+      "same_entity": 2479
+    }
+  },
+  "dangling_edges": 30,
+  "stale_edges": 0,
+  "probes": 106,
+  "p1": {
+    "probes": 106,
+    "top_k": 10,
+    "flat_hit_rate": 0.0094,
+    "deep_hit_rate": 0.0094,
+    "lift_pp": 0.0,
+    "expansion_noise": 1.0,
+    "flat_p95_ms": 9.91,
+    "deep_p95_ms": 11.21,
+    "latency_delta_ms": 1.3,
+    "counts": {
+      "flat_hits": 1,
+      "deep_hits": 1,
+      "expanded_only": 144,
+      "expanded_noise": 144
+    },
+    "gates": {
+      "lift": false,
+      "noise": false,
+      "latency": true
+    },
+    "passed": false
+  }
+}

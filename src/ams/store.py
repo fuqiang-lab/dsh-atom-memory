@@ -379,13 +379,23 @@ class FactStore:
                 )
 
     def _row_to_fact(self, row) -> Fact:
+        """Materialise a fact, including its provenance.
+
+        ``sources`` used to be hardcoded to ``()`` here, on the reasoning that
+        provenance is fetched separately. That silently stripped evidence from every
+        fact that came back from the database, so anything reading a fact — edge
+        generation, packing, repair — saw a fact with no evidence, and invariant 5
+        ("no fact without provenance enters active memory") held only for facts that
+        had just been written in-process.
+        """
+        fact_id = row["id"]
         return Fact(
-            fact_id=row["id"],
+            fact_id=fact_id,
             statement=row["statement"],
             fact_type=FactType(row["fact_type"]),
             project_id=row["project_id"],
             attributed_to=AttributedTo(row["attributed_to"]),
-            sources=(),
+            sources=self.sources(fact_id),
             subject_norm=row["subject_norm"],
             predicate_norm=row["predicate_norm"],
             object_norm=row["object_norm"],
