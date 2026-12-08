@@ -115,11 +115,51 @@ def test_different_day_is_a_new_fact(store: FactStore) -> None:
     assert later.status == "inserted"
 
 
-def test_slotless_fact_falls_back_to_text_hash(store: FactStore) -> None:
+def test_slotless_facts_do_not_all_collide(store: FactStore) -> None:
+    """Regression: slotless facts hash their empty slots, so they must not share one key.
+
+    An earlier version keyed purely on the fingerprint, which made every slotless fact
+    on the same day collide and raised DuplicateFactError instead of merging.
+    """
+    a = store.add(make(store, statement="神经质的零散一句", subject="", predicate="", object_=""))
+    b = store.add(make(store, statement="另一句毫不相关的话", subject="", predicate="", object_=""))
+    assert a.status == "inserted"
+    assert b.status == "inserted"
+    assert a.fact.fact_id != b.fact.fact_id
+    assert store.count() == 2
+
+
+def test_repeated_slotless_sentence_still_merges(store: FactStore) -> None:
     kwargs = {"subject": "", "predicate": "", "object_": ""}
     first = store.add(make(store, **kwargs))
     again = store.add(make(store, sources=[BLOCK2], **kwargs))
+    assert again.status in {"merged", "duplicate"}
     assert again.fact.fact_id == first.fact.fact_id
+
+
+def test_lookup_and_unique_index_agree() -> None:
+    """Every insert must either merge with an existing row or succeed — never collide."""
+    db = open_database(":memory:")
+    db.migrate()
+    store = FactStore(db)
+    subjects = ["甲", "乙", ""]
+    objects = ["一", "二", ""]
+    for day in ("2026-12-08", "2026-12-09"):
+        for subject in subjects:
+            for object_ in objects:
+                for attribution in (AttributedTo.USER, AttributedTo.AGENT):
+                    store.add(
+                        make(
+                            store,
+                            statement=f"{subject}关于{object_}的陈述",
+                            subject=subject,
+                            object_=object_,
+                            attributed_to=attribution,
+                            valid_from=f"{day}T00:00:00Z",
+                        )
+                    )
+    assert store.count() == 2 * 3 * 3 * 2
+    db.close()
 
 
 # -------------------------------------------------------------- contradictions

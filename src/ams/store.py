@@ -75,6 +75,12 @@ class FactStore:
 
         A caller-supplied ``dedup_key`` is ignored: identity is derived from the slots
         here so that two code paths cannot disagree about what "the same fact" means.
+
+        Lookup and insert use the *same* key — the fingerprint — rather than two
+        different predicates over the same columns. An earlier version re-derived the
+        match with SQL over ``subject_norm``/``valid_from_day``/..., which disagreed with
+        the unique index at the edges of normalisation and produced
+        ``DuplicateFactError`` instead of a merge.
         """
         if not fact.sources:
             raise ProvenanceError(f"fact {fact.fact_id} has no source refs")
@@ -88,11 +94,16 @@ class FactStore:
             attributed_to=fact.attributed_to,
         )
         dedup_key = key.fingerprint()
+        if key.is_slotless:
+            # A slotless fact's fingerprint is the hash of empty slots, so every such
+            # fact shares it. Mixing the text hash in keeps the unique index meaningful:
+            # a repeated sentence still dedupes, two different ones do not collide.
+            dedup_key = f"slotless:{normalize_text_hash(fact.statement)}"
         text_hash = normalize_text_hash(fact.statement)
         recorded = recorded_at or fact.recorded_at or now_iso()
 
         with self.db.transaction() as connection:
-            existing = self._find_same_slot(connection, fact, key)
+            existing = self._find_by_key(connection, fact.project_id, dedup_key, fact, key)
             if existing is not None:
                 merged, status = self._merge(connection, existing, fact, text_hash)
                 return WriteResult(fact=merged, status=status)
@@ -178,30 +189,39 @@ class FactStore:
 
     # --------------------------------------------------------------- internals
 
-    def _find_same_slot(self, connection, fact: Fact, key: SlotKey) -> Fact | None:
-        params: list[object] = [
-            fact.project_id,
-            key.subject,
-            key.predicate,
-            key.object,
-            key.valid_from_day,
-            str(key.attributed_to),
-        ]
-        row = connection.execute(
-            "SELECT * FROM facts WHERE project_id = ? AND subject_norm = ?"
-            " AND predicate_norm = ? AND object_norm = ?"
-            " AND substr(COALESCE(valid_from, ''), 1, 10) = ?"
-            " AND attributed_to = ?"
-            " AND validity != 'invalidated' ORDER BY recorded_at LIMIT 1",
-            params,
-        ).fetchone()
-        if row is None and key.is_slotless:
-            # No slots means no slot identity: fall back to the text hash so that a
-            # repeated slotless sentence does not duplicate on every re-extraction.
+    def _find_by_key(
+    self, connection, project_id: str, dedup_key: str, fact: Fact, key: SlotKey
+) -> Fact | None:
+        """Find the row this fact would collide with on the unique index.
+
+        The key is the single source of truth for identity, so this queries it directly
+        instead of re-deriving the match from column predicates — two derivations of the
+        same identity are two chances to disagree.
+
+        A slotless fact hashes its empty slots, so every slotless fact on the same day
+        would collide on one fingerprint. That is wrong: "no slots" means "we do not
+        know what this is about", not "these are all the same claim". Such facts fall
+        back to (project, text_hash, attribution, day) so a repeated slotless sentence
+        still dedupes without swallowing unrelated ones.
+        """
+        if key.is_slotless:
             row = connection.execute(
                 "SELECT * FROM facts WHERE project_id = ? AND text_hash = ?"
-                " AND attributed_to = ? AND validity != 'invalidated' LIMIT 1",
-                (fact.project_id, normalize_text_hash(fact.statement), str(fact.attributed_to)),
+                " AND attributed_to = ?"
+                " AND substr(COALESCE(valid_from, ''), 1, 10) = ?"
+                " AND validity != 'invalidated' LIMIT 1",
+                (
+                    project_id,
+                    normalize_text_hash(fact.statement),
+                    str(fact.attributed_to),
+                    key.valid_from_day,
+                ),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT * FROM facts WHERE project_id = ? AND dedup_key = ?"
+                " AND validity != 'invalidated' LIMIT 1",
+                (project_id, dedup_key),
             ).fetchone()
         return self._row_to_fact(row) if row is not None else None
 
