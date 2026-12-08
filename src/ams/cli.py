@@ -37,7 +37,7 @@ from ams.edges import EdgeGenerator, dangling_edges, unreferenced_edges
 from ams.evidence import resolve
 from ams.index import Indexer
 from ams.provenance import BlockState
-from ams.rebuild import history, pending, rollback
+from ams.rebuild import has_snapshot, history, pending, rollback
 from ams.reflect import consolidate_and_save
 from ams.repair import operator_repair, repair
 from ams.retrieve import Retriever
@@ -274,13 +274,25 @@ def _rollback(store: FactStore, args: argparse.Namespace) -> int:
 
 
 def _history(store: FactStore, args: argparse.Namespace) -> int:
+    """The log, with reversibility stated rather than inferred.
+
+    ``has_snapshot`` is the difference between "a rebuild happened" and "a rebuild can be
+    undone", and an operator reading history to decide whether to roll back needs the second.
+    """
     rows = history(store, limit=50)
+    for row in rows:
+        row["reversible"] = has_snapshot(store, row["id"])
+        row["pending"] = row["finished_at"] is None
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
         return 0
     for row in rows:
-        state = "pending" if row["finished_at"] is None else row["result"]
-        print(f"{row['started_at']}  {row['id']}  L{row['level']}  {state}  {row['reason'] or ''}")
+        state = "pending" if row["pending"] else row["result"]
+        mark = "可回滚" if row["reversible"] else "不可回滚"
+        print(
+            f"{row['started_at']}  {row['id']}  L{row['level']}  {state}  {mark}"
+            f"  {row['reason'] or ''}"
+        )
     return 0
 
 

@@ -174,6 +174,22 @@ def test_rollback_of_an_unknown_rebuild_exits_one(db_path: Path, capsys) -> None
     assert "rb_nope" in capsys.readouterr().err
 
 
+def test_history_states_whether_a_rebuild_can_be_undone(db_path: Path, capsys) -> None:
+    """The difference between "a rebuild happened" and "it can be rolled back"."""
+    _seed(db_path)
+    assert main(["--db", str(db_path), "forget", _seed(db_path), "--reason", "r"]) in (0, 1)
+    capsys.readouterr()
+
+    assert main(["--db", str(db_path), "--json", "history"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert rows
+    for row in rows:
+        assert "reversible" in row
+        assert "pending" in row
+    # A governance entry logs no snapshot, so it must not claim to be rollback-able.
+    assert any(row["reversible"] is False for row in rows)
+
+
 def test_repair_on_a_clean_store_exits_zero(db_path: Path, capsys) -> None:
     database = open_database(db_path)
     database.close()

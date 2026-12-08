@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -263,49 +263,6 @@ def retire(store: FactStore, view_id: str, status: ViewStatus = ViewStatus.INVAL
             "UPDATE views SET status = ? WHERE id = ?", (str(status), view_id)
         )
     return bool(cursor.rowcount)
-
-
-def push_evidence(
-    store: FactStore, view_id: str, fact_ids: Iterable[str], *, counter: bool = False
-) -> bool:
-    """Record that the induction saw another supporting (or contradicting) fact.
-
-    Evidence lists grow in place; ``occurrences`` follows the supporting count, because it
-    is the number of independent observations of the pattern, not the number of facts.
-    """
-    view = get(store, view_id)
-    if view is None:
-        return False
-    added = tuple(dict.fromkeys(fact_ids))
-    if counter:
-        merged = tuple(dict.fromkeys((*view.counter_facts, *added)))
-        stamp = now_iso()
-        updated = replace(
-            view,
-            counter_facts=merged,
-            version=view.version + 1,
-            consolidated_at=stamp,
-            coverage_end=freshness_end(view.kind, stamp),
-        )
-    else:
-        support = tuple(dict.fromkeys((*view.evidence_facts, *added)))
-        updated = new_view(
-            view.kind,
-            claim=view.claim,
-            evidence_facts=support,
-            view_id=view.view_id,
-            project_id=view.project_id,
-            status=view.status,
-            maturity=view.maturity,
-            counter_facts=view.counter_facts,
-            attribution=view.attribution,
-            occurrences=len(support),
-            coverage_start=view.coverage_start,
-            version=view.version + 1,
-            derivation=view.derivation,
-        )
-    save(store, updated)
-    return True
 
 
 # ---------------------------------------------------------------------- validity

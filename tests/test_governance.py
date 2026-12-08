@@ -16,9 +16,7 @@ from ams.governance import (
     GovernanceAction,
     audit_trail,
     forget,
-    forget_many,
     restrict,
-    visible_to_reader,
 )
 from ams.index import Indexer
 from ams.models.fact import AttributedTo, FactSource, FactType
@@ -149,15 +147,6 @@ def test_forgetting_an_unknown_fact_is_refused(store: FactStore) -> None:
         forget(store, "f_missing", reason="typo")
 
 
-def test_forget_many_stops_on_the_first_failure(store: FactStore) -> None:
-    """Partial erasure is not a state; the exception names what was refused."""
-    first = _add(store, "插件周四上线")
-    forget_many(store, [first], reason="batch")
-    assert str(store.get(first).visibility) == "tombstoned"
-    with pytest.raises(ProvenanceError):
-        forget_many(store, [_add(store, "插件周五上线"), "f_missing"], reason="batch")
-
-
 # ------------------------------------------------------------------ restriction
 
 
@@ -186,15 +175,6 @@ def test_nothing_resurrects_a_tombstone(store: FactStore) -> None:
     forget(store, fact_id, reason="request")
     with pytest.raises(Exception):
         restrict(store, fact_id, reason="second thought")
-
-
-def test_visible_to_reader_matches_the_axis(store: FactStore) -> None:
-    normal = _add(store, "插件周四上线")
-    hidden = _add(store, "插件周五上线", object_="周五")
-    restrict(store, hidden, reason="sensitive")
-
-    assert visible_to_reader(store.get(normal)) is True
-    assert visible_to_reader(store.get(hidden)) is False
 
 
 # --------------------------------------------------------------- audit trail

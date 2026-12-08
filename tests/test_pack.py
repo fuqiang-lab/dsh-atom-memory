@@ -19,7 +19,6 @@ from ams.pack import (
     PackedState,
     attribution_note,
     pack,
-    pack_many,
 )
 from ams.retrieve import Retriever
 from ams.storage.db import Database
@@ -243,22 +242,27 @@ def test_as_dict_reports_what_was_dropped(store: FactStore) -> None:
     assert "states" in payload
 
 
-def test_attribution_is_labelled(store: FactStore) -> None:
-    """An agent's inference must never read as a user's assertion (G6)."""
-    fact_id = _add(store, "插件大概周四上线", attribution=AttributedTo.AGENT)
-    assert attribution_note(store.get(fact_id)) == "Agent 推断"
+def test_attribution_is_labelled_in_the_context(store: FactStore) -> None:
+    """An agent's inference must never read as a user's assertion (G6).
 
+    Tested through ``pack`` rather than on ``attribution_note`` alone: a helper that is
+    correct and never called is the failure this test exists to catch.
+    """
+    user_fact = _add(store, "插件周四上线", attribution=AttributedTo.USER)
+    agent_fact = _add(
+        store,
+        "插件大概周五上线",
+        object_="周五",
+        day="2026-12-09",
+        attribution=AttributedTo.AGENT,
+    )
 
-def test_pack_many_packs_each_result_separately(store: FactStore) -> None:
-    _add(store, "插件周四上线")
-    indexer = Indexer(store)
-    indexer.repair()
-    retriever = Retriever(store, indexer)
-    results = [retriever.search("插件", "p1"), retriever.search("上线", "p1")]
+    context = pack(store, _search(store, "插件", limit=10))
+    citations = {item.fact_id: item.citation for item in context.items if item.state is PackedState.FACT}
 
-    contexts = pack_many(store, results)
-    assert len(contexts) == 2
-    assert all(context.query for context in contexts)
+    assert "用户" in citations[user_fact]
+    assert "Agent 推断" in citations[agent_fact]
+    assert attribution_note(store.get(agent_fact)) == "Agent 推断"
 
 
 def test_expansion_marks_where_a_fact_came_from(store: FactStore) -> None:

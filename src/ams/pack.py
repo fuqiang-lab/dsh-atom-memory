@@ -150,7 +150,7 @@ def pack(
         context.items.append(
             PackedItem(
                 state=PackedState.FACT,
-                citation=render_citation(evidence),
+                citation=_render(hit.fact, evidence),
                 fact_id=hit.fact_id,
                 tokens=cost,
                 quote=evidence.quote,
@@ -234,6 +234,16 @@ def _attach_contradictions(
         context.dropped_for = context.dropped_for or f"contradictions:{dropped}"
 
 
+def _render(fact: Fact, evidence: Evidence) -> str:
+    """One line: who asserted it, then the citation.
+
+    The attribution is part of the citation because G6 makes it part of the identity: an
+    agent's inference must never read as a user's assertion, and a context that omits "who
+    said it" hands the reader two sentences that look equally authoritative.
+    """
+    return f"{render_citation(evidence)} [{attribution_note(fact)}]"
+
+
 def _cost(fact: Fact, evidence: Evidence) -> int:
     """Tokens a fact costs: its statement plus the citation line.
 
@@ -251,15 +261,6 @@ def _fits(
     if nodes >= node_budget:
         return False
     return context.tokens + cost <= token_budget
-
-
-def pack_many(
-    store: FactStore,
-    results: Sequence[RetrievalResult],
-    **kwargs: object,
-) -> list[PackedContext]:
-    """Packing is per query; this exists so a caller does not write the loop twice."""
-    return [pack(store, result, **kwargs) for result in results]  # type: ignore[arg-type]
 
 
 def attribution_note(fact: Fact) -> str:

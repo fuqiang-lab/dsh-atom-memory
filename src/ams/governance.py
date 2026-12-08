@@ -203,19 +203,3 @@ def audit_trail(store: FactStore, fact_id: str) -> dict[str, object]:
         "edges": [dict(row) for row in edges],
         "log": [dict(row) for row in logs],
     }
-
-
-def forget_many(
-    store: FactStore, fact_ids: list[str], *, reason: str = "", actor: str = "operator"
-) -> list[GovernanceReport]:
-    """Forget several facts. One failure stops the batch: partial erasure is not a state.
-
-    Deliberately not resumable — an operator who asked to forget a set and got half of it
-    has to decide again, and the exception says which id was refused.
-    """
-    return [forget(store, fact_id, reason=reason, actor=actor) for fact_id in fact_ids]
-
-
-def visible_to_reader(fact: Fact) -> bool:
-    """Whether a caller may see this fact's *text* at all."""
-    return fact.visibility is Visibility.NORMAL
