@@ -35,7 +35,7 @@ from enum import StrEnum
 from typing import Callable, Iterable, Mapping, Sequence
 
 from ams.errors import SchemaError
-from ams.models.fact import Lifecycle, Validity, Visibility
+from ams.models.fact import Lifecycle, Validity, Visibility  # noqa: F401  (axis names document the queries)
 from ams.store import FactStore, now_iso
 
 # Slots look like ``{project}`` or ``{n}``. A claim without one has nothing to synthesize
@@ -358,7 +358,9 @@ def check(
             view.view_id, ViewState.EXPIRED, f"coverage_end={view.coverage_end} < {now}"
         )
 
-    missing = tuple(fact_id for fact_id in view.evidence_facts if not _fact_is_live(store, fact_id))
+    missing = tuple(
+        fact_id for fact_id in view.evidence_facts if fact_id not in live_subset(store, view.evidence_facts)
+    )
     if missing:
         return ViewCheck(
             view.view_id,
@@ -416,17 +418,30 @@ def _expired(view: View, now: str | None) -> bool:
     return view.coverage_end[:10] < today
 
 
+def live_subset(store: FactStore, fact_ids: Iterable[str]) -> frozenset[str]:
+    """Which of these facts are still usable, in one query.
+
+    Serving a view must not cost one query per evidence fact: a lesson backed by fifteen
+    facts would be fifteen round trips to decide whether it may be shown, and the whole
+    point of the view layer is that showing it is cheaper than re-deriving it.
+    """
+    ids = tuple(dict.fromkeys(fact_ids))
+    if not ids:
+        return frozenset()
+    live: set[str] = set()
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        rows = store.db.connection.execute(
+            "SELECT id FROM facts WHERE lifecycle = 'active' AND validity = 'valid'"
+            f" AND visibility = 'normal' AND id IN ({','.join('?' for _ in chunk)})",
+            chunk,
+        ).fetchall()
+        live.update(row["id"] for row in rows)
+    return frozenset(live)
+
+
 def _fact_is_live(store: FactStore, fact_id: str) -> bool:
-    row = store.db.connection.execute(
-        "SELECT lifecycle, validity, visibility FROM facts WHERE id = ?", (fact_id,)
-    ).fetchone()
-    if row is None:
-        return False
-    return (
-        row["lifecycle"] == Lifecycle.ACTIVE
-        and row["validity"] == Validity.VALID
-        and row["visibility"] == Visibility.NORMAL
-    )
+    return bool(live_subset(store, (fact_id,)))
 
 
 # ---------------------------------------------------------------------- rebuilds
