@@ -222,13 +222,14 @@ def test_connected_facts_are_not_orphans(store: FactStore) -> None:
     assert audit(store).orphan_active == 0
 
 
-def test_orphan_rate_gate_escalates_to_relink(store: FactStore) -> None:
+def test_orphan_rate_gate_escalates_to_reextract(store: FactStore) -> None:
+    """Connecting an orphan means creating an edge, which is re-derivation, not relinking."""
     for index in range(4):
         _add(store, f"孤立{index}", subject=f"孤{index}", anchors=(f"独{index}",))
     report = audit(store)
     assert report.orphan_active_rate > 0.30
     assert "orphan_active" in report.breaches()
-    assert report.escalate() is RepairLevel.RELINK
+    assert report.escalate() is RepairLevel.REEXTRACT
 
 
 # ---------------------------------------------------------------- tombstones

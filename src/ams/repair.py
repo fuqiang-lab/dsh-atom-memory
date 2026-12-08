@@ -139,9 +139,14 @@ def repair(
     """
     report = RepairReport(before=audit(store, current=current))
     authorised = trigger == "operator_confirm"
-    level = force_level if force_level is not None else _start_level(report.before, authorised)
+    if force_level is not None:
+        rungs = [force_level]
+    else:
+        rungs = _rungs(report.before, authorised)
 
-    while level is not RepairLevel.NONE and level <= max_level:
+    for level in rungs:
+        if level > max_level:
+            break
         report.attempts.append(level)
         report.level = level
         if level is RepairLevel.RELINK:
@@ -151,13 +156,7 @@ def repair(
         else:
             _rebuild(store, report, trigger=trigger)
 
-        report.after = audit(store, current=current)
-        if force_level is not None:
-            break
-        level = _climb(report.after, level, authorised)
-
-    if not report.attempts:
-        report.after = report.before
+    report.after = audit(store, current=current) if report.attempts else report.before
     report.resolved = not report.after.breaches()
     if not report.resolved:
         report.notes.append("repair left breaches open: " + ", ".join(report.after.breaches()))
@@ -189,34 +188,29 @@ def operator_repair(
     )
 
 
-def _start_level(report: ConsistencyReport, authorised: bool) -> RepairLevel:
-    level = report.escalate()
+def _rungs(report: ConsistencyReport, authorised: bool) -> list[RepairLevel]:
+    """The rungs to run, cheapest first, given how much authority the caller has.
+
+    Escalation is per breach rather than one global level: a store can need a relink and a
+    rebuild at the same time, and running only the expensive one would leave the cheap
+    work undone.
+    """
+    rungs = sorted(report.levels_needed())
     if not authorised:
-        return level
-    if report.dirty_facts and level < RepairLevel.REEXTRACT:
-        # An operator-confirmed repair starts at level 2 when facts are waiting to be
-        # recovered: it is the only rung that can return them to ``valid``, and leaving
-        # them there while measuring zero breaches would mean never recovering anything.
-        return RepairLevel.REEXTRACT
-    if level is RepairLevel.NONE and report.breaches():
-        # Something is wrong that no metric a repair rung acts on. The operator asked to
-        # fix it, so start the big hammer; the loop stops as soon as it stops helping.
-        return RepairLevel.REBUILD
-    return level
-
-
-def _climb(report: ConsistencyReport, level: RepairLevel, authorised: bool) -> RepairLevel:
-    """The next rung, or ``NONE`` when climbing further would only repeat work."""
-    if not report.breaches():
-        return RepairLevel.NONE
-    following = report.escalate()
-    if following is not RepairLevel.NONE and following > level:
-        return following
-    if authorised and level < RepairLevel.REBUILD:
-        return RepairLevel(level + 1)
-    # No metric is over threshold that this rung or a higher one can move. What is left
-    # needs a human: a source changed in place, or an edge written with no citation.
-    return RepairLevel.NONE
+        return rungs
+    if report.dirty_facts and RepairLevel.REEXTRACT not in rungs:
+        # Facts are waiting to be recovered. No metric calls that a breach, because G5
+        # says an invalidated fact is not an inconsistency — it is a fact the system is
+        # right to withhold. But the operator asked, and level 2 is the only rung that can
+        # return them, so it runs.
+        rungs.append(RepairLevel.REEXTRACT)
+        rungs.sort()
+    if not rungs and report.breaches():
+        # Something is wrong that no metric a rung acts on. The operator asked to fix it,
+        # so try the big hammer; the fingerprint check keeps it honest if it changes
+        # nothing.
+        rungs = [RepairLevel.REBUILD]
+    return rungs
 
 
 def _queue_for_operator(store: FactStore, report: RepairReport) -> int:

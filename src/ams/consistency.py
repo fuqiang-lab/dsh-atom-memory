@@ -134,18 +134,32 @@ class ConsistencyReport:
             failures.append("evidence_mismatch")
         return failures
 
+    def levels_needed(self) -> set[RepairLevel]:
+        """The rungs that have work, one per breach.
+
+        Separate from ``escalate`` on purpose. A store can have work for two rungs at
+        once — an edge whose citation moved (level 1) *and* a source that changed in
+        place (level 3) — and repair should run both rather than jump to the expensive
+        one because it sorts higher. ``escalate`` answers "how bad", this answers "what
+        needs doing".
+        """
+        needed: set[RepairLevel] = set()
+        if self.dangling_edge_rate > DANGLING_GATE:
+            needed.add(RepairLevel.RELINK)
+        if self.stale_pending > 0:
+            needed.add(RepairLevel.RELINK)
+        if self.unreferenced > 0:
+            needed.add(RepairLevel.REBUILD)
+        if self.orphan_active_rate > ORPHAN_GATE or self.dirty_subgraph > DIRTY_SUBGRAPH_GATE:
+            needed.add(RepairLevel.REEXTRACT)
+        if self.evidence_mismatch_rate is not None and self.evidence_mismatch_rate > MISMATCH_GATE:
+            needed.add(RepairLevel.REBUILD)
+        return needed
+
     def escalate(self) -> RepairLevel:
-        """The cheapest repair level that could clear every breach (design §9 超阈值升级)."""
-        failures = self.breaches()
-        if not failures:
-            return RepairLevel.NONE
-        if "evidence_mismatch" in failures or "unreferenced_edges" in failures:
-            # Both need the derived layer regenerated from facts that are still valid;
-            # neither can be re-pointed at a live block, because there is no such block.
-            return RepairLevel.REBUILD
-        if "dirty_subgraph" in failures:
-            return RepairLevel.REEXTRACT
-        return RepairLevel.RELINK
+        """The most expensive rung that any breach asks for (design §9 超阈值升级)."""
+        needed = self.levels_needed()
+        return max(needed) if needed else RepairLevel.NONE
 
     def as_dict(self) -> dict[str, object]:
         return {

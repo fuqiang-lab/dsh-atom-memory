@@ -1,0 +1,268 @@
+{
+  "corpus": "synthetic-v0",
+  "blocks_indexed": 180,
+  "facts_seeded": 624,
+  "labels_unmapped": 0,
+  "baseline": {
+    "facts": 564,
+    "facts_active": 564,
+    "edges_active": 715,
+    "dangling": 0,
+    "dangling_edge_rate": 0.0,
+    "unreferenced": 0,
+    "unreferenced_edge_rate": 0.0,
+    "stale_pending": 0,
+    "orphan_active": 71,
+    "orphan_active_rate": 0.125887,
+    "dirty_facts": 0,
+    "dirty_subgraph": 0,
+    "tombstoned": 0,
+    "tombstone_density": 0.0,
+    "evidence_mismatch_rate": 0.0,
+    "provenance_coverage": 1.0,
+    "breaches": [],
+    "repair_level": 0
+  },
+  "after_source_change": {
+    "facts": 564,
+    "facts_active": 554,
+    "edges_active": 715,
+    "dangling": 0,
+    "dangling_edge_rate": 0.0,
+    "unreferenced": 0,
+    "unreferenced_edge_rate": 0.0,
+    "stale_pending": 5,
+    "orphan_active": 68,
+    "orphan_active_rate": 0.122744,
+    "dirty_facts": 5,
+    "dirty_subgraph": 15,
+    "tombstoned": 5,
+    "tombstone_density": 0.008865,
+    "evidence_mismatch_rate": 0.01773,
+    "provenance_coverage": 1.0,
+    "breaches": [
+      "stale_edges",
+      "evidence_mismatch"
+    ],
+    "repair_level": 3
+  },
+  "after_repair": {
+    "facts": 564,
+    "facts_active": 554,
+    "edges_active": 708,
+    "dangling": 0,
+    "dangling_edge_rate": 0.0,
+    "unreferenced": 0,
+    "unreferenced_edge_rate": 0.0,
+    "stale_pending": 0,
+    "orphan_active": 67,
+    "orphan_active_rate": 0.120939,
+    "dirty_facts": 5,
+    "dirty_subgraph": 5,
+    "tombstoned": 5,
+    "tombstone_density": 0.008865,
+    "evidence_mismatch_rate": 0.01773,
+    "provenance_coverage": 1.0,
+    "breaches": [
+      "evidence_mismatch"
+    ],
+    "repair_level": 3
+  },
+  "source_restored": {
+    "facts": 564,
+    "facts_active": 559,
+    "edges_active": 684,
+    "dangling": 0,
+    "dangling_edge_rate": 0.0,
+    "unreferenced": 0,
+    "unreferenced_edge_rate": 0.0,
+    "stale_pending": 0,
+    "orphan_active": 72,
+    "orphan_active_rate": 0.128801,
+    "dirty_facts": 0,
+    "dirty_subgraph": 0,
+    "tombstoned": 5,
+    "tombstone_density": 0.008865,
+    "evidence_mismatch_rate": 0.0,
+    "provenance_coverage": 1.0,
+    "breaches": [],
+    "repair_level": 0
+  },
+  "triage": {
+    "edited_block": "sess0000-t1-b0",
+    "deleted_block": "sess0015-t1-b0",
+    "tombstoned": [
+      "f_fafb11c194c74c14",
+      "f_68baab75ea92459d",
+      "f_1e48483eda3a4e36",
+      "f_933c4dacf5e44705",
+      "f_b577b6a9ee7f4596"
+    ]
+  },
+  "automatic_repair": {
+    "level": 1,
+    "attempts": [
+      1
+    ],
+    "relinked": 0,
+    "stale_marked": 5,
+    "reactivated": 0,
+    "rewoken": 0,
+    "regenerated": 0,
+    "unrepairable": 0,
+    "changed": true,
+    "resolved": false,
+    "rebuild_ids": [],
+    "notes": [
+      "repair left breaches open: evidence_mismatch",
+      "queued 5 fact(s) for operator review"
+    ],
+    "before": {
+      "facts": 564,
+      "facts_active": 554,
+      "edges_active": 715,
+      "dangling": 0,
+      "dangling_edge_rate": 0.0,
+      "unreferenced": 0,
+      "unreferenced_edge_rate": 0.0,
+      "stale_pending": 5,
+      "orphan_active": 68,
+      "orphan_active_rate": 0.122744,
+      "dirty_facts": 5,
+      "dirty_subgraph": 15,
+      "tombstoned": 5,
+      "tombstone_density": 0.008865,
+      "evidence_mismatch_rate": 0.01773,
+      "provenance_coverage": 1.0,
+      "breaches": [
+        "stale_edges",
+        "evidence_mismatch"
+      ],
+      "repair_level": 3
+    },
+    "after": {
+      "facts": 564,
+      "facts_active": 554,
+      "edges_active": 710,
+      "dangling": 0,
+      "dangling_edge_rate": 0.0,
+      "unreferenced": 0,
+      "unreferenced_edge_rate": 0.0,
+      "stale_pending": 0,
+      "orphan_active": 68,
+      "orphan_active_rate": 0.122744,
+      "dirty_facts": 5,
+      "dirty_subgraph": 5,
+      "tombstoned": 5,
+      "tombstone_density": 0.008865,
+      "evidence_mismatch_rate": 0.01773,
+      "provenance_coverage": 1.0,
+      "breaches": [
+        "evidence_mismatch"
+      ],
+      "repair_level": 3
+    }
+  },
+  "operator_repair": {
+    "level": 3,
+    "attempts": [
+      2,
+      3
+    ],
+    "relinked": 0,
+    "stale_marked": 0,
+    "reactivated": 0,
+    "rewoken": 0,
+    "regenerated": 679,
+    "unrepairable": 0,
+    "changed": true,
+    "resolved": false,
+    "rebuild_ids": [
+      "rb_6379d1b1d8614ede",
+      "rb_9a8bee2a7abe4c56"
+    ],
+    "notes": [
+      "repair left breaches open: evidence_mismatch"
+    ],
+    "before": {
+      "facts": 564,
+      "facts_active": 554,
+      "edges_active": 710,
+      "dangling": 0,
+      "dangling_edge_rate": 0.0,
+      "unreferenced": 0,
+      "unreferenced_edge_rate": 0.0,
+      "stale_pending": 0,
+      "orphan_active": 68,
+      "orphan_active_rate": 0.122744,
+      "dirty_facts": 5,
+      "dirty_subgraph": 5,
+      "tombstoned": 5,
+      "tombstone_density": 0.008865,
+      "evidence_mismatch_rate": 0.01773,
+      "provenance_coverage": 1.0,
+      "breaches": [
+        "evidence_mismatch"
+      ],
+      "repair_level": 3
+    },
+    "after": {
+      "facts": 564,
+      "facts_active": 554,
+      "edges_active": 708,
+      "dangling": 0,
+      "dangling_edge_rate": 0.0,
+      "unreferenced": 0,
+      "unreferenced_edge_rate": 0.0,
+      "stale_pending": 0,
+      "orphan_active": 67,
+      "orphan_active_rate": 0.120939,
+      "dirty_facts": 5,
+      "dirty_subgraph": 5,
+      "tombstoned": 5,
+      "tombstone_density": 0.008865,
+      "evidence_mismatch_rate": 0.01773,
+      "provenance_coverage": 1.0,
+      "breaches": [
+        "evidence_mismatch"
+      ],
+      "repair_level": 3
+    }
+  },
+  "rollback": {
+    "rebuild_id": "rb_ff517253ab36441c",
+    "edges_dropped": 709,
+    "edges_restored": 684,
+    "facts_restored": 564,
+    "ok": true,
+    "notes": [],
+    "rebuild_changed_something": true,
+    "restores_state": true
+  },
+  "gates": {
+    "dangling_edge_rate_below_5pct": {
+      "value": 0.0,
+      "target": 0.05,
+      "pass": true
+    },
+    "tombstone_retention_full": {
+      "value": 1.0,
+      "target": 1.0,
+      "pass": true
+    },
+    "mismatch_rate_observable": {
+      "value": 0.01773049645390071,
+      "target": "not None and moves with the source",
+      "pass": true
+    },
+    "rebuild_rolls_back": {
+      "value": true,
+      "pass": true
+    },
+    "repair_idempotent": {
+      "value": true,
+      "pass": true
+    }
+  },
+  "all_gates_pass": true
+}
