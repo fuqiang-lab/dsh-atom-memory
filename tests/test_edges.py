@@ -318,6 +318,53 @@ def test_dangling_edges_are_reported(store) -> None:
     assert dangling[0]["evidence_ref"] == "missing-block"
 
 
+def test_pairwise_cap_bounds_degree_not_just_group_size(store) -> None:
+    """Capping the anchor's group is not enough: a group of N still yields up to N(N-1)/2
+    edges. The per-fact cap is what actually bounds degree."""
+    from ams.edges import ENTITY_PAIRWISE_CAP
+
+    hub = _add(store, "热点事实", subject="hub", anchors=("热点",), day="2026-12-01")
+    for index in range(20):
+        _add(store, f"分支{index}", subject=f"b{index}", anchors=("热点",), day="2026-12-02")
+
+    EdgeGenerator(store).generate()
+    rows = store.db.connection.execute(
+        "SELECT src_fact, dst_fact FROM edges WHERE etype = 'same_entity'"
+    ).fetchall()
+    degree: dict[str, int] = {}
+    for row in rows:
+        for endpoint in (row["src_fact"], row["dst_fact"]):
+            degree[endpoint] = degree.get(endpoint, 0) + 1
+
+    assert degree, "expected some entity edges"
+    assert max(degree.values()) <= ENTITY_PAIRWISE_CAP
+
+
+def test_pairwise_cap_is_configurable(store) -> None:
+    _add(store, "甲", subject="a", anchors=("x",), day="2026-12-01")
+    for index in range(10):
+        _add(store, f"乙{index}", subject=f"b{index}", anchors=("x",), day="2026-12-02")
+
+    EdgeGenerator(store, pairwise_cap=1).generate()
+    rows = store.db.connection.execute(
+        "SELECT src_fact, dst_fact FROM edges WHERE etype = 'same_entity'"
+    ).fetchall()
+    degree: dict[str, int] = {}
+    for row in rows:
+        for endpoint in (row["src_fact"], row["dst_fact"]):
+            degree[endpoint] = degree.get(endpoint, 0) + 1
+    assert max(degree.values()) <= 1
+
+
+def test_min_overlap_default_stays_at_one(store) -> None:
+    """Raising it looks like a free density win and is not: on the only corpus to hand
+    every fact's anchors are exactly its (subject, object) pair, so overlap >= 2 means
+    'identical slot' — the dedup key. See the module comment."""
+    from ams.edges import ENTITY_LINK_MIN_OVERLAP
+
+    assert ENTITY_LINK_MIN_OVERLAP == 1
+
+
 def test_generated_edges_are_never_dangling(store) -> None:
     _add(store, "插件计划上线", subject="插件", anchors=("插件",), predicate="p")
     _add(store, "插件评审完成", subject="插件评审", anchors=("插件",), day="2026-12-09", predicate="p")

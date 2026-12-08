@@ -42,6 +42,14 @@ logger = logging.getLogger(__name__)
 # How far apart two facts sharing an entity anchor may be while still being linked.
 ENTITY_LINK_WINDOW_DAYS = 7
 # Below this many shared anchors the link is a coincidence, not a relation.
+#
+# Kept at 1. Raising it is the most effective density knob (bench/p1/sweep.py: overlap 2
+# drops mean degree from 7.1 to 1.17), but on the only corpus available that knob is
+# degenerate: every fact there carries exactly two anchors and they are precisely its
+# (subject, object) pair, so "two shared anchors" means "identical slot", which is the
+# dedup key. Such an edge connects two facts that are already known to be the same one.
+# The low degree is a property of the corpus, not of the rule. Raising this must wait
+# for a corpus where anchors are independent of the slots.
 ENTITY_LINK_MIN_OVERLAP = 1
 # How many facts one anchor may link before the anchor stops being informative.
 #
@@ -52,6 +60,13 @@ ENTITY_LINK_MIN_OVERLAP = 1
 # anchor specificity — link only the strongest neighbours of a hub — keeps edges
 # proportional to facts rather than quadratic in them.
 ENTITY_HUB_CAP = 12
+# Neighbours a hub anchor links *to each fact*, not neighbours per anchor.
+#
+# ``hub_cap`` alone bounds the group size but each pair in that group still produces an
+# edge, so a group of 12 makes up to 66 edges per anchor. This is the pairwise cap that
+# actually bounds degree: each fact keeps at most this many of its closest
+# co-anchored facts per anchor.
+ENTITY_PAIRWISE_CAP = 3
 # Only facts that are actually retrievable participate: linking a retired or
 # tombstoned fact would create edges that can never be traversed, i.e. dangling edges
 # by construction.
@@ -129,12 +144,14 @@ class EdgeGenerator:
         entity_window_days: int = ENTITY_LINK_WINDOW_DAYS,
         min_overlap: int = ENTITY_LINK_MIN_OVERLAP,
         hub_cap: int = ENTITY_HUB_CAP,
+        pairwise_cap: int = ENTITY_PAIRWISE_CAP,
     ) -> None:
         self.store = store
         self.db = store.db
         self.entity_window_days = entity_window_days
         self.min_overlap = min_overlap
         self.hub_cap = hub_cap
+        self.pairwise_cap = pairwise_cap
 
     # ------------------------------------------------------------------ entry
 
@@ -212,6 +229,10 @@ class EdgeGenerator:
 
         proposals: list[EdgeProposal] = []
         seen: set[tuple[str, str]] = set()
+        # Neighbours kept per fact, across every anchor. The cap is per fact rather
+        # than per anchor group, because a fact with several popular anchors would
+        # otherwise collect a full quota from each and end up in the hundreds.
+        neighbours: dict[str, list[str]] = defaultdict(list)
         for anchor, group in by_anchor.items():
             if len(group) < 2:
                 continue
@@ -240,7 +261,16 @@ class EdgeGenerator:
                     pair = (left.fact_id, right.fact_id)
                     if pair in seen:
                         continue
+                    # The pairwise cap stops the group-of-N problem: capping the group
+                    # at 12 still yields up to 66 edges per anchor, which is what made
+                    # the graph dense in the first place.
+                    if len(neighbours[left.fact_id]) >= self.pairwise_cap:
+                        continue
+                    if len(neighbours[right.fact_id]) >= self.pairwise_cap:
+                        continue
                     seen.add(pair)
+                    neighbours[left.fact_id].append(right.fact_id)
+                    neighbours[right.fact_id].append(left.fact_id)
                     proposals.append(
                         EdgeProposal(
                             src_fact=left.fact_id,
