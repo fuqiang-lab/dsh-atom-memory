@@ -1,0 +1,63 @@
+{
+  "corpus": "p2-fixture",
+  "projects": [
+    "alpha",
+    "beta",
+    "gamma"
+  ],
+  "facts": 27,
+  "probe_cases": 9,
+  "leaks": [],
+  "pure_filter_failures": [],
+  "under_filled": [],
+  "cross_project_edge": {
+    "edge": [
+      "f_e7def8db98a740fd",
+      "f_669a06cdc4fd493b"
+    ],
+    "leaked": 0,
+    "foreign": []
+  },
+  "gates": {
+    "zero_cross_project_leaks": {
+      "value": 0,
+      "target": "== 0",
+      "pass": true
+    },
+    "all_recall_paths_fired_while_fenced": {
+      "value": [
+        "entity",
+        "fts",
+        "slot",
+        "vector",
+        "view"
+      ],
+      "target": "fts, vector, entity, slot, view all present",
+      "pass": true
+    },
+    "fence_is_a_pure_filter": {
+      "value": 0,
+      "target": "== 0",
+      "pass": true
+    },
+    "fence_loses_nothing_at_the_cut": {
+      "value": 0,
+      "target": "== 0",
+      "pass": true
+    },
+    "cross_project_edge_not_walked": {
+      "value": {
+        "edge": [
+          "f_e7def8db98a740fd",
+          "f_669a06cdc4fd493b"
+        ],
+        "leaked": 0,
+        "foreign": []
+      },
+      "target": "no foreign fact reached",
+      "pass": true
+    }
+  },
+  "all_gates_pass": true,
+  "note": "命中率不降 is replaced by fence exactness: with no relevance labels a hit rate cannot say whether the fence cost an answer, but a fenced result that is not exactly the unfenced result restricted to the project proves it did."
+}

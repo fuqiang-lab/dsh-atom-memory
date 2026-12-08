@@ -35,13 +35,14 @@ def test_every_gate_passes(result: dict) -> None:
     assert result["passed"]
 
 
-def test_all_three_gate_sets_run(result: dict) -> None:
+def test_all_four_gate_sets_run(result: dict) -> None:
     assert {entry["set"] for entry in result["sets"]} == {
         "p1-edges",
+        "p2-fence",
         "p3-source-change",
         "p4-reflection",
     }
-    assert result["gates_total"] == 15
+    assert result["gates_total"] == 20
 
 
 def test_the_unmeasurable_script_is_excluded() -> None:
@@ -54,6 +55,7 @@ def test_the_unmeasurable_script_is_excluded() -> None:
     assert "bench/p1/run.py" not in relative
     assert relative == {
         "bench/p1/audit.py",
+        "bench/p2/run.py",
         "bench/p3/run.py",
         "bench/p4/run.py",
     }

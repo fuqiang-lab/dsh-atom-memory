@@ -169,12 +169,19 @@ def test_project_fence_is_applied_before_ranking(store, retriever) -> None:
 
 
 def test_unfenced_search_sees_both_projects(store, retriever) -> None:
+    """``None`` is a decision, not an omission: it has to be written down."""
     _add(store, "插件计划周四上线", project_id="p1", anchors=("插件",))
     _add(store, "插件计划周四上线", project_id="p2", subject="other", anchors=("插件",))
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线")
+    result = retriever.search("插件上线", None)
     assert len(result.hits) == 2
+
+
+def test_project_id_is_required(store, retriever) -> None:
+    """Invariant 4: the project is the *default* fence, so forgetting it must not search all."""
+    with pytest.raises(TypeError):
+        retriever.search("插件上线")  # type: ignore[call-arg]
 
 
 def test_slot_path_still_answers_without_any_index(store) -> None:

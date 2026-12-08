@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 FTS_VERSION = 1
 VEC_VERSION = 1
+# sqlite-vec rejects ``k`` above this with "k value in knn query too large". It is a
+# property of the index rather than of any request, so ``search_vector`` clamps to it
+# instead of letting a large ``limit`` turn into an exception inside one recall path.
+VECTOR_MAX_K = 4096
 
 Embedder = Callable[[Sequence[str]], Sequence[Sequence[float]]]
 
@@ -175,20 +179,27 @@ class Indexer:
         The project filter is pushed *into* the KNN query as a metadata constraint. KNN
         then post-filtering would return ``limit`` neighbours overall and drop most of
         them, so a fenced query would silently retrieve far fewer than asked.
+
+        ``k`` is clamped to ``VECTOR_MAX_K``: sqlite-vec rejects a larger value outright
+        ("k value in knn query too large"), so a caller asking for more than 8190 results
+        used to get an ``OperationalError`` from inside the vector path rather than the
+        other four paths' answers. Clamping keeps the path's contribution bounded and the
+        query working — the cap is a property of the index, not of the request.
         """
         if not self._vec_ready or self._dim <= 0:
             return []
+        k = min(max(1, limit), VECTOR_MAX_K)
         if project_id is None:
             rows = self.db.connection.execute(
                 "SELECT fact_id, distance FROM facts_vec"
                 " WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                (pack_vector(embedding), limit),
+                (pack_vector(embedding), k),
             ).fetchall()
         else:
             rows = self.db.connection.execute(
                 "SELECT fact_id, distance FROM facts_vec"
                 " WHERE embedding MATCH ? AND k = ? AND project_id = ? ORDER BY distance",
-                (pack_vector(embedding), limit, project_id),
+                (pack_vector(embedding), k, project_id),
             ).fetchall()
         return [(row["fact_id"], _similarity(float(row["distance"]))) for row in rows]
 

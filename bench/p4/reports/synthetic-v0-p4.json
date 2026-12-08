@@ -29,548 +29,548 @@
     "inducers_supplied": false
   },
   "induction_ms_per_project": {
-    "synthetic": 9.7353
+    "synthetic": 9.6503
   },
   "queries": [
     {
-      "view_id": "v_01e7eef171be4154",
+      "view_id": "v_071710d31f7b4374",
       "project_id": "synthetic",
       "kind": "playbook",
-      "subject": "配置中心",
+      "subject": "网关",
       "evidence": 2,
       "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0072,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.007,
       "induction_benefit": 0.9993,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_2b5dade8a62e47de",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "监控面板",
-      "evidence": 6,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0095,
-      "induction_benefit": 0.999,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_2d23220852bf4147",
+      "view_id": "v_1740101cbfe54382",
       "project_id": "synthetic",
       "kind": "playbook",
-      "subject": "计费服务",
+      "subject": "网关",
       "evidence": 2,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0067,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_18e0fc20cf60425f",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "鉴权中间件",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0068,
       "induction_benefit": 0.9993,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_322270da07674942",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "索引",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0066,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_32483982d7c94a6f",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "鉴权中间件",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_35b0addd03704cd2",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "队列消费者",
-      "evidence": 4,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0079,
-      "induction_benefit": 0.9992,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_3d51695cface4344",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "溯源链",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0066,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_4374fc293edf449a",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "状态机",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_46d23ef66a264869",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "向量库",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_54fd30586fc44abf",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "事务边界",
-      "evidence": 4,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.008,
-      "induction_benefit": 0.9992,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_55a2c0fbb5f043cd",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "网关",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0069,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_5ee2d91cb4424217",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "价格表",
-      "evidence": 4,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0081,
-      "induction_benefit": 0.9992,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_748c898dbd444235",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "鉴权中间件",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_77fe1a9c549a4098",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "网关",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_7ac8c46ba972414f",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "发票模板",
-      "evidence": 3,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0073,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_7c403fafa772467c",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "对账任务",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0066,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_85ea160facfb4737",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "告警规则",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_8c33693dc1814da2",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "幂等键",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_9a7f604713fa422b",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "调度器",
-      "evidence": 4,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.008,
-      "induction_benefit": 0.9992,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_9e57cfa75b0a4cde",
+      "view_id": "v_2d88c1c449384f24",
       "project_id": "synthetic",
       "kind": "playbook",
       "subject": "检索管线",
       "evidence": 3,
       "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0151,
-      "induction_benefit": 0.9984,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_9ffa860751d9495e",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "发票模板",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.007,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_a2d67d993cb340a3",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "溯源链",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0067,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_a9aee3ca574c4fe2",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "评估集",
-      "evidence": 4,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0082,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0075,
       "induction_benefit": 0.9992,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_ae8a4e44c11841d4",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "路由表",
-      "evidence": 4,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.008,
-      "induction_benefit": 0.9992,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_b0db1e03e5764d2f",
-      "project_id": "synthetic",
-      "kind": "lesson",
-      "subject": "图谱边表",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0065,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_b101cd6703484ccc",
+      "view_id": "v_3523f99837d44924",
       "project_id": "synthetic",
       "kind": "lesson",
       "subject": "配置中心",
       "evidence": 4,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0082,
       "induction_benefit": 0.9992,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_b3ea6b6ffda840b3",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "账单生成器",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0067,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_b427f09d9e6446de",
-      "project_id": "synthetic",
-      "kind": "playbook",
-      "subject": "索引",
-      "evidence": 2,
-      "answers_agree": true,
-      "live_ms": 9.7353,
-      "lookup_ms": 0.0066,
-      "induction_benefit": 0.9993,
-      "end_to_end_benefit": {
-        "conservative": 0.0048,
-        "generous": 0.0191
-      }
-    },
-    {
-      "view_id": "v_c9f993bb34bf4482",
+      "view_id": "v_38e3fff886964a43",
       "project_id": "synthetic",
       "kind": "lesson",
       "subject": "路由表",
       "evidence": 2,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0067,
       "induction_benefit": 0.9993,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_ceaeb1e7a6724c8e",
+      "view_id": "v_3b4793a5278f4803",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "监控面板",
+      "evidence": 6,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0101,
+      "induction_benefit": 0.999,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_4101630529e84312",
       "project_id": "synthetic",
       "kind": "playbook",
-      "subject": "网关",
+      "subject": "计费服务",
       "evidence": 2,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0068,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_4172188a059b4906",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "路由表",
+      "evidence": 4,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0082,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_436815f8f3834d67",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "索引",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0067,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_4bd292c0da144996",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "评估集",
+      "evidence": 4,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0082,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_58a311da84034c10",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "账单生成器",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0067,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_5c535639007445b7",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "发票模板",
+      "evidence": 3,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0073,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_6ed12005cb91430b",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "调度器",
+      "evidence": 4,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0081,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_6fb39470e66040fd",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "溯源链",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0066,
       "induction_benefit": 0.9993,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_d0a98932aeb24b01",
+      "view_id": "v_702b50c63d9645d8",
       "project_id": "synthetic",
       "kind": "lesson",
       "subject": "块切分器",
       "evidence": 2,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0066,
       "induction_benefit": 0.9993,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_f79bfe08ff6e4cec",
+      "view_id": "v_83ce05cdd63f44a2",
       "project_id": "synthetic",
       "kind": "playbook",
       "subject": "关键词索引",
       "evidence": 3,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0074,
       "induction_benefit": 0.9992,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_f9a2814f43774807",
+      "view_id": "v_89e835aefb3b4c94",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "网关",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_8a4139e149bf4bdb",
       "project_id": "synthetic",
       "kind": "lesson",
       "subject": "结算报表",
       "evidence": 4,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
       "lookup_ms": 0.008,
       "induction_benefit": 0.9992,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
       }
     },
     {
-      "view_id": "v_fa37ed1ca94f4074",
+      "view_id": "v_8fdfce33a668495b",
       "project_id": "synthetic",
       "kind": "playbook",
       "subject": "结算报表",
       "evidence": 2,
       "answers_agree": true,
-      "live_ms": 9.7353,
+      "live_ms": 9.6503,
       "lookup_ms": 0.0066,
       "induction_benefit": 0.9993,
       "end_to_end_benefit": {
         "conservative": 0.0048,
-        "generous": 0.0191
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_966d30c0ae124993",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "状态机",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_97ffcb841ba74b9e",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "幂等键",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_a60168cfeb3f4e2a",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "告警规则",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_b42da05e919a4c26",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "索引",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_ba70400916e2451c",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "图谱边表",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_baa88e2516554cb8",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "配置中心",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0067,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_d417d47b0ba04cad",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "鉴权中间件",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_dc8f6bb94bd24b20",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "队列消费者",
+      "evidence": 4,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0079,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_e00b7335116d4760",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "向量库",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0067,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_e386c5fe6d714872",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "发票模板",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0065,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_e5a01b87d20c4da6",
+      "project_id": "synthetic",
+      "kind": "playbook",
+      "subject": "事务边界",
+      "evidence": 4,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.008,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_e9ef337e011b4143",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "价格表",
+      "evidence": 4,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0081,
+      "induction_benefit": 0.9992,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_f260d59285504f9f",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "溯源链",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
+      }
+    },
+    {
+      "view_id": "v_f8839186a9084eb1",
+      "project_id": "synthetic",
+      "kind": "lesson",
+      "subject": "对账任务",
+      "evidence": 2,
+      "answers_agree": true,
+      "live_ms": 9.6503,
+      "lookup_ms": 0.0066,
+      "induction_benefit": 0.9993,
+      "end_to_end_benefit": {
+        "conservative": 0.0048,
+        "generous": 0.0189
       }
     }
   ],
   "retrieval": {
     "queries": 34,
-    "views_due": 34,
+    "views_due": 56,
     "view_hits": 34,
     "degradation_rate_fresh": 0.0,
     "degradation_rate_expired": 1.0,
     "degradation_rate_unrelated": 0.0,
-    "channel_facts_contributed": 91,
-    "channel_facts_in_answer": 80,
-    "channel_precision_at_3": 0.8791,
-    "search_ms_per_query_with_views": 3.2198,
-    "search_ms_per_query_without_views": 2.5177,
-    "channel_overhead_ratio": 1.2789,
+    "channel_facts_contributed": 94,
+    "channel_facts_in_answer": 79,
+    "channel_precision_at_3": 0.8404,
+    "search_ms_per_query_with_views": 2.9522,
+    "search_ms_per_query_without_views": 2.4701,
+    "channel_overhead_ratio": 1.1952,
     "expired_views": 34
   },
   "summary": {
     "queries": 34,
     "facts": 624,
-    "mean_live_ms": 9.7353,
-    "mean_lookup_ms": 0.0073,
-    "ms_per_fact": 0.015601,
-    "mean_induction_benefit": 0.9992,
+    "mean_live_ms": 9.6503,
+    "mean_lookup_ms": 0.0072,
+    "ms_per_fact": 0.015465,
+    "mean_induction_benefit": 0.9993,
     "mean_end_to_end_benefit": {
       "conservative": 0.0048,
-      "generous": 0.0191
+      "generous": 0.0189
     },
     "all_answers_agree": true,
-    "break_even_facts": 54940
+    "break_even_facts": 55424
   },
   "decision": {
     "rule": "skip the scheduler unless benefit >= 30%",
@@ -578,7 +578,7 @@
     "benefit_used": 0.0048,
     "scheduler": "skip",
     "sensitive_to_assumption": false,
-    "break_even_facts": 54940,
+    "break_even_facts": 55424,
     "measured_scale_facts": 624
   },
   "gates": {
@@ -614,7 +614,7 @@
       "pass": true
     },
     "view_channel_reaches_the_answer": {
-      "value": 0.8791,
+      "value": 0.8404,
       "pass": true
     },
     "unrelated_queries_are_not_degraded": {

@@ -95,10 +95,15 @@ def test_unrelated_queries_do_not_count_as_degraded(summary: dict) -> None:
     assert summary["retrieval"]["degradation_rate_unrelated"] == 0.0
 
 
-def test_each_query_claims_exactly_one_view(summary: dict) -> None:
-    """The slot-subset rule: with CJK bigrams a looser rule claims a dozen views per query."""
+def test_every_query_that_names_a_subject_gets_a_view(summary: dict) -> None:
+    """The channel has to fire on the kind of query a caller writes, not on one tuned to it.
+
+    It no longer claims *exactly* one view per query: matching is on the subject, and several
+    views in the synthetic corpus share one. What must hold is that a query naming a subject
+    a view covers is answered from that view rather than falling through.
+    """
     retrieval = summary["retrieval"]
-    assert retrieval["views_due"] == retrieval["queries"]
+    assert retrieval["views_due"] >= retrieval["queries"]
     assert retrieval["view_hits"] == retrieval["queries"]
 
 

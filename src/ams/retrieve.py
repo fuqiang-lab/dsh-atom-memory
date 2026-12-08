@@ -147,8 +147,8 @@ class Retriever:
     def search(
         self,
         query: str,
+        project_id: str | None,
         *,
-        project_id: str | None = None,
         limit: int = 10,
         depth: int = 0,
         expand: int = 0,
@@ -159,6 +159,14 @@ class Retriever:
         rebuild_views: bool = False,
     ) -> RetrievalResult:
         """Run the pipeline.
+
+        ``project_id`` has no default, and that is invariant 4 talking: the project is the
+        *default* fence, so a caller who forgets it must get a ``TypeError`` rather than a
+        result set drawn from every project. ``None`` still means "no fence", but it now has
+        to be written down — an unfenced search is a decision, not an omission. The design
+        (§8) reserves that case for an explicit cross-project query, which is also why
+        ``maps_to`` is absent from ``EXPANDABLE_EDGES``: the only cross-project edge type is
+        not walked unless someone asks for it by name.
 
         ``depth=0`` is the fast path (recall -> fuse -> prune); ``depth>=1`` adds edge
         expansion between fuse and prune. ``expand`` bounds how many seeds are expanded
@@ -248,18 +256,25 @@ class Retriever:
         limit: int,
         rebuild_views: bool,
     ) -> "_ViewRecall":
-        """L4 as a recall path: a view's evidence facts, when the query names its slot.
+        """L4 as a recall path: a view's evidence facts, when the query names its subject.
 
-        Matching asks the query to contain *every* token of the view's slot names
-        (``derivation.subject`` and ``derivation.predicate``) — not merely one. A looser
-        rule looks reasonable and is not: with CJK bigrams, "插件 状态" shares a token with
-        every view whose subject contains 插, so a one-token rule made 34 views look "due"
-        for 34 queries and then served whichever sorted first. Requiring the full slot means
-        a query claims a view only when it actually names it.
+        Matching asks the query to contain *every* token of the view's subject, and only
+        the subject. Two earlier rules failed in opposite directions:
 
-        The claim skeleton is not used for matching: its remaining words are template filler
-        that no question contains. Views are ranked by how specific the matched slot is, then
-        by id, so the order cannot depend on row order.
+        * "one shared token" claimed 426 views across 34 queries, because with CJK bigrams
+          every subject containing 插 shares a token with 插件, and then served whichever
+          sorted first. It also let a query for the bare subject 插件 claim a view about
+          插件回归, which is a different topic;
+        * "every token of subject *and* predicate" was so strict that views became
+          unreachable. The predicate is a generic relation (状态, 上线), and no real question
+          spells it out — "结算回归有什么经验" never says 状态.
+
+        The subject and nothing else is the line between the two: the subject is what a
+        question names, and the predicate is what a question leaves implicit.
+
+        The claim skeleton is not used for matching at all: its remaining words are template
+        filler that no question contains. Views are ranked by how specific the matched
+        subject is, then by id, so the order cannot depend on row order.
         """
         recall = _ViewRecall()
         tokens = set(query_tokens(query))
@@ -269,9 +284,9 @@ class Retriever:
         scored: list[tuple[int, str, object]] = []
         for kind in (ViewKind.LESSON, ViewKind.PLAYBOOK):
             for view in views_of_kind(self.store, kind, project_id=project_id):
-                slot = _slot_tokens(view)
-                if slot and slot <= tokens:
-                    scored.append((-len(slot), view.view_id, view))
+                subject = _subject_tokens(view)
+                if subject and subject <= tokens:
+                    scored.append((-len(subject), view.view_id, view))
         if not scored:
             return recall
 
@@ -629,18 +644,14 @@ class _ViewRecall:
     rebuilt: bool = False
 
 
-def _slot_tokens(view) -> set[str]:
-    """The words a question would use to name this view's slot.
+def _subject_tokens(view) -> set[str]:
+    """The words a question would use to name this view's subject.
 
-    Only the slot's names, not the claim skeleton: the skeleton's remaining words are
-    template filler that no real question contains, so matching on them would make a view
-    fire on queries that share nothing with its subject.
+    Subject only: the predicate is a generic relation that questions do not spell out, and
+    the claim skeleton's remaining words are template filler. Matching on either turned the
+    channel into something that never fired on a real question.
     """
-    parts = [
-        str(view.derivation.get("subject", "")),
-        str(view.derivation.get("predicate", "")),
-    ]
-    return set(query_tokens(" ".join(part for part in parts if part)))
+    return set(query_tokens(str(view.derivation.get("subject", ""))))
 
 
 _INDUCERS: dict | None = None

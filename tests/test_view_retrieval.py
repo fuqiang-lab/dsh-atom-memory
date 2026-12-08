@@ -111,23 +111,36 @@ def test_a_query_that_names_nothing_is_not_degraded(store: FactStore) -> None:
     assert degradation_rate([result]) == 0.0
 
 
-def test_sharing_one_slot_token_is_not_a_claim(store: FactStore) -> None:
-    """The strict rule: the query must name the whole slot, not one bigram of it.
+def test_a_fragment_of_the_subject_is_not_a_claim(store: FactStore) -> None:
+    """The strict rule: the query must name the whole subject, not one bigram of it.
 
-    With CJK bigrams a one-token rule looks plausible and is not: every view whose subject
-    contains 插 shares a token with "插件", so a single-token overlap claimed a dozen views
-    per query and then served whichever happened to sort first.
+    With CJK bigrams a one-token rule looks plausible and is not: every subject containing
+    插 shares a token with 插件, so a single-token overlap claimed a dozen views per query
+    and then served whichever happened to sort first. A query for 插件 must not claim a view
+    about 插件回归 — those are different topics.
+
+    The subject *is* required in full, but the predicate is not: no real question says 状态.
     """
+    _recurs(store, subject="插件回归")
+    consolidate_and_save(store)
+
+    fragment = _retriever(store).search("插件", project_id="p1")
+    assert fragment.views_due == 0
+    assert fragment.view_hit is False
+
+    full = _retriever(store).search("插件回归", project_id="p1")
+    assert full.views_due == 1
+    assert full.view_hit
+
+
+def test_the_predicate_need_not_be_named(store: FactStore) -> None:
+    """A question names its subject; the relation is what it leaves implicit."""
     _recurs(store)
     consolidate_and_save(store)
 
-    partial = _retriever(store).search("插件 部署", project_id="p1")
-    assert partial.views_due == 0
-    assert partial.view_hit is False
-
-    full = _retriever(store).search("插件 状态", project_id="p1")
-    assert full.views_due == 1
-    assert full.view_hit
+    result = _retriever(store).search("插件 有什么风险", project_id="p1")
+    assert result.views_due == 1
+    assert result.view_hit
 
 
 def test_degradation_rate_counts_only_queries_a_view_claimed(store: FactStore) -> None:
