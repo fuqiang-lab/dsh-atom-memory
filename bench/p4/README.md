@@ -9,6 +9,7 @@ $env:PYTHONPATH="src"; python bench/p4/run.py
 ```
 
 约 0.6 秒。报告写到 `bench/p4/reports/synthetic-v0-p4.json`。
+最近复核：2026-12-08。
 
 ## 检索接入：视图作为第五条召回通道
 

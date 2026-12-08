@@ -12,6 +12,7 @@ $env:PYTHONPATH="src"; python bench/p3/run.py
 
 约 0.7 秒。报告写到 `bench/p3/reports/synthetic-v0-p3.json`。`tests/test_p3_harness.py`
 跑同一个 harness 并把五条判据钉成断言，所以打破它不会只让 bench 脚本失败。
+最近复核：2026-12-08。
 
 ## 结论
 

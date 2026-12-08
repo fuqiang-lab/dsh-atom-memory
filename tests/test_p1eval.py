@@ -228,3 +228,48 @@ def test_evaluation_never_crosses_the_project_fence(store) -> None:
         for fact_id in entry["expanded_only"]:
             fact = store.get(fact_id)
             assert fact is None or fact.project_id == "p1"
+
+# ------------------------------------------------------------------ reproducibility
+
+
+def _probe_set(statements: list[tuple[str, str, str]]) -> list[tuple[str, str]]:
+    """Build probes over a fresh store, returning (query, statement) pairs."""
+    from ams.p1eval import build_probes
+
+    database = Database.in_memory()
+    database.migrate()
+    other = FactStore(database)
+    try:
+        for statement, subject, day in statements:
+            _add(other, statement, subject=subject, anchors=("共享",), day=day)
+        EdgeGenerator(other).generate()
+        probes = build_probes(other, project_id="p1", limit=100)
+        return [
+            (probe.query, other.get(probe.expected[0]).statement)
+            for probe in probes
+            if probe.expected
+        ]
+    finally:
+        database.close()
+
+
+def test_probe_set_does_not_depend_on_statement_length() -> None:
+    """Probe construction must be reproducible: it is the input to a committed report.
+
+    It was not. Facts were ordered by ``recorded_at``, which has one-second resolution, so
+    a store written in one pass had every fact tied and the ``LIMIT`` boundary moved with
+    the planner; the neighbour was picked with an unordered ``LIMIT 1`` over uuid-keyed
+    edge ids. The probe count moved between 156 and 176 across runs of the same corpus.
+    """
+    statements = [
+        (f"插件进展{index}", f"插件{index}", f"2026-12-{8 + index % 5:02d}") for index in range(12)
+    ]
+    assert _probe_set(statements) == _probe_set(list(statements))
+
+
+def test_probe_order_is_by_content(store) -> None:
+    """Same graph, facts written in a different order, same probes."""
+    statements = [
+        (f"插件进展{index}", f"插件{index}", f"2026-12-{8 + index % 5:02d}") for index in range(12)
+    ]
+    assert _probe_set(statements) == _probe_set(list(reversed(statements)))

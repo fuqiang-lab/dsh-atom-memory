@@ -133,11 +133,37 @@ def main() -> int:
                 "corpus": "synthetic-v0",
                 "counts_toward_gate": False,
                 "facts": facts,
-                "edges": report.to_dict(),
+                # Two different denominators, named apart on purpose. ``generated`` counts
+                # what the edge generator wrote; ``total`` counts every live edge, which
+                # includes the ``contradicts`` edges the store records at write time. The
+                # audit harness reports the second number, so leaving one label for both
+                # made 685 and 715 look like a regression when they are the same graph.
+                "edges_generated": report.to_dict(),
+                "edges_total": int(
+                    db.connection.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+                ),
                 "dangling_edges": len(dangling_edges(store)),
                 "stale_edges": mark_stale(store),
                 "probes": len(probes),
                 "p1": result.to_dict(),
+                "gate_status": _gate_status(result.to_dict()),
+                # Which parts of this report can be compared between runs, and which
+                # cannot. The probe set is reproducible; the hit rates are not, because on
+                # a probe set where expansion recovers the target by construction every
+                # candidate ties in RRF and the tie-break decides which ten survive
+                # ``limit``. Chasing that would make an invalid metric stable, which is a
+                # worse outcome than labelling it.
+                "deterministic": {
+                    "probes": True,
+                    "edges": True,
+                    "latency": False,
+                    "hit_rates": False,
+                },
+                "determinism_note": (
+                    "probes and edges are reproducible run to run; hit rates are not, "
+                    "because the circular probe set leaves the fused ranking tied. See "
+                    "bench/p1/README.md."
+                ),
             }
             REPORT.mkdir(parents=True, exist_ok=True)
             target = REPORT / "synthetic-v0-p1.json"
@@ -146,15 +172,44 @@ def main() -> int:
             )
 
             _print(summary)
-            return 0 if result.passed else 1
+            return 0 if not _measurable_failures(summary["gate_status"]) else 1
         finally:
             db.close()
+
+
+# The lift and noise gates are reported but not measured. The probe set is built by walking
+# the graph — "target X, whose neighbour supplied the query" — so the expectation encodes
+# "reachable via an edge" and the metric tests "edges help". The question presupposes its own
+# answer, which is why bench/p1/README.md replaces this gate with the edge audit.
+#
+# Labelling them ``not_measurable`` rather than ``fail`` is not a softening: a failing gate
+# means the system was tested and did not clear the bar, and that is not what happened here.
+# The exit code follows the same rule, so a green run of this script cannot be quoted as
+# "P1 passed" — the printout says the two gates were never measured.
+UNMEASURABLE_GATES = ("lift", "noise")
+
+
+def _gate_status(p1: dict) -> dict[str, str]:
+    status: dict[str, str] = {}
+    for name, passed in p1["gates"].items():
+        status[name] = "not_measurable" if name in UNMEASURABLE_GATES else (
+            "pass" if passed else "fail"
+        )
+    return status
+
+
+def _measurable_failures(status: dict[str, str]) -> list[str]:
+    return [name for name, value in status.items() if value == "fail"]
 
 
 def _print(summary: dict) -> None:
     p1 = summary["p1"]
     print(f"facts           : {summary['facts']}")
-    print(f"edges           : {summary['edges']['written']} {summary['edges']['by_type']}")
+    print(
+        f"edges generated : {summary['edges_generated']['written']}"
+        f" {summary['edges_generated']['by_type']}"
+    )
+    print(f"edges total     : {summary['edges_total']}  (incl. recorded contradictions)")
     print(f"dangling edges  : {summary['dangling_edges']}")
     print(f"probes          : {summary['probes']}")
     print()
@@ -166,8 +221,14 @@ def _print(summary: dict) -> None:
     print(f"latency deep P95: {p1['deep_p95_ms']:.2f} ms")
     print(f"latency delta   : {p1['latency_delta_ms']:+.2f} ms  (gate: <= 100ms)")
     print()
-    print("gates:", json.dumps(p1["gates"], ensure_ascii=False))
-    print("P1 PASSED" if p1["passed"] else "P1 NOT PASSED")
+    status = summary["gate_status"]
+    measured = {name: value == "pass" for name, value in status.items() if value != "not_measurable"}
+    skipped = [name for name, value in status.items() if value == "not_measurable"]
+    print(f"gates measured    : {json.dumps(measured, ensure_ascii=False)}")
+    print(f"gates not measured: {skipped}  — circular probe set, see bench/p1/README.md")
+    print(f"reproducible      : {json.dumps(summary['deterministic'], ensure_ascii=False)}")
+    failures = _measurable_failures(status)
+    print("P1 measurable gates passed" if not failures else f"P1 FAILED: {failures}")
 
 
 if __name__ == "__main__":

@@ -134,7 +134,13 @@ def build_probes(store: FactStore, *, project_id: str, limit: int = 200) -> list
     """
     rows = store.db.connection.execute(
         "SELECT * FROM facts WHERE project_id = ? AND lifecycle = 'active'"
-        " AND validity = 'valid' AND visibility = 'normal' ORDER BY recorded_at LIMIT ?",
+        " AND validity = 'valid' AND visibility = 'normal'"
+        # Ordered by content, not by ``recorded_at``: that column has one-second
+        # resolution, so 564 facts written in one pass are all ties and the ``LIMIT``
+        # boundary lands wherever the planner likes. The probe set is the input to a
+        # committed report, and a bench that changes its own question between runs cannot
+        # be compared with itself.
+        " ORDER BY valid_from, statement, id LIMIT ?",
         (project_id, limit),
     ).fetchall()
     facts = [store._row_to_fact(row) for row in rows]
@@ -143,14 +149,18 @@ def build_probes(store: FactStore, *, project_id: str, limit: int = 200) -> list
     probes: list[Probe] = []
     seen: set[str] = set()
     for fact in facts:
+        # Same reason: without an ORDER BY, ``LIMIT 1`` picks an arbitrary edge, and the
+        # edge ids are uuid4. Ordered by the neighbour's content so two runs over the same
+        # corpus choose the same neighbour.
         neighbours = store.db.connection.execute(
-            "SELECT dst_fact FROM edges WHERE src_fact = ? AND state = 'active'"
-            " LIMIT 1",
+            "SELECT e.dst_fact AS dst FROM edges e JOIN facts f ON f.id = e.dst_fact"
+            " WHERE e.src_fact = ? AND e.state = 'active'"
+            " ORDER BY f.valid_from, f.statement, f.id LIMIT 1",
             (fact.fact_id,),
         ).fetchall()
         if not neighbours:
             continue
-        neighbour = by_id.get(neighbours[0]["dst_fact"])
+        neighbour = by_id.get(neighbours[0]["dst"])
         if neighbour is None or neighbour.fact_id == fact.fact_id:
             continue
         query = _probe_query(neighbour, exclude=fact)

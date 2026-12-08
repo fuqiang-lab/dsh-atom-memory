@@ -92,11 +92,11 @@
     "edited_block": "sess0000-t1-b0",
     "deleted_block": "sess0015-t1-b0",
     "tombstoned": [
-      "f_fafb11c194c74c14",
-      "f_68baab75ea92459d",
-      "f_1e48483eda3a4e36",
-      "f_933c4dacf5e44705",
-      "f_b577b6a9ee7f4596"
+      "f_6d0ee6f71c8740a7",
+      "f_b3157f70fc4b42a3",
+      "f_932a2984166b4c38",
+      "f_64212f76f9d0408b",
+      "f_b5e119d8fab849d7"
     ]
   },
   "automatic_repair": {
@@ -178,8 +178,8 @@
     "changed": true,
     "resolved": false,
     "rebuild_ids": [
-      "rb_6379d1b1d8614ede",
-      "rb_9a8bee2a7abe4c56"
+      "rb_12121703c2cc44e5",
+      "rb_309c0af2bbde4256"
     ],
     "notes": [
       "repair left breaches open: evidence_mismatch"
@@ -230,7 +230,7 @@
     }
   },
   "rollback": {
-    "rebuild_id": "rb_ff517253ab36441c",
+    "rebuild_id": "rb_e06a240ac60c4510",
     "edges_dropped": 709,
     "edges_restored": 684,
     "facts_restored": 564,

@@ -2,7 +2,7 @@
   "corpus": "synthetic-v0",
   "counts_toward_gate": false,
   "facts": 564,
-  "edges": {
+  "edges_generated": {
     "proposed": 685,
     "written": 685,
     "skipped_duplicate": 0,
@@ -11,24 +11,25 @@
       "same_entity": 653
     }
   },
-  "dangling_edges": 30,
+  "edges_total": 715,
+  "dangling_edges": 0,
   "stale_edges": 0,
-  "probes": 163,
+  "probes": 176,
   "p1": {
-    "probes": 163,
+    "probes": 176,
     "top_k": 10,
-    "flat_hit_rate": 0.0184,
-    "deep_hit_rate": 0.0368,
-    "lift_pp": 1.84,
-    "expansion_noise": 0.875,
-    "flat_p95_ms": 9.71,
-    "deep_p95_ms": 10.17,
+    "flat_hit_rate": 0.0227,
+    "deep_hit_rate": 0.0284,
+    "lift_pp": 0.57,
+    "expansion_noise": 0.9524,
+    "flat_p95_ms": 9.98,
+    "deep_p95_ms": 10.44,
     "latency_delta_ms": 0.46,
     "counts": {
-      "flat_hits": 3,
-      "deep_hits": 6,
-      "expanded_only": 24,
-      "expanded_noise": 21
+      "flat_hits": 4,
+      "deep_hits": 5,
+      "expanded_only": 21,
+      "expanded_noise": 20
     },
     "gates": {
       "lift": false,
@@ -36,5 +37,17 @@
       "latency": true
     },
     "passed": false
-  }
+  },
+  "gate_status": {
+    "lift": "not_measurable",
+    "noise": "not_measurable",
+    "latency": "pass"
+  },
+  "deterministic": {
+    "probes": true,
+    "edges": true,
+    "latency": false,
+    "hit_rates": false
+  },
+  "determinism_note": "probes and edges are reproducible run to run; hit rates are not, because the circular probe set leaves the fused ranking tied. See bench/p1/README.md."
 }
