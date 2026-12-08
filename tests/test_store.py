@@ -196,6 +196,31 @@ def test_contradiction_across_attribution_is_not_flagged(store: FactStore) -> No
     assert other.contradiction_with == ()
 
 
+def test_contradiction_edge_cites_the_contradicting_block(store: FactStore) -> None:
+    """A contradiction is the one edge type a reader checks by hand, so it must cite.
+
+    It used to be written with ``evidence_ref`` NULL, which made all 30 contradiction
+    edges in the synthetic corpus unciteable and made the "dangling edge" metric look
+    like a source-change problem when it was really a write-path one.
+    """
+    store.add(make(store))
+    clash = store.add(make(store, statement="插件周五上线", object_="周五", sources=[BLOCK2]))
+    assert clash.status == "collided_contradiction"
+    row = store.db.connection.execute(
+        "SELECT evidence_ref FROM edges WHERE etype = 'contradicts'"
+    ).fetchone()
+    assert row["evidence_ref"] == "s1-t2-b0"
+
+
+def test_contradiction_edge_is_not_counted_as_dangling(store: FactStore) -> None:
+    from ams.edges import dangling_edges, unreferenced_edges
+
+    store.add(make(store))
+    store.add(make(store, statement="插件周五上线", object_="周五", sources=[BLOCK2]))
+    assert dangling_edges(store) == []
+    assert unreferenced_edges(store) == []
+
+
 # -------------------------------------------------------------- block lookups
 
 
@@ -226,6 +251,18 @@ def test_supersede_unknown_fact_is_rejected(store: FactStore) -> None:
     old = store.add(make(store))
     with pytest.raises(ProvenanceError):
         supersede_fact(store, old.fact.fact_id, "f_missing")
+
+
+def test_supersede_edge_cites_the_replacing_block(store: FactStore) -> None:
+    old = store.add(make(store))
+    new = store.add(
+        make(store, object_="周五", sources=[BLOCK2], valid_from="2026-12-09T10:00:00Z")
+    )
+    supersede_fact(store, old.fact.fact_id, new.fact.fact_id)
+    row = store.db.connection.execute(
+        "SELECT evidence_ref FROM edges WHERE etype = 'supersedes'"
+    ).fetchone()
+    assert row["evidence_ref"] == "s1-t2-b0"
 
 
 def test_record_edge_is_idempotent(store: FactStore) -> None:

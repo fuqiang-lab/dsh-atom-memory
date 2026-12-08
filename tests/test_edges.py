@@ -373,6 +373,72 @@ def test_generated_edges_are_never_dangling(store) -> None:
     assert dangling_edges(store) == []
 
 
+# ------------------------------------------------------------- determinism (P3)
+
+
+def _edge_statements(specs) -> list[tuple[str, str, str]]:
+    """Generate a graph over ``specs`` in the given order and report it by statement.
+
+    Statements rather than fact ids, because the ids carry a random uuid: comparing them
+    would report "different" for two runs that chose the same edges.
+    """
+    database = Database.in_memory()
+    database.migrate()
+    other = FactStore(database)
+    try:
+        for spec in specs:
+            _add(other, **spec)
+        EdgeGenerator(other).generate()
+        rows = database.connection.execute(
+            "SELECT a.statement AS src, b.statement AS dst, e.etype AS etype FROM edges e"
+            " JOIN facts a ON a.id = e.src_fact JOIN facts b ON b.id = e.dst_fact"
+        ).fetchall()
+        return sorted((row["src"], row["dst"], row["etype"]) for row in rows)
+    finally:
+        database.close()
+
+
+def _hub_specs() -> list[dict[str, object]]:
+    """More facts on one anchor than the hub cap, plus a second anchor on a subset.
+
+    Both mechanisms have to be exercised: ``_closest`` only fires past the hub cap, and
+    the per-fact cap only competes across anchors when facts carry several.
+    """
+    specs: list[dict[str, object]] = []
+    for index in range(16):
+        specs.append(
+            {
+                "statement": f"热点进展{index}",
+                "subject": f"热点分支{index}",
+                "anchors": ("热点", "beta" if index % 3 == 0 else "热点"),
+                "day": f"2026-12-{8 + index % 5:02d}",
+            }
+        )
+    return specs
+
+
+def test_edge_generation_does_not_depend_on_insertion_order() -> None:
+    """A cap that depends on visit order is not a cap, it is a coin flip.
+
+    Two runs over the synthetic corpus produced 654 and 657 ``same_entity`` edges: the
+    per-fact cap admitted whichever pairs happened to be discovered first, and discovery
+    order followed the row order of the fact query. Repair cannot be idempotent on top of
+    a generator that is not reproducible, so P3 starts here.
+    """
+    specs = _hub_specs()
+    assert _edge_statements(specs) == _edge_statements(list(reversed(specs)))
+
+
+def test_edge_generation_is_repeatable_within_one_store(store) -> None:
+    for spec in _hub_specs():
+        _add(store, **spec)
+    first = EdgeGenerator(store).generate()
+    second = EdgeGenerator(store).generate()
+    assert first.written > 0
+    assert second.written == 0
+    assert second.skipped_duplicate == second.proposed
+
+
 # ------------------------------------------------------- expansion integration
 
 

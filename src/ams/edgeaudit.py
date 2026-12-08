@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from ams.edges import dangling_edges, unreferenced_edges
 from ams.store import FactStore
 
 # Edge types that assert "these two facts are the same thing". A contradiction joined by
@@ -68,6 +69,7 @@ class EdgeAuditReport:
     max_degree: int = 0
     degree_p95: float = 0.0
     dangling: int = 0
+    unreferenced: int = 0
     per_type: dict[str, int] = field(default_factory=dict)
     samples: list[dict[str, str]] = field(default_factory=list)
 
@@ -188,12 +190,8 @@ def audit_edges(
         }
         for verdict in verdicts[:sample_limit]
     ]
-    report.dangling = int(
-        store.db.connection.execute(
-            "SELECT COUNT(*) FROM edges e WHERE e.state='active' AND (e.evidence_ref IS NULL"
-            " OR e.evidence_ref NOT IN (SELECT block_id FROM fact_sources))"
-        ).fetchone()[0]
-    )
+    report.dangling = len(dangling_edges(store))
+    report.unreferenced = len(unreferenced_edges(store))
     return report
 
 

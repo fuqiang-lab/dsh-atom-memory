@@ -123,6 +123,18 @@ def _day(value: str | None) -> date | None:
         return None
 
 
+def _fact_order(fact: Fact) -> tuple[str, str, str, str]:
+    """Content-based identity order, used wherever the generator needs a tiebreak.
+
+    Sorting on ``fact_id`` looked deterministic and was not: ids are uuid4, so they order
+    differently in every database. Every tiebreak therefore has to be made of content —
+    when it is, the same corpus yields the same graph from any insertion order, which is
+    what makes a full rebuild a *reproduction* of the graph rather than a new one.
+    """
+    block = fact.sources[0].block_id if fact.sources else ""
+    return (fact.valid_from or "", fact.statement, block, fact.fact_id)
+
+
 def _evidence(fact: Fact) -> str:
     """The block id an edge cites.
 
@@ -132,6 +144,27 @@ def _evidence(fact: Fact) -> str:
     if not fact.sources:
         return ""
     return fact.sources[0].block_id
+
+
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    """One admissible ``same_entity`` pair and the strength of the reading that found it."""
+
+    left: Fact
+    right: Fact
+    overlap: int
+
+
+def _candidate_order(candidate: _Candidate) -> tuple:
+    """Total order over candidates, so the per-fact cap admits the same pairs every run.
+
+    Strongest reading first (more shared anchors), then nearest in time, then by content
+    to break the remaining ties. Without the content tiebreak the sort is still ambiguous
+    for the symmetric case, and an ambiguous sort is what makes a cap non-reproducible.
+    """
+    left_day, right_day = _day(candidate.left.valid_from), _day(candidate.right.valid_from)
+    gap = abs((left_day - right_day).days) if left_day and right_day else 10**6
+    return (-candidate.overlap, gap, _fact_order(candidate.left), _fact_order(candidate.right))
 
 
 class EdgeGenerator:
@@ -187,9 +220,11 @@ class EdgeGenerator:
     def _linkable_facts(self) -> list[Fact]:
         rows = self.db.connection.execute(
             "SELECT * FROM facts WHERE lifecycle = 'active' AND validity = 'valid'"
-            " AND visibility = 'normal' ORDER BY valid_from, recorded_at"
+            " AND visibility = 'normal'"
         ).fetchall()
-        return [self.store._row_to_fact(row) for row in rows]
+        # Sorted in Python, not by SQL: the tiebreak has to be content (``_fact_order``),
+        # and part of that content - the first source block id - lives in another table.
+        return sorted((self.store._row_to_fact(row) for row in rows), key=_fact_order)
 
     def _exists(self, proposal: EdgeProposal) -> bool:
         row = self.db.connection.execute(
@@ -216,6 +251,14 @@ class EdgeGenerator:
         contradicted fact as corroboration, which is the one thing invariant 5 forbids.
         On the synthetic corpus this rule accounted for 90% of the generator's errors:
         every labelled contradiction shares an anchor by construction.
+
+        **Enumerate, then admit.** Candidates are collected for every anchor first and
+        the per-fact cap is applied afterwards to the candidates in a fixed order. Doing
+        it in one pass — capping as pairs are discovered — made the output depend on the
+        order anchors happened to be visited in, and therefore on the row order the fact
+        query returned: two runs over the same table produced 654 and 657 edges. A cap
+        that is not order-independent cannot be repaired idempotently, so P3 requires
+        this shape.
         """
         conflicts = self._conflicting_pairs()
         by_anchor: dict[str, list[Fact]] = defaultdict(list)
@@ -227,16 +270,12 @@ class EdgeGenerator:
                 if normalised:
                     by_anchor[normalised].append(fact)
 
-        proposals: list[EdgeProposal] = []
-        seen: set[tuple[str, str]] = set()
-        # Neighbours kept per fact, across every anchor. The cap is per fact rather
-        # than per anchor group, because a fact with several popular anchors would
-        # otherwise collect a full quota from each and end up in the hundreds.
-        neighbours: dict[str, list[str]] = defaultdict(list)
-        for anchor, group in by_anchor.items():
+        candidates: dict[tuple[str, str], _Candidate] = {}
+        for anchor in sorted(by_anchor):
+            group = by_anchor[anchor]
             if len(group) < 2:
                 continue
-            ordered = sorted(group, key=lambda f: (f.valid_from or "", f.fact_id))
+            ordered = sorted(group, key=_fact_order)
             # A hub anchor links only its nearest neighbours. See ENTITY_HUB_CAP: an
             # uncapped hub makes the graph complete, and expansion over a complete graph
             # is a full table scan wearing a costume.
@@ -258,31 +297,43 @@ class EdgeGenerator:
                     overlap = self._anchor_overlap(left, right)
                     if overlap < self.min_overlap:
                         continue
-                    pair = (left.fact_id, right.fact_id)
-                    if pair in seen:
-                        continue
-                    # The pairwise cap stops the group-of-N problem: capping the group
-                    # at 12 still yields up to 66 edges per anchor, which is what made
-                    # the graph dense in the first place.
-                    if len(neighbours[left.fact_id]) >= self.pairwise_cap:
-                        continue
-                    if len(neighbours[right.fact_id]) >= self.pairwise_cap:
-                        continue
-                    seen.add(pair)
-                    neighbours[left.fact_id].append(right.fact_id)
-                    neighbours[right.fact_id].append(left.fact_id)
-                    proposals.append(
-                        EdgeProposal(
-                            src_fact=left.fact_id,
-                            dst_fact=right.fact_id,
-                            etype="same_entity",
-                            # Confidence falls as the gap grows: a link between facts a
-                            # week apart is weaker evidence of relatedness than one made
-                            # in the same session.
-                            confidence=self._entity_confidence(left, right, overlap),
-                            evidence_ref=_evidence(left) or _evidence(right),
+                    previous = candidates.get((left.fact_id, right.fact_id))
+                    if previous is None:
+                        candidates[(left.fact_id, right.fact_id)] = _Candidate(
+                            left, right, overlap
                         )
-                    )
+                    elif overlap > previous.overlap:
+                        # Two anchors agree on the same pair: keep the stronger reading
+                        # rather than whichever was met first.
+                        candidates[(left.fact_id, right.fact_id)] = _Candidate(
+                            left, right, overlap
+                        )
+
+        proposals: list[EdgeProposal] = []
+        # Per fact, across every anchor. The cap is per fact rather than per anchor group,
+        # because a fact with several popular anchors would otherwise collect a full quota
+        # from each and end up in the hundreds.
+        neighbours: dict[str, list[str]] = defaultdict(list)
+        for candidate in sorted(candidates.values(), key=_candidate_order):
+            left, right = candidate.left, candidate.right
+            if len(neighbours[left.fact_id]) >= self.pairwise_cap:
+                continue
+            if len(neighbours[right.fact_id]) >= self.pairwise_cap:
+                continue
+            neighbours[left.fact_id].append(right.fact_id)
+            neighbours[right.fact_id].append(left.fact_id)
+            proposals.append(
+                EdgeProposal(
+                    src_fact=left.fact_id,
+                    dst_fact=right.fact_id,
+                    etype="same_entity",
+                    # Confidence falls as the gap grows: a link between facts a
+                    # week apart is weaker evidence of relatedness than one made
+                    # in the same session.
+                    confidence=self._entity_confidence(left, right, candidate.overlap),
+                    evidence_ref=_evidence(left) or _evidence(right),
+                )
+            )
         return proposals
 
     def _conflicting_pairs(self) -> set[frozenset[str]]:
@@ -391,10 +442,11 @@ class EdgeGenerator:
             buckets[(fact.project_id, fact.subject_norm, fact.predicate_norm)].append(fact)
 
         proposals: list[EdgeProposal] = []
-        for group in buckets.values():
+        for key in sorted(buckets):
+            group = buckets[key]
             if len(group) < 2:
                 continue
-            ordered = sorted(group, key=lambda f: (f.valid_from or "", f.recorded_at or ""))
+            ordered = sorted(group, key=_fact_order)
             for earlier, later in zip(ordered, ordered[1:]):
                 if earlier.fact_id == later.fact_id:
                     continue
@@ -415,25 +467,45 @@ class EdgeGenerator:
 
 
 def dangling_edges(store: FactStore) -> list[dict[str, object]]:
-    """Edges whose ``evidence_ref`` no longer names a live fact source.
+    """Edges citing a block that no longer exists — a *source-change* defect.
 
-    This is the P1 slice of the P3 consistency metric: an edge that cites a block
-    nothing depends on any more cannot be audited, so it is counted rather than
-    silently kept.
+    Two different things used to be counted here, and conflating them hid a write-path
+    bug behind a source-change metric:
+
+    * a cited block that vanished from ``fact_sources`` — the source changed under the
+      edge (this function);
+    * an edge written with no ``evidence_ref`` at all — the writer never cited anything
+      (``unreferenced_edges``).
+
+    Only the first is what "悬空边" means, so only the first is gated. The second is
+    reported separately and is expected to be zero.
     """
-    rows = store.db.connection.execute(
-        "SELECT e.id, e.src_fact, e.dst_fact, e.etype, e.evidence_ref FROM edges e"
-        " WHERE e.state = 'active'"
-    ).fetchall()
     known = {
         row["block_id"]
         for row in store.db.connection.execute("SELECT block_id FROM fact_sources").fetchall()
     }
     return [
         dict(row)
-        for row in rows
-        if not row["evidence_ref"] or row["evidence_ref"] not in known
+        for row in _active_edges(store)
+        if row["evidence_ref"] and row["evidence_ref"] not in known
     ]
+
+
+def unreferenced_edges(store: FactStore) -> list[dict[str, object]]:
+    """Active edges that cite no block at all — a *write-path* defect.
+
+    Every edge type must be citeable, so this list being non-empty always means a writer
+    bypassed ``record_edge``'s evidence argument. It is not repaired by relinking,
+    because there is nothing to relink to.
+    """
+    return [dict(row) for row in _active_edges(store) if not row["evidence_ref"]]
+
+
+def _active_edges(store: FactStore) -> list:
+    return store.db.connection.execute(
+        "SELECT e.id, e.src_fact, e.dst_fact, e.etype, e.evidence_ref FROM edges e"
+        " WHERE e.state = 'active'"
+    ).fetchall()
 
 
 def stale_edges(store: FactStore) -> list[str]:

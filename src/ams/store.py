@@ -360,20 +360,27 @@ class FactStore:
 
         ``resolution`` stays NULL on purpose: design invariant 5 says contradictions are
         surfaced and co-presented, never silently arbitrated.
+
+        ``evidence_ref`` cites the *new* fact's block, because that block is what makes
+        the contradiction observable: it is the block that asserts a different object for
+        the same slot. Leaving it NULL made every contradiction edge unciteable, which is
+        the one edge type a reader most needs to check by hand.
         """
+        evidence_ref = fact.sources[0].block_id if fact.sources else None
         with self.db.transaction() as connection:
             for other_id in others:
                 connection.execute(
                     "INSERT OR IGNORE INTO edges"
                     " (id, src_fact, dst_fact, etype, confidence, project_id, state,"
-                    "  resolution, created_by, created_at)"
-                    " VALUES (?,?,?,'contradicts',?,?,'active',NULL,'extractor',?)",
+                    "  resolution, created_by, evidence_ref, created_at)"
+                    " VALUES (?,?,?,'contradicts',?,?,'active',NULL,'extractor',?,?)",
                     (
                         f"e_{uuid.uuid4().hex[:16]}",
                         fact.fact_id,
                         other_id,
                         0.5,
                         fact.project_id,
+                        evidence_ref,
                         now_iso(),
                     ),
                 )
@@ -512,10 +519,21 @@ def supersede_fact(store: FactStore, old_id: str, new_id: str) -> None:
         connection.execute(
             "UPDATE facts SET validity = ? WHERE id = ?", (str(fact.validity), old_id)
         )
+        # Cite the block that does the superseding, same rule as ``contradicts``: the
+        # edge must point at the evidence that justifies it, or the graph becomes
+        # unauditable the moment someone asks "on what grounds?".
+        new_sources = store.sources(new_id)
         connection.execute(
             "INSERT OR IGNORE INTO edges"
             " (id, src_fact, dst_fact, etype, confidence, project_id, state,"
-            "  resolution, created_by, created_at)"
-            " VALUES (?,?,?,'supersedes',1.0,?,'active',NULL,'extractor',?)",
-            (f"e_{uuid.uuid4().hex[:16]}", new_id, old_id, fact.project_id, now_iso()),
+            "  resolution, created_by, evidence_ref, created_at)"
+            " VALUES (?,?,?,'supersedes',1.0,?,'active',NULL,'extractor',?,?)",
+            (
+                f"e_{uuid.uuid4().hex[:16]}",
+                new_id,
+                old_id,
+                fact.project_id,
+                new_sources[0].block_id if new_sources else None,
+                now_iso(),
+            ),
         )
