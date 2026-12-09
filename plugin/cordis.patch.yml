@@ -1,0 +1,63 @@
+# dsh-atom-memory bundle layer.
+#
+# Inserts the AMS memory hooks into the running plugin tree. The plugin owns three triggers and
+# AMS owns everything they write:
+#
+#   session start  → recall active tasks + recent work, inject one brief
+#   compaction     → write a checkpoint note before the context is replaced
+#   「记住…」      → hand the instruction to AMS, which extracts and stores the facts
+#
+# AMS is reached over MCP: two servers on one database, one read-only for the model and one
+# narrowed to `hook_remember`/`hook_checkpoint` for the hooks.
+#
+# `server.python` must be an interpreter that can import AMS — `ams` is installed editable from
+# this repository, so this is the Python whose user site holds that `.pth`. The Host spawns MCP
+# children with a scrubbed environment, so nothing here is inherited: every value below is
+# explicit. `ams.llmApiKey` takes either a literal key or the NAME of an environment variable
+# (which is resolved in this process, not in the child).
+#
+# The side LLM has no default on purpose — AMS will not fall back to the session model (G2). If
+# `ams.llmEndpoint`/`ams.llmModel` are empty the plugin still starts, but the write hooks are
+# turned off with a logged reason rather than retried every turn.
+- insert:
+    - id: atom-memory
+      name: dsh-atom-memory
+      config:
+        enabled: true
+        server:
+          python: python
+          db: ams.sqlite3
+          readWrite: true
+        ams:
+          pythonPath: ''
+          # No defaults: a fresh clone has no side LLM to point at, and shipping one
+          # deployment's private endpoint would be wrong for everyone else. Set these to
+          # your own OpenAI-compatible /v1 endpoint and model, e.g.
+          #   llmEndpoint: http://127.0.0.1:8888/v1
+          #   llmModel: deepseek-v4.1-flash
+          # Until they are set the plugin still starts, but the write hooks stay off.
+          llmEndpoint: ''
+          llmModel: ''
+          # Either a literal key or the NAME of an environment variable, resolved in this
+          # process rather than in the MCP child.
+          llmApiKey: ''
+          # Empty: see the note at the top. Declaring the session endpoint here would make AMS
+          # refuse every write hook whenever the two resolve to the same host (G2).
+          sessionLlmEndpoint: ''
+        project:
+          id: global
+          scope: global
+        brief:
+          enabled: true
+          limit: 8
+          tokens: 1200
+        checkpoint:
+          enabled: true
+          onCompaction: true
+          onTurn: false
+          thresholdChars: 6000
+          tailMessages: 8
+          tailChars: 4000
+        remember:
+          enabled: true
+          confirm: true

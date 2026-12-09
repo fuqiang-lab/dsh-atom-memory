@@ -1,0 +1,164 @@
+/**
+ * dsh-atom-memory — the DSH half of the AMS memory system.
+ *
+ * Three hooks, one rule each:
+ *
+ *   session start  → recall active tasks and recent work into one brief
+ *   turn settling  → (opt-in) a checkpoint note while the transcript is still cheap
+ *   compaction     → a checkpoint note before the context is replaced
+ *   「记住…」      → hand the instruction to AMS, which extracts and stores the facts
+ *
+ * AMS is a separate process reached over MCP. This plugin owns *when*; AMS owns *what*, which
+ * is why nothing here composes a fact, picks a citation or talks to a model.
+ *
+ * Neither MCP server is fatal: a Harness whose memory is down is still a working Harness, and
+ * each hook degrades to "no memory" with a recorded reason.
+ */
+
+import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
+
+import { configProblems, resolveConfig } from './src/config.js';
+import { installHooks } from './src/hooks.js';
+import { resolveProfilePath } from './src/profile.js';
+import { installProfileTool } from './src/profile-tool.js';
+import { createHostApi } from './src/settings-api.js';
+import { registerSettingsRoute } from './src/settings-route.js';
+import { READ_SERVER, WRITE_SERVER, serverEntries, serverState } from './src/transport.js';
+
+export const name = 'dsh-atom-memory';
+
+/**
+ * `mcpManager` mounts the two AMS servers; `tools` is how the hooks call them; `agents` is how
+ * a `session/event` finds the agent that owns the session; `webServer` carries the settings
+ * route the Client half talks to; `configEditor` is the only supported way to persist a
+ * settings-page change back into this plugin's profile row.
+ *
+ * Cordis declares dependencies as required-only (`inject` is a name list, or a name→intercept
+ * map), and reading an undeclared Service throws instead of yielding `undefined`. So `webServer`
+ * must be declared to be read at all; `registerSettingsRoute` still tolerates a web server that
+ * registers nothing, and a composition that has none fails here rather than half-loading with a
+ * settings page that can never answer.
+ */
+export const inject = ['mcpManager', 'tools', 'agents', 'webServer', 'configEditor'];
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error ?? 'unknown error');
+}
+
+/**
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {object} rawConfig the bundle row's config
+ * @returns {() => object} a status reader, for a settings surface or a `dsh` command
+ */
+export function apply(ctx, rawConfig) {
+  const logger = ctx.logger ?? console;
+  const config = resolveConfig(rawConfig, { home: homedir() });
+  if (!config.enabled) {
+    logger.info?.('ams: disabled by config');
+    return () => ({ enabled: false });
+  }
+
+  for (const problem of configProblems(config) ?? []) logger.warn?.(`ams: ${problem}`);
+
+  // A write hook whose side LLM is missing would fail on every 记住 and every checkpoint, so it
+  // is turned off here — once, with the reason — instead of being retried every turn.
+  if (!(config.ams.llmEndpoint && config.ams.llmModel)) {
+    config.remember.enabled = false;
+    config.checkpoint.enabled = false;
+  }
+
+  const entries = serverEntries(config);
+  try {
+    ctx.mcpManager.register(READ_SERVER, entries.read);
+    if (config.server.readWrite) ctx.mcpManager.register(WRITE_SERVER, entries.write);
+  } catch (error) {
+    // A collision with a configured server of the same name is a deployment mistake worth
+    // naming; the plugin stays loaded so the message is visible instead of a silent no-op.
+    logger.warn?.(`ams: could not register the memory servers: ${errorText(error)}`);
+    return () => ({ enabled: true, registered: false, error: errorText(error) });
+  }
+
+  const hooks = installHooks({ ctx, config, logger });
+  ctx.effect(() => () => {
+    // The MCP registrations are effects of this plugin's own fiber and unwind with it; the
+    // hooks' listeners are not effects, so they are dropped explicitly.
+    hooks.dispose();
+  }, 'dsh-atom-memory: hook lifetime');
+
+  const profilePath = resolveProfilePath({
+    configured: config.profile.file,
+    dbPath: config.server.db,
+    home: homedir(),
+  });
+
+  logger.info?.(
+    `ams: memory at ${config.server.db}, project fence "${config.project.id || config.project.scope}" `
+      + `(brief ${onOff(config.brief.enabled)}, checkpoint ${config.checkpoint.enabled ? (config.checkpoint.onTurn ? 'turn+compaction' : 'compaction') : 'off'}, `
+      + `记住 ${onOff(config.remember.enabled)}), user profile at ${profilePath}`,
+  );
+
+  // The user profile tool is registered asynchronously because `@deepseek-ai/dsh-tools` is
+  // resolved at load rather than imported: the plugin must keep working (minus this tool) in a
+  // composition that does not provide it.
+  let disposeProfileTool = () => {};
+  installProfileTool({ ctx, logger, profilePath })
+    .then((dispose) => {
+      disposeProfileTool = dispose;
+    })
+    .catch((error) => logger.warn?.(`ams: user profile tool unavailable: ${errorText(error)}`));
+  ctx.effect(() => () => {
+    disposeProfileTool();
+  }, 'dsh-atom-memory: user profile tool lifetime');
+
+  /** What this plugin is doing, and what each session has done so far. */
+  const status = () => ({
+    enabled: true,
+    registered: true,
+    db: config.server.db,
+    project: config.project.id || `(${config.project.scope})`,
+    profile: profilePath,
+    servers: {
+      [READ_SERVER]: serverState(ctx.mcpManager, READ_SERVER),
+      [WRITE_SERVER]: config.server.readWrite ? serverState(ctx.mcpManager, WRITE_SERVER) : 'not registered',
+    },
+    sessions: hooks.snapshot(),
+  });
+
+  // The settings page reaches these methods over the plugin's own loopback route, registered just
+  // below. The map is rebuilt for every activation, so a reload can never leave the page talking
+  // to a handler that closed over a config nobody holds any more.
+  const settingsApi = createHostApi({ ctx, config, logger, profilePath, status });
+
+  // Unguessable per-activation path segment: a page that learns it also had to be told by this
+  // fiber, so the route stops answering the moment the plugin reloads or stops.
+  const routeToken = randomBytes(16).toString('hex');
+  const disposeRoute = registerSettingsRoute({ ctx, handlers: settingsApi, logger, token: routeToken });
+  ctx.effect(() => () => {
+    disposeRoute();
+  }, 'dsh-atom-memory: settings route lifetime');
+
+  // A service, when this composition provides services: a settings page or a command can read
+  // the same status without reaching into the plugin's closures.
+  try {
+    ctx.provide?.('amsMemory', {
+      status,
+      hooks,
+      config,
+      profilePath,
+      settingsApi,
+      // Where the Client half should send its requests. The page only needs the path — it shares
+      // the web server's origin — but publishing the whole descriptor keeps the token in one place.
+      settingsRoute: { path: `/plugin/dsh-atom-memory/${routeToken}`, token: routeToken },
+    });
+  } catch (error) {
+    logger.warn?.(`ams: could not publish the amsMemory service: ${errorText(error)}`);
+  }
+  return status;
+}
+
+function onOff(value) {
+  return value ? 'on' : 'off';
+}
+
+export { configProblems, resolveConfig, installHooks, serverEntries, registerSettingsRoute };

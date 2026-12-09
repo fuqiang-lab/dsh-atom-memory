@@ -1,0 +1,106 @@
+/**
+ * Configuration resolution, against the failures that only show up in a real install.
+ *
+ * The plugin is configured from `cordis.patch.yml` inside a profile, where every value is
+ * optional and a missing one must fall back to a working default rather than to `undefined`.
+ * The two cases that have actually bitten during development are covered here: a relative
+ * database path resolving against a changing working directory, and the side LLM being
+ * silently unconfigured (AMS has no default endpoint on purpose — G2).
+ */
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { configProblems, resolveConfig } from '../src/config.js';
+
+const HOME = process.platform === 'win32' ? 'C:\\Users\\demo' : '/home/demo';
+
+test('an empty config still produces a complete, usable one', () => {
+  const config = resolveConfig({}, { home: HOME });
+  assert.equal(config.enabled, true);
+  assert.equal(config.server.readWrite, true);
+  // A default database, so the plugin does something useful before anyone configures it.
+  assert.ok(config.server.db.length > 0);
+  assert.equal(config.checkpoint.enabled, true);
+  assert.equal(config.checkpoint.onCompaction, true);
+  // Off: a checkpoint costs a side-LLM call, and a turn that waits on one is a slow turn.
+  assert.equal(config.checkpoint.onTurn, false);
+  assert.ok(config.checkpoint.thresholdChars >= 500);
+});
+
+test('a relative database path resolves against home, not the working directory', () => {
+  const config = resolveConfig({ server: { db: 'memory/ams.sqlite3' } }, { home: HOME });
+  assert.ok(config.server.db.startsWith(HOME), config.server.db);
+  assert.ok(config.server.db.endsWith('memory/ams.sqlite3') || config.server.db.endsWith('memory\\ams.sqlite3'));
+});
+
+test('an absolute database path is kept exactly', () => {
+  const db = process.platform === 'win32' ? 'D:\\data\\ams.sqlite3' : '/data/ams.sqlite3';
+  assert.equal(resolveConfig({ server: { db } }, { home: HOME }).server.db, db);
+});
+
+test('the side LLM falls back to the AMS environment, and stays unset otherwise', () => {
+  const saved = { ...process.env };
+  try {
+    delete process.env.AMS_SIDE_LLM_ENDPOINT;
+    delete process.env.AMS_SIDE_LLM_MODEL;
+    const bare = resolveConfig({}, { home: HOME });
+    assert.equal(bare.ams.llmEndpoint, '');
+    // An unconfigured side LLM is reported, not guessed at: AMS deliberately has no default.
+    assert.ok(
+      configProblems(bare).some((problem) => /side LLM/i.test(problem)),
+      configProblems(bare).join(' | '),
+    );
+
+    process.env.AMS_SIDE_LLM_ENDPOINT = 'http://side/v1';
+    process.env.AMS_SIDE_LLM_MODEL = 'summariser';
+    const inherited = resolveConfig({}, { home: HOME });
+    assert.equal(inherited.ams.llmEndpoint, 'http://side/v1');
+    assert.equal(inherited.ams.llmModel, 'summariser');
+  } finally {
+    process.env = saved;
+  }
+});
+
+test('an explicit config wins over the environment', () => {
+  const saved = { ...process.env };
+  try {
+    process.env.AMS_SIDE_LLM_ENDPOINT = 'http://from-env/v1';
+    const config = resolveConfig({ ams: { llmEndpoint: 'http://from-config/v1' } }, { home: HOME });
+    assert.equal(config.ams.llmEndpoint, 'http://from-config/v1');
+  } finally {
+    process.env = saved;
+  }
+});
+
+test('numbers out of range are clamped rather than passed through', () => {
+  const config = resolveConfig({ checkpoint: { tailMessages: 900, minTurnGap: 0 } }, { home: HOME });
+  assert.ok(config.checkpoint.tailMessages <= 40, String(config.checkpoint.tailMessages));
+  assert.ok(config.checkpoint.minTurnGap >= 1, String(config.checkpoint.minTurnGap));
+});
+
+test('a project scope other than directory stays global', () => {
+  assert.equal(resolveConfig({ project: { scope: 'directory' } }, { home: HOME }).project.scope, 'directory');
+  // A typo must not silently switch the fence: global is the safe answer.
+  assert.equal(resolveConfig({ project: { scope: 'direktory' } }, { home: HOME }).project.scope, 'global');
+});
+
+test('an API key may be given literally or by the name of the variable holding it', () => {
+  const saved = { ...process.env };
+  try {
+    process.env.DGX_CLUSTER_API_KEY = 'sk-from-env-1234567890';
+    // A variable name is resolved through the process environment...
+    assert.equal(
+      resolveConfig({ ams: { llmApiKey: 'DGX_CLUSTER_API_KEY' } }, { home: HOME }).ams.llmApiKey,
+      'sk-from-env-1234567890',
+    );
+    // ...and a literal key is passed through untouched, which is the only option when the Host
+    // has scrubbed the variable out of the child environment.
+    assert.equal(
+      resolveConfig({ ams: { llmApiKey: 'sk-literal-key-abcdefgh' } }, { home: HOME }).ams.llmApiKey,
+      'sk-literal-key-abcdefgh',
+    );
+  } finally {
+    process.env = saved;
+  }
+});

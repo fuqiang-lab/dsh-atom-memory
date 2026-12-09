@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <!-- A node graph inside a bookmark: AMS remembers facts and the edges between them. -->
+  <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>
+  <circle cx="9.5" cy="8.5" r="1.4"/>
+  <circle cx="14.5" cy="8.5" r="1.4"/>
+  <circle cx="12" cy="12" r="1.4"/>
+  <path d="M10.6 9.6 11.2 11M13.4 9.6 12.8 11"/>
+</svg>

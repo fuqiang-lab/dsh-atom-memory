@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AMS memory",
+    "description": "Injects a memory brief at session start, writes a checkpoint note before compaction, and remembers what you explicitly ask it to — through the AMS memory system over MCP."
+  },
+  "nav": "Memory"
+}
