@@ -68,7 +68,7 @@ variable, and resolves the name in the Host process before handing the value to 
 
 ```powershell
 # 1. Make the package resolvable in the profile
-Copy-Item -Recurse .\plugin "$env:USERPROFILE\.dsh\profiles\<profile>\node_modules\dsh-atom-memory"
+npm install dsh-atom-memory --prefix "$env:USERPROFILE\.dsh\profiles\<profile>"
 
 # 2. Insert it, and disable any other memory bundle: two sets of hooks on the same events means
 #    two briefs and two checkpoints per session.
@@ -89,6 +89,21 @@ Copy-Item -Recurse .\plugin "$env:USERPROFILE\.dsh\profiles\<profile>\node_modul
       llmModel: your-model
       llmApiKey: YOUR_KEY_VARIABLE_NAME
 ```
+
+### Installing from a checkout
+
+`npm install` above is the normal path. When working from this repository instead, point npm at the
+package directory so the install keeps the same file set the registry ships:
+
+```powershell
+npm install "$env:USERPROFILE\path\to\dsh-atom-memory\plugin" --prefix "$env:USERPROFILE\.dsh\profiles\<profile>"
+```
+
+Copy the directory by hand only if npm is unavailable, and copy all of it — `locale/` included. The
+plugin inlines its dictionaries for the Client, but the Host still reads `locale/*.json` for metadata;
+a `plugin\locale` directory that is missing or empty surfaces as
+`Plugin metadata for dsh-atom-memory: ENOENT ... scandir '...\plugin\locale'`. That path names the
+copy the Host scanned, so a `node_modules` install and a hand-copied install fail in different places.
 
 ### One memory across profiles
 
