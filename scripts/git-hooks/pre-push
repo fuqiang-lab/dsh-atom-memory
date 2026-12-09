@@ -35,4 +35,32 @@ if ! python bench/check.py; then
     exit 1
 fi
 
+# The 91 MB embedding weights in `models/` are Git LFS objects, and a push that skips
+# this leaves the remote holding pointer files: the clone succeeds, the checkout has a
+# 132-byte stub where the model should be, and `load_embedder()` silently degrades to
+# BM25-only. That failure is invisible at push time and expensive to diagnose later, so
+# the upload happens here rather than relying on `git lfs install` having run - this
+# repository sets `core.hooksPath`, so the hook LFS installs into `.git/hooks` never
+# runs at all.
+if git lfs version >/dev/null 2>&1; then
+    echo "pre-push: lfs objects"
+    # Git hands pre-push the remote and the refs being published on stdin, one
+    # "<local ref> <local sha> <remote ref> <remote sha>" tuple per line. Read them so
+    # only the objects this push needs are uploaded, then feed the refs to LFS.
+    remote="$1"
+    refs=$(mktemp)
+    while read -r local_ref local_sha remote_ref remote_sha; do
+        [ "$local_sha" = "0000000000000000000000000000000000000000" ] && continue
+        echo "$local_ref" >> "$refs"
+    done
+    if [ -s "$refs" ]; then
+        if ! git lfs push --all "$remote" < "$refs"; then
+            rm -f "$refs"
+            echo "pre-push: lfs upload failed; not pushing" >&2
+            exit 1
+        fi
+    fi
+    rm -f "$refs"
+fi
+
 exit 0
