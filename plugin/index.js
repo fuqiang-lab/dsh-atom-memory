@@ -18,7 +18,7 @@
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 
-import { configProblems, resolveConfig } from './src/config.js';
+import { configProblems, resolveConfig, resolveHome } from './src/config.js';
 import { installHooks } from './src/hooks.js';
 import { resolveProfilePath } from './src/profile.js';
 import { installProfileTool } from './src/profile-tool.js';
@@ -53,7 +53,10 @@ function errorText(error) {
  */
 export function apply(ctx, rawConfig) {
   const logger = ctx.logger ?? console;
-  const config = resolveConfig(rawConfig, { home: homedir() });
+  // Resolved once: reading the environment at each site could disagree with itself if a
+  // caller changed it between the config and the profile, and the two must name one tree.
+  const home = resolveHome(process.env, homedir());
+  const config = resolveConfig(rawConfig, { home });
   if (!config.enabled) {
     logger.info?.('ams: disabled by config');
     return () => ({ enabled: false });
@@ -89,7 +92,7 @@ export function apply(ctx, rawConfig) {
   const profilePath = resolveProfilePath({
     configured: config.profile.file,
     dbPath: config.server.db,
-    home: homedir(),
+    home,
   });
 
   logger.info?.(

@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { configProblems, resolveConfig } from '../src/config.js';
+import { configProblems, resolveConfig, resolveHome } from '../src/config.js';
 
 const HOME = process.platform === 'win32' ? 'C:\\Users\\demo' : '/home/demo';
 
@@ -103,4 +103,31 @@ test('an API key may be given literally or by the name of the variable holding i
   } finally {
     process.env = saved;
   }
+});
+test('DSH_HOME relocates every relative path, so a second install stays isolated', () => {
+  const env = { DSH_HOME: 'D:\\iso' };
+  const home = resolveHome(env, HOME);
+  assert.equal(home, 'D:\\iso');
+
+  // Both consumers of `home` must follow it: the database and the profile.
+  const config = resolveConfig({ server: { db: 'memory/ams.sqlite3' } }, { home });
+  // `resolvePath` joins with a literal '/', leaving the home separator as the caller wrote it.
+  assert.equal(config.server.db, 'D:\\iso/memory/ams.sqlite3');
+  assert.ok(!config.server.db.startsWith(HOME), 'the real home leaked into the isolated path');
+});
+
+test('an unset or empty DSH_HOME falls back to the real home', () => {
+  // An empty value is the shape a shell produces for `DSH_HOME=`, and resolving against ''
+  // would turn every relative path into an absolute path at the filesystem root.
+  assert.equal(resolveHome({}, HOME), HOME);
+  assert.equal(resolveHome({ DSH_HOME: '' }, HOME), HOME);
+  assert.equal(resolveHome({ DSH_HOME: '   ' }, HOME), HOME);
+  assert.equal(resolveHome({ DSH_HOME: undefined }, HOME), HOME);
+});
+
+test('a non-string DSH_HOME is ignored rather than coerced', () => {
+  // A number or object here means something else is writing that name; stringifying it would
+  // silently relocate the database to a directory spelled after the value.
+  assert.equal(resolveHome({ DSH_HOME: 42 }, HOME), HOME);
+  assert.equal(resolveHome({ DSH_HOME: {} }, HOME), HOME);
 });

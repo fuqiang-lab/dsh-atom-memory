@@ -14,7 +14,33 @@
 /** Answers AMS's isolation check, so the side LLM can never be this endpoint. */
 export const SESSION_LLM_ENDPOINT_ENV = 'DSH_AMS_SESSION_LLM_ENDPOINT';
 
+/**
+ * Overrides the Harness home directory that relative paths resolve against.
+ *
+ * The plugin otherwise takes `home` from `os.homedir()`, which is correct for a normal
+ * install and wrong for everything that wants a second, isolated one: a test that must not
+ * touch the real database, a portable install on a USB drive, or two profiles kept apart.
+ * Without this the only way to relocate is to fake `homedir()`, which means the tested path
+ * is not the shipped path.
+ *
+ * An empty value is ignored rather than honoured, so `DSH_HOME=` un-sets the override instead
+ * of resolving every path against the empty string.
+ */
+export const HOME_ENV = 'DSH_HOME';
+
 const DEFAULT_DB = 'ams.sqlite3';
+
+/**
+ * The home directory to resolve relative paths against.
+ *
+ * @param {Record<string, string | undefined>} [env] environment to read, defaulting to `process.env`
+ * @param {string} [fallback] value from `os.homedir()`, used when the override is unset
+ * @returns {string} a non-empty directory path
+ */
+export function resolveHome(env = process.env, fallback = '') {
+  const override = typeof env?.[HOME_ENV] === 'string' ? env[HOME_ENV].trim() : '';
+  return override || fallback;
+}
 
 function str(value, fallback = '') {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
