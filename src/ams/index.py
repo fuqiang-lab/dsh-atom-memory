@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import struct
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 
 from ams.dedup import normalize_slot
@@ -34,6 +35,70 @@ VEC_VERSION = 1
 VECTOR_MAX_K = 4096
 
 Embedder = Callable[[Sequence[str]], Sequence[Sequence[float]]]
+
+# §10 says "热数据内存，冷数据磁盘". Read as an LRU over *identity*, not as a copy of the
+# corpus: what a recall path needs from SQLite is not the row, it is the answer to "is this
+# id still worth showing?" (prune asks that once per candidate, per query) and the
+# project/state facts a fused list is filtered against. Caching those two things is
+# bounded, cheap to invalidate, and the only part of the read path that repeats per query.
+#
+# 512 entries rather than a size in bytes: an entry is a string and three flags, so the
+# memory ceiling is a constant instead of a function of statement length. The cache is
+# per-``Indexer`` and therefore per-process; two processes over one file each keep their
+# own view, which is safe because every *write* invalidates its own entry locally and the
+# facts table is the authority for anything not in the cache.
+HOT_CACHE_SIZE = 512
+
+
+class _HotIndex:
+    """LRU of "is this fact currently retrievable" and its project.
+
+    Deliberately not a general-purpose cache: there is no eviction policy knob, no TTL and
+    no statistics beyond ``hits``/``misses``. Those would be a second configuration surface
+    for a layer whose whole job is to avoid re-asking a question with a stable answer.
+    """
+
+    __slots__ = ("_capacity", "_entries", "hits", "misses")
+
+    def __init__(self, capacity: int = HOT_CACHE_SIZE) -> None:
+        if capacity < 1:
+            raise ValueError("cache capacity must be at least 1")
+        self._capacity = capacity
+        # ``(retrievable, project_id, final)``. ``final`` says "no clock can reopen this",
+        # which is what lets a hit skip the fact row instead of re-reading it to check
+        # ``valid_to``.
+        self._entries: OrderedDict[str, tuple[bool, str, bool]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, fact_id: str) -> tuple[bool, str, bool] | None:
+        entry = self._entries.get(fact_id)
+        if entry is None:
+            self.misses += 1
+            return None
+        self._entries.move_to_end(fact_id)
+        self.hits += 1
+        return entry
+
+    def put(
+        self, fact_id: str, *, retrievable: bool, project_id: str, final: bool = False
+    ) -> None:
+        self._entries[fact_id] = (retrievable, project_id, final)
+        self._entries.move_to_end(fact_id)
+        while len(self._entries) > self._capacity:
+            self._entries.popitem(last=False)
+
+    def discard(self, fact_id: str) -> None:
+        self._entries.pop(fact_id, None)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def stats(self) -> dict[str, int]:
+        return {"size": len(self._entries), "hits": self.hits, "misses": self.misses}
 
 
 def pack_vector(values: Sequence[float]) -> bytes:
@@ -67,12 +132,17 @@ class Indexer:
         *,
         embedder: Embedder | None = None,
         embedding_dim: int | None = None,
+        hot_cache_size: int = HOT_CACHE_SIZE,
     ) -> None:
         self.store = store
         self.embedder = embedder
         self.db: Database = store.db
         self._dim = embedding_dim or 0
         self._vec_ready = False
+        # ``0`` disables the hot layer. That is a supported configuration, not a fallback:
+        # ``is_retrievable`` then reads the fact table, which is what the cache is a
+        # memoised version of, so both paths must agree by construction.
+        self._hot = _HotIndex(hot_cache_size) if hot_cache_size > 0 else None
 
     # ------------------------------------------------------------------ setup
 
@@ -115,6 +185,13 @@ class Indexer:
             if self._index_vector(fact):
                 vec_version = VEC_VERSION
         self._write_state(fact.fact_id, FTS_VERSION, vec_version)
+        # The fact just written is the authority for its own verdict, so seed the hot layer
+        # from it instead of leaving a stale entry behind.
+        self.remember(
+            fact.fact_id,
+            retrievable=is_retrievable_state(fact, now_iso()),
+            project_id=fact.project_id,
+        )
 
     def index_many(self, facts: Iterable[Fact]) -> int:
         count = 0
@@ -125,6 +202,7 @@ class Indexer:
 
     def remove_fact(self, fact_id: str) -> None:
         """Drop a fact's index entries. Used when a fact is physically deleted."""
+        self.forget(fact_id)
         with self.db.transaction() as connection:
             connection.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
             connection.execute("DELETE FROM entity_posts WHERE fact_id = ?", (fact_id,))
@@ -348,12 +426,136 @@ class Indexer:
                 (fact_id, fts_version, vec_version, now_iso()),
             )
 
+    # -------------------------------------------------------------- hot layer
+
+    def is_retrievable(self, fact_id: str, now: str) -> bool | None:
+        """Whether ``fact_id`` may be shown by default. ``None`` means "no such fact".
+
+        This is the hot half of §10's split. ``_prune`` asks it once per candidate and a
+        candidate set is drawn from five recall paths, so the same ids are re-asked within
+        a query and across queries; the answer changes only when the fact is written,
+        superseded, expired or governed.
+
+        ``now`` is part of the *question*, not of the entry: an expiry that has already
+        been recorded as an expired ``valid_to`` leaves the row's state unchanged, so a
+        cached "retrievable" would still be true after the clock passed the deadline. The
+        comparison therefore stays outside the cache, on ``valid_to``, which the entry does
+        not carry. Caching a time-dependent verdict would make the fast path answer
+        differently depending on when it was last asked.
+        """
+        if self._hot is not None:
+            entry = self._hot.get(fact_id)
+            if entry is not None:
+                retrievable, _project, final = entry
+                if not retrievable:
+                    # An unsatisfiable *state* is final. No clock can reopen a tombstone,
+                    # an invalidated fact or a retired one, so there is nothing left to ask.
+                    return False
+                if final:
+                    # Remembered as unsatisfiable *and* final, which cannot both be true;
+                    # treat the conservative reading and re-derive rather than trust it.
+                    self._hot.discard(fact_id)
+                row = self.db.connection.execute(
+                    "SELECT valid_from, valid_to FROM facts WHERE id = ?", (fact_id,)
+                ).fetchone()
+                if row is None:
+                    self._hot.discard(fact_id)
+                    return None
+                return _window_open(row["valid_from"], row["valid_to"], now)
+            # No entry. The clock is never stored, so a fact can be *unreachable by time*
+            # without its state going stale — superseded history, an expired plan. The hit
+            # rate would be zero for every such fact if this path did not remember, and a
+            # cache nobody can hit is a cache that only costs. So remember here too.
+        row = self.db.connection.execute(
+            "SELECT lifecycle, validity, visibility, project_id, valid_from, valid_to"
+            " FROM facts WHERE id = ?",
+            (fact_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        state_ok = _state_ok(row["lifecycle"], row["validity"], row["visibility"])
+        if state_ok:
+            # Only an *open* state is memoised here. A closed one carries a reason the
+            # cache does not: ``_prune`` counts dropped candidates by reason (expired,
+            # superseded, not visible) and those counts are the 覆盖度声明, so deciding
+            # "closed" without loading the fact would turn three reasons into one.
+            verdict = _window_open(row["valid_from"], row["valid_to"], now)
+            if verdict:
+                self.remember(fact_id, retrievable=True, project_id=row["project_id"])
+            return verdict
+        # Closed by state, which no clock can reopen: safe to skip the row next time.
+        self.remember(fact_id, retrievable=False, project_id=row["project_id"], final=True)
+        return False
+
+    def remember(
+        self,
+        fact_id: str,
+        *,
+        retrievable: bool,
+        project_id: str,
+        final: bool = False,
+    ) -> None:
+        """Record a verdict the caller already computed while holding the fact.
+
+        ``_prune`` has the ``Fact`` in hand, so re-reading it here would double the cost the
+        cache exists to remove. Callers that only have an id should use ``is_retrievable``.
+        """
+        if self._hot is not None:
+            self._hot.put(fact_id, retrievable=retrievable, project_id=project_id, final=final)
+
+    def forget(self, fact_id: str) -> None:
+        """Drop a cached verdict. Called on every write that can change one.
+
+        Invalidation is by id rather than by table because the cache is keyed by id and a
+        wider flush would punish an unrelated write; and it happens *before* the write
+        returns, so a caller cannot observe a stale verdict after its own transaction.
+        """
+        if self._hot is not None:
+            self._hot.discard(fact_id)
+
+    def hot_stats(self) -> dict[str, int]:
+        """Size and hit/miss counts, for bench output and for tests that assert hits."""
+        if self._hot is None:
+            return {"size": 0, "hits": 0, "misses": 0}
+        stats = self._hot.stats()
+        if not stats["hits"] and not stats["misses"]:
+            # Zero of both on a filled cache means "never read", not "unused": the two
+            # counters only move in ``get``. Reporting it separately is what stops a
+            # broken read path from looking like a healthy idle one.
+            stats["entries_never_read"] = stats["size"]
+        return stats
+
 
 def is_retrievable_state(fact: Fact, now: str) -> bool:
     """Default retrieval only surfaces active, valid, visible facts."""
     return (
-        fact.lifecycle is Lifecycle.ACTIVE
-        and fact.validity is Validity.VALID
-        and fact.visibility is Visibility.NORMAL
+        _state_ok(fact.lifecycle, fact.validity, fact.visibility)
         and not fact.is_expired(now)
     )
+
+
+def _state_ok(lifecycle, validity, visibility) -> bool:
+    """The clock-free half of the verdict.
+
+    Separate from `is_retrievable_state` because the hot layer stores exactly this part:
+    the three state axes are what a write or a governance call changes, and they are the
+    part that can be answered without knowing the time.
+    """
+    return (
+        lifecycle == str(Lifecycle.ACTIVE)
+        and validity == str(Validity.VALID)
+        and visibility == str(Visibility.NORMAL)
+    )
+
+
+def _window_open(valid_from: str | None, valid_to: str | None, now: str) -> bool:
+    """The clock half of the verdict, shared by both hot and cold paths.
+
+    Extracted so the two cannot drift: a cache miss and a cache hit must answer the same
+    question, and the only way to keep that true across edits is to have one implementation.
+    ISO-8601 strings compare lexicographically in SQLite and in Python, which is why this
+    is a string comparison rather than a parse.
+    """
+    if valid_to and valid_to < now:
+        return False
+    return not (valid_from and valid_from > now)

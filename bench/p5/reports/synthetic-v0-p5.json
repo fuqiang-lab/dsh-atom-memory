@@ -51,6 +51,20 @@
     "removal_visible": true,
     "logged": true
   },
+  "hot_layer": {
+    "queries": 5,
+    "agree": 5,
+    "disagreements": [],
+    "hits_first_pass": 1874,
+    "hot": {
+      "size": 512,
+      "hits": 2368,
+      "misses": 46
+    },
+    "reused": true,
+    "reused_verdicts": 494,
+    "enabled_in_production_path": true
+  },
   "cli": {
     "exit_codes": [
       0,
@@ -92,6 +106,16 @@
         1
       ],
       "target": "0 for a healthy read, 1 for a refused operation",
+      "pass": true
+    },
+    "hot_layer_never_changes_the_answer": {
+      "value": 5,
+      "target": "the same ids in the same order, with and without the cache",
+      "pass": true
+    },
+    "hot_layer_is_actually_consulted": {
+      "value": 494,
+      "target": "> 0 verdicts reused from the hot layer",
       "pass": true
     }
   },

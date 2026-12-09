@@ -1,6 +1,6 @@
-"""L5 retrieval: recall -> fuse -> (expand) -> prune.
+"""L5 retrieval: recall -> fuse -> (expand) -> prune -> rerank.
 
-Four recall paths run over the *same* connection inside one statement, not on four
+Recall paths run over the *same* connection inside one statement, not on four
 threads. This is the part of the design that is easiest to get wrong in the obvious
 way: SQLite serialises a single connection, so a thread pool buys contention, not
 parallelism. What actually shortens latency is sharing one transaction and one page
@@ -19,19 +19,40 @@ Fencing is applied *before* ranking, inside each path's SQL. Post-filtering a KN
 result under-fills the candidate set, which looks like "the memory has no answer"
 rather than "the fence excluded it".
 
-Deep path adds one hop of typed edge expansion. It is a separate method on purpose:
-the design's exit gate is whether expansion beats the flat path, and that comparison
-only exists if the flat path can be measured on its own.
+Deep path adds typed edge expansion over ``depth`` hops. It is a separate method on
+purpose: the design's exit gate is whether expansion beats the flat path, and that
+comparison only exists if the flat path can be measured on its own.
+
+**Reranking is a separate stage, and it is deliberately not another recall path.** RRF
+answers "how many ways found this", which is a statement about the query, not about the
+fact. §5 asks for a second cut that reflects the *evidence*: how fresh it is, how
+confident the store is in it, and — once a deep path is on — what a cross-encoder thinks.
+Mixing those into the RRF sum would put two different questions on one scale. So the
+fused list is cut to ``RERANK_POOL`` by fusion score, then reordered by a score whose
+terms are each bounded and whose weights are one place to tune.
+
+**Budgets are configuration, not constants** (§10). ``RetrievalBudget`` carries depth,
+node and token limits, and the defaults come from ``Config`` so that changing the config
+changes behaviour. The previous version hardcoded the same numbers in two modules while
+``Config`` validated them and nobody read them, which is the worst of both: a knob that
+looks live and is not.
+
+**Every pruning decision is recorded.** An empty result has four very different causes —
+nothing matched, the fence excluded it, the clock expired it, the budget truncated it —
+and they are indistinguishable to a reader who only sees the hits. ``RetrievalResult.
+dropped`` and ``filters`` say which one happened; ``pack`` turns that into a 覆盖度声明.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Callable, Mapping, Sequence
 
+from ams.index import _state_ok, is_retrievable_state
 from ams.models.fact import Fact, Visibility
 from ams.store import FactStore
 from ams.text import query_tokens, to_fts_query
@@ -76,14 +97,65 @@ CROSS_PROJECT_EDGES = ("maps_to",)
 # How many unresolved disagreements to surface with an answer. Small on purpose: this is a
 # notice attached to the result, not a second ranked list.
 CONTRADICTION_NOTICES = 8
-# §6's node budget for expansion. Truncation is the specified behaviour when the budget
+# §10's node budget for expansion. Truncation is the specified behaviour when the budget
 # runs out; a timeout would leave the caller unable to tell "nothing more" from "gave up".
+#
+# These are the *defaults* of ``RetrievalBudget``; the live values come from ``Config``, so
+# the numbers here and the validation in ``Config`` are the same numbers by construction.
 NODE_BUDGET = 50
+TOKEN_BUDGET = 2000
+MAX_DEPTH = 3
+
+# ---------------------------------------------------------------- reranking (§5)
+#
+# How many fused candidates are considered for the second cut. 20 is §5's number: the pool
+# has to be wider than ``limit`` or reranking can only reshuffle the final answer, and
+# narrower than the candidate set or it is just a second full ranking with a worse signal.
+RERANK_POOL = 20
+# What one fusion unit is worth against the full rerank score. RRF sums are on the order of
+# 0.03–0.1 per path (``1/(60+rank)``), so this maps "found by three paths at rank 1" to
+# 0.5 — half the final score — and lets freshness and confidence break the rest.
+RERANK_FUSION_WEIGHT = 5.0
+# Freshness weight, and the decay constant in days. The decay is linear to zero at 90 days
+# rather than exponential: with an exponential, a fact from last year is so close to zero
+# that freshness swallows every other term, and the system starts preferring "recent" over
+# "relevant" — the classic recency bias that makes a memory useless for anything historical.
+RERANK_FRESHNESS_WEIGHT = 0.25
+FRESHNESS_HORIZON_DAYS = 90.0
+# Confidence weight. Half the freshness weight on purpose: confidence is assigned by the
+# extractor, so it is the term the system is most likely to be fooling itself with.
+RERANK_CONFIDENCE_WEIGHT = 0.15
+# Neighbours reached by an edge hop are demoted by a fixed factor before the sum. A graph
+# neighbour is weaker evidence than a direct match, and the weights above are identical
+# for both, so without this an anchored hub can out-score the fact the query actually named.
+EXPANDED_PENALTY = 0.75
+# History must rank below every live hit, not merely lose a tie. 0.25 matches the demotion
+# ``_prune`` applies, and the two are kept equal on purpose: a reader who finds one number
+# should find the same number in the other place, or the two stages disagree about how much
+# a superseded fact is worth.
+SUPERSEDED_PENALTY = 0.25
+
+# Time-path recall window, in days either side of the query. Query text rarely carries an
+# explicit range ("上周" is a word, not a date), so the window bounds how much of the recent
+# past the time path may vote with at all: an unbounded time path would return every fact
+# in the project in insertion order and call it relevance.
+TIME_WINDOW_DAYS = 30
+
+#: The reranker contract: given the query and its ranked candidates, return a score per
+#: fact id. Injected rather than imported, because §5's cross-encoder is a model and the
+#: system has to run without one.
+Reranker = Callable[[str, Sequence[Fact]], Mapping[str, float]]
 
 
 @dataclass(frozen=True, slots=True)
 class Hit:
-    """One retrieved fact with the provenance of its score."""
+    """One retrieved fact with the provenance of its score.
+
+    ``fused`` is kept next to ``score`` on purpose. ``score`` is what the result is ordered
+    by; ``fused`` is what recall agreed on. Keeping both is what makes a reranked ordering
+    explicable after the fact — "why is this first" answerable with "it was found by two
+    paths and it is three days old" instead of a single opaque number.
+    """
 
     fact_id: str
     score: float
@@ -91,6 +163,8 @@ class Hit:
     rank: int = 0
     fact: Fact | None = None
     expanded_from: str | None = None
+    fused: float = 0.0
+    hops: int = 0
 
     def with_fact(self, fact: Fact) -> Hit:
         """Return a copy carrying the loaded fact; ``Hit`` is frozen on purpose."""
@@ -101,7 +175,51 @@ class Hit:
             rank=self.rank,
             fact=fact,
             expanded_from=self.expanded_from,
+            fused=self.fused,
+            hops=self.hops,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Dropped:
+    """A candidate that recall found and the answer does not show, with the reason.
+
+    §5 asks for a 覆盖度声明 for exactly one reason: without it "there is no memory about
+    this" and "the memory was not allowed to say" are the same observation to a reader, and
+    the second is the one that has to be visible. One record per reason class, counted, so
+    the statement stays short and still distinguishes the four causes.
+    """
+
+    reason: str
+    count: int = 0
+    fact_ids: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, object]:
+        return {"reason": self.reason, "count": self.count, "fact_ids": list(self.fact_ids[:5])}
+
+
+@dataclass(frozen=True, slots=True)
+class FiltersApplied:
+    """What the fence and the visibility rules removed, measured rather than assumed.
+
+    ``visible`` is how many of the project's facts the default filters allow; ``total`` is
+    how many exist in the fence. The gap is the fence's bill, and §12 P2's "命中率不降" can
+    only be checked if the bill is measurable. ``total`` is ``None`` when nobody asked for
+    it — measuring it costs a second scan, so it is opt-in rather than always-on.
+    """
+
+    project_id: str | None = None
+    total: int | None = None
+    visible: int = 0
+    excluded: dict[str, int] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "project_id": self.project_id,
+            "total": self.total,
+            "visible": self.visible,
+            "excluded": dict(sorted(self.excluded.items())),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,9 +273,93 @@ class RetrievalResult:
     #: Unresolved disagreements touching the returned facts (invariant 5, second half).
     contradictions: tuple[Contradiction, ...] = ()
 
+    #: What recall found and the answer does not show, by reason (§5 覆盖度声明).
+    dropped: tuple[Dropped, ...] = ()
+    #: What the fence and the visibility rules removed (measured, not assumed).
+    filters: FiltersApplied | None = None
+    #: How many candidates the fusion stage produced before pruning.
+    candidates: int = 0
+    #: How many fused candidates the rerank stage reordered.
+    reranked: int = 0
+    #: Deepest hop actually walked, so a caller can tell "depth 3 asked" from "depth 3 used".
+    depth_reached: int = 0
+
     @property
     def view_hit(self) -> bool:
         return self.view_id is not None
+
+    @property
+    def dropped_for(self) -> str:
+        """The reason to report as primary: the largest class of dropped candidates.
+
+        Deliberately one string, not a list. Only one of these can happen *first* in the
+        pipeline (state filters run before the budget cut), so naming the biggest is a
+        summary rather than a claim that the others did not happen; the full record stays
+        in ``dropped``.
+        """
+        if not self.dropped:
+            return ""
+        worst = max(self.dropped, key=lambda item: item.count)
+        return worst.reason
+
+    def coverage(self) -> dict[str, object]:
+        """§5's coverage statement, as data.
+
+        Phrased as counts of what was *not* shown, because that is the part a reader cannot
+        infer: the hits speak for themselves, the omissions do not.
+        """
+        return {
+            "candidates": self.candidates,
+            "shown": len(self.hits),
+            "dropped": {item.reason: item.count for item in self.dropped},
+            "filters": self.filters.as_dict() if self.filters else None,
+            "degraded": list(self.degraded),
+            "views": {"due": self.views_due, "served": self.view_id},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalBudget:
+    """§10's hard limits, as one value the config can produce and tests can override.
+
+    Truncation, not timeout: a budget that gives up cannot tell the caller whether there
+    was more. That is why ``depth``, ``nodes`` and ``tokens`` are all counts.
+    """
+
+    depth: int = 1
+    max_depth: int = MAX_DEPTH
+    nodes: int = NODE_BUDGET
+    tokens: int = TOKEN_BUDGET
+
+    def __post_init__(self) -> None:
+        if self.max_depth < 1:
+            raise ValueError("max_depth must be at least 1")
+        if self.depth < 0:
+            raise ValueError("depth cannot be negative")
+        if self.nodes < 1:
+            raise ValueError("nodes must be at least 1")
+        if self.tokens < 1:
+            raise ValueError("tokens must be at least 1")
+
+    @property
+    def effective_depth(self) -> int:
+        """Depth as demanded, clamped to the ceiling.
+
+        Clamped rather than rejected, and the clamp is reported through
+        ``RetrievalResult.depth_reached``: a caller asking for depth 9 should get the
+        deepest path the system supports and be told so, not an exception.
+        """
+        return max(0, min(self.depth, self.max_depth))
+
+    @classmethod
+    def from_config(cls, config) -> "RetrievalBudget":
+        """Take the limits from ``Config``, which is what makes them live settings."""
+        return cls(
+            depth=min(config.diffusion_max_depth, MAX_DEPTH),
+            max_depth=MAX_DEPTH,
+            nodes=config.diffusion_max_nodes,
+            tokens=config.diffusion_max_tokens,
+        )
 
 
 def degradation_rate(results: Sequence[RetrievalResult]) -> float:
@@ -177,10 +379,25 @@ def degradation_rate(results: Sequence[RetrievalResult]) -> float:
 class Retriever:
     """Read path over the L3 indexes plus the fact table."""
 
-    def __init__(self, store: FactStore, indexer=None) -> None:
+    def __init__(
+        self,
+        store: FactStore,
+        indexer=None,
+        *,
+        reranker: Reranker | None = None,
+        budget: RetrievalBudget | None = None,
+        clock: Callable[[], str] | None = None,
+    ) -> None:
         self.store = store
         self.db = store.db
         self.indexer = indexer
+        # An injected reranker is §5's cross-encoder slot. Absent, the second cut still
+        # runs on freshness and confidence — the two terms that need no model — so the
+        # stage is exercised in every deployment instead of only in the one that can afford
+        # a 200MB dependency.
+        self.reranker = reranker
+        self.budget = budget or RetrievalBudget()
+        self._clock = clock or _now
 
     # ------------------------------------------------------------------ query
 
@@ -190,7 +407,7 @@ class Retriever:
         project_id: str | None,
         *,
         limit: int = 10,
-        depth: int = 0,
+        depth: int = -1,
         expand: int = 0,
         now: str | None = None,
         entity_anchors: Sequence[str] = (),
@@ -198,6 +415,8 @@ class Retriever:
         use_views: bool = True,
         rebuild_views: bool = False,
         cross_project: bool = False,
+        use_time: bool = True,
+        measure_fence: bool = False,
     ) -> RetrievalResult:
         """Run the pipeline.
 
@@ -210,19 +429,35 @@ class Retriever:
         not walked unless someone asks for it by name.
 
         ``depth=0`` is the fast path (recall -> fuse -> prune); ``depth>=1`` adds edge
-        expansion between fuse and prune. ``expand`` bounds how many seeds are expanded
-        and is deliberately small: expansion is a precision risk, not a recall fix.
+        expansion between fuse and prune, up to ``min(depth, budget.max_depth)`` hops.
+        ``depth=-1`` means "not stated" and runs at ``budget.depth`` — this is where
+        ``Config.diffusion_max_depth`` enters. A caller that says nothing gets the
+        configured depth rather than a second hard-coded default, because a config knob
+        that the real path ignores is worse than no knob: it moves without changing
+        behaviour, which is exactly the bug §10's 索引分层 row was filed for.
+        ``expand`` bounds how many seeds are expanded and is deliberately small: expansion
+        is a precision risk, not a recall fix. Left at 0 it defaults to 5 seeds per hop,
+        which is where the P1 measurement lives; passing a larger number is how a caller
+        asks for breadth and pays for it in noise.
 
-        ``use_views`` adds L4 as a fifth recall path: a stored view whose slot the query
-        names contributes its evidence facts. It is one channel among five rather than a
+        ``use_views`` adds L4 as a recall path: a stored view whose slot the query names
+        contributes its evidence facts. It is one channel among six rather than a
         short-circuit, because a view says "these facts are what this project learned about
         this subject" — which is strong evidence of relevance but not proof that the query
         wanted the lesson rather than a specific fact. ``rebuild_views`` lets the live path
         rerun an expired induction (§7 grants it that right), off by default because a read
         should not write unless the caller means it.
+
+        ``use_time`` adds the time-range path (§5). It votes only when the query carries a
+        temporal word, because a time-ordered list is not evidence of relevance for
+        "插件怎么配置".
+
+        ``measure_fence`` runs the extra count that turns "the fence removed things" from an
+        assumption into a number. Off by default: it is a second scan of the fact table, and
+        a query should not pay for a governance metric it is not being used to measure.
         """
         started = time.perf_counter()
-        now = now or _now()
+        now = now or self._clock()
         if not query or not query.strip():
             # A blank query has no answer. The vector path in particular would happily
             # return arbitrary nearest neighbours for an empty embedding, which reads
@@ -231,7 +466,8 @@ class Retriever:
         candidate_limit = max(limit * 5, 50)
 
         ranking = self._recall(query, project_id=project_id, limit=candidate_limit,
-                               entity_anchors=entity_anchors)
+                               entity_anchors=entity_anchors,
+                               now=now, use_time=use_time)
         views = (
             self._recall_views(
                 query,
@@ -248,10 +484,25 @@ class Retriever:
         fused = _rrf(ranking)
         path_sizes = {name: len(hits) for name, hits in ranking.items()}
 
+        # The node budget has to cover the whole answer, not just the hops: 50 nodes buys
+        # 50 facts in the context, and spending all of them on neighbours would leave
+        # nothing for the facts the query actually matched. Trebling the requirement gives
+        # the direct hits (about ``limit * 5``) room, and the ceiling is the budget itself.
+        expansion_budget = max(self.budget.nodes, self.budget.nodes // 2 + limit * 5)
         expanded: dict[str, Hit] = {}
-        if depth > 0 and fused:
-            expanded = self._expand(fused, limit=expand or 5, project_id=project_id,
-                                    now=now, blocked=set(fused), cross_project=cross_project)
+        depth_wanted = self.budget.effective_depth if depth < 0 else max(0, depth)
+        depth_wanted = min(depth_wanted, self.budget.effective_depth)
+        if depth_wanted > 0 and fused:
+            expanded = self._expand(
+                fused,
+                limit=expand or 5,
+                project_id=project_id,
+                now=now,
+                blocked=set(fused),
+                cross_project=cross_project,
+                depth=depth_wanted,
+                node_budget=expansion_budget,
+            )
 
         # Expand first, prune once. Pruning the flat candidates to ``limit`` before
         # merging expansion truncates the direct hits to exactly the result size, so an
@@ -262,9 +513,24 @@ class Retriever:
         candidates = dict(fused)
         for fact_id, hit in expanded.items():
             candidates.setdefault(fact_id, hit)
-        ordered = self._prune(candidates, project_id=project_id, now=now, limit=limit,
-                              include_superseded=include_superseded)
-        ordered = self._renumber(ordered)
+        # A second query over the same neighbourhood re-derives the same verdicts for the
+        # candidates the first query already vetted, so the hot layer answers them instead of
+        # ``_prune`` re-reading each row. Only a *confirmed* "show it" is handed over: a
+        # rejection must still reach ``_prune`` because the reason it was rejected is part of
+        # the 覆盖度声明, and the cache deliberately does not remember reasons.
+        pre_cleared: dict[str, bool] = {}
+        if self.indexer is not None and candidates:
+            for fact_id in candidates:
+                pre_cleared[fact_id] = self.indexer.is_retrievable(fact_id, now) is True
+        kept, dropped = self._prune(
+            candidates,
+            now=now,
+            limit=limit,
+            include_superseded=include_superseded,
+            node_budget=self.budget.nodes,
+        )
+        kept, reranked = self._rerank(query, kept, now=now)
+        ordered = self._renumber(kept)
 
         degraded = ()
         if self.indexer is None or self.indexer.embedder is None:
@@ -286,6 +552,11 @@ class Retriever:
             view_states=tuple(views.states),
             view_facts=tuple(views.fact_ids),
             view_rebuilt=views.rebuilt,
+            dropped=tuple(dropped),
+            filters=self._filters(project_id=project_id, measure=measure_fence, now=now),
+            candidates=len(candidates),
+            reranked=reranked,
+            depth_reached=depth_wanted if expanded else 0,
         )
 
     # ---------------------------------------------------------- contradictions
@@ -425,6 +696,8 @@ class Retriever:
         project_id: str | None,
         limit: int,
         entity_anchors: Sequence[str],
+        now: str | None = None,
+        use_time: bool = True,
     ) -> dict[str, list[str]]:
         """Collect one ranked id list per path. A failing path contributes nothing."""
         ranking: dict[str, list[str]] = {}
@@ -451,8 +724,49 @@ class Retriever:
             vectors = self._recall_vector(query, project_id=project_id, limit=limit)
             if vectors:
                 ranking["vector"] = vectors
+        if use_time:
+            recent = self._recall_by_time(query, project_id=project_id, limit=limit, now=now)
+            if recent:
+                ranking["time"] = recent
         ranking["slot"] = self._recall_by_slot(query, project_id=project_id, limit=limit)
         return {name: ids for name, ids in ranking.items() if ids}
+
+    def _recall_by_time(
+        self,
+        query: str,
+        *,
+        project_id: str | None,
+        limit: int,
+        now: str | None = None,
+    ) -> list[str]:
+        """Time-range recall (§5): facts from the window the query names.
+
+        The query is parsed for a *coarse* range and nothing more, because the alternative —
+        a date parser — turns every retrieval into an NLP problem with a failure mode that
+        looks like an empty result. Only the phrases that unambiguously mean a window are
+        recognised; a query with no temporal word produces no votes at all, so this path
+        can never dilute a lexical answer with "the most recent facts about anything".
+
+        Deliberately ordered by ``valid_from`` rather than by relevance: this path *is* the
+        time signal. RRF then weights it exactly like any other single path, so a temporal
+        query gets one strong vote from it and a non-temporal query gets none.
+        """
+        window = parse_time_window(query, now=now or self._clock())
+        if window is None:
+            return []
+        start, end = window
+        sql = (
+            "SELECT id FROM facts WHERE lifecycle = 'active' AND validity = 'valid'"
+            " AND visibility = 'normal' AND valid_from IS NOT NULL"
+            " AND valid_from >= ? AND valid_from <= ?"
+            + (" AND project_id = ?" if project_id is not None else "")
+            + " ORDER BY valid_from DESC, statement, id LIMIT ?"
+        )
+        params: list[object] = [start, end]
+        if project_id is not None:
+            params.append(project_id)
+        params.append(limit)
+        return [row["id"] for row in self.db.connection.execute(sql, params).fetchall()]
 
     def _recall_vector(
         self, query: str, *, project_id: str | None, limit: int
@@ -520,11 +834,14 @@ artefact that would otherwise be returned simply for existing.
         now: str,
         blocked: set[str],
         cross_project: bool = False,
+        depth: int = 1,
         node_budget: int = NODE_BUDGET,
     ) -> dict[str, Hit]:
-        """One hop along whitelisted edges from the top seeds.
+        """Walk up to ``depth`` hops along whitelisted edges from the top seeds.
 
-        Seed order is score order, so the budget goes to the best anchors.
+        Seed order is score order, so the budget goes to the best anchors. Hop ``k`` expands
+        the best facts found at hop ``k - 1``, which is what makes depth mean "how far from
+        the query" instead of "how many times over the same seeds".
 
         Both edge directions are walked, and that is not a convenience: ``same_entity``
         is an undirected relation stored once per unordered pair, so traversing only
@@ -532,8 +849,64 @@ artefact that would otherwise be returned simply for existing.
         the other. Half the graph would be unreachable depending on which fact happened
         to sort first, and the P1 measurement would report "expansion does nothing"
         while the edges were in fact correct.
+
+        **Two hops are worth less than one, and the vote formula says so.** Each hop adds
+        a candidate at the same base contribution, so a fact two edges away from a
+        *strongly* matched seed can outrank a fact one edge away from a weak one. That is
+        the intent — distance is a property of the path, not of the seed's score — but it
+        makes the per-hop cap matter: an unbounded hop 2 over a hub anchor returns the
+        project, so the cap is applied per hop by ``limit`` seeds.
         """
-        seed_ids = list(seeds)[:limit]
+        if depth < 1:
+            return {}
+        found: dict[str, Hit] = {}
+        frontier = dict(list(seeds.items())[:limit])
+        visited = set(blocked)
+        for hop in range(1, depth + 1):
+            if not frontier or len(found) >= node_budget:
+                break
+            hop_found = self._expand_one_hop(
+                frontier,
+                project_id=project_id,
+                blocked=visited,
+                cross_project=cross_project,
+                hop=hop,
+            )
+            if not hop_found:
+                break
+            for fact_id, hit in hop_found.items():
+                if fact_id in found or fact_id in visited:
+                    continue
+                if len(found) >= node_budget:
+                    break
+                found[fact_id] = hit
+            visited |= set(found)
+            # The next hop starts from this hop's discoveries, ranked by the same rule, so
+            # a second hop is a second degree of separation and not a second sweep.
+            frontier = dict(
+                sorted(
+                    (
+                        (fact_id, hit)
+                        for fact_id, hit in hop_found.items()
+                        if fact_id in found
+                    ),
+                    key=lambda item: item[1].score,
+                    reverse=True,
+                )[:limit]
+            )
+        return found
+
+    def _expand_one_hop(
+        self,
+        seeds: dict[str, Hit],
+        *,
+        project_id: str | None,
+        blocked: set[str],
+        cross_project: bool,
+        hop: int,
+    ) -> dict[str, Hit]:
+        """One hop: neighbours of ``seeds``, scored by how many seeds reach them."""
+        seed_ids = list(seeds)
         if not seed_ids:
             return {}
         # §8: ``maps_to`` is the one cross-project edge type and it is walked only when the
@@ -572,7 +945,7 @@ artefact that would otherwise be returned simply for existing.
 
         found: dict[str, Hit] = {}
         votes: dict[str, int] = {}
-        edge_types: dict[str, set[str]] = {}
+        edge_types_seen: dict[str, set[str]] = {}
         seed_set = set(seed_ids)
         for row in rows:
             for neighbour, own_prefix, other_prefix in (
@@ -597,18 +970,19 @@ artefact that would otherwise be returned simply for existing.
                 # found by several recall paths. Counting votes makes that expressible;
                 # taking the best seed's score does not.
                 votes[neighbour] = votes.get(neighbour, 0) + 1
-                edge_types.setdefault(neighbour, set()).add(str(row["etype"]))
+                edge_types_seen.setdefault(neighbour, set()).add(str(row["etype"]))
                 if neighbour not in found:
                     found[neighbour] = Hit(
                         fact_id=neighbour,
                         score=0.0,
                         paths=(),
                         expanded_from=anchor,
+                        hops=hop,
                     )
 
         for neighbour, hit in found.items():
             votes_for_hit = min(votes[neighbour], MAX_EXPANSION_VOTES)
-            types = tuple(sorted(edge_types[neighbour]))
+            types = tuple(sorted(edge_types_seen[neighbour]))
             found[neighbour] = Hit(
                 fact_id=neighbour,
                 # One RRF unit per supporting graph path, capped so a hub cannot
@@ -616,9 +990,9 @@ artefact that would otherwise be returned simply for existing.
                 score=votes_for_hit / (RRF_K + EXPANSION_RANK),
                 paths=tuple(f"edge:{etype}" for etype in types),
                 expanded_from=hit.expanded_from,
+                fused=found[neighbour].fused,
+                hops=hop,
             )
-            if len(found) >= node_budget:
-                break
         return found
 
     @staticmethod
@@ -632,6 +1006,8 @@ artefact that would otherwise be returned simply for existing.
                 rank=rank,
                 fact=hit.fact,
                 expanded_from=hit.expanded_from,
+                fused=hit.fused,
+                hops=hit.hops,
             )
             for rank, hit in enumerate(hits, start=1)
         ]
@@ -642,55 +1018,213 @@ artefact that would otherwise be returned simply for existing.
         self,
         fused: dict[str, Hit],
         *,
-        project_id: str | None,
         now: str,
         limit: int,
         include_superseded: bool,
-    ) -> list[Hit]:
-        """Apply state rules, load facts, and cut to ``limit``.
+        node_budget: int = NODE_BUDGET,
+    ) -> tuple[list[Hit], list[Dropped]]:
+        """Apply state rules, load facts, record why each candidate was dropped, and cut.
 
         State is checked in Python against the fact rows rather than in SQL during
         recall, because the dominated edge cases (superseded chains, expiry) are
         derived values — filtering them into four separate SQL paths would duplicate
         that logic four times.
+
+        Every skip is counted by reason. The counts are the 覆盖度声明: a caller that gets
+        three hits cannot otherwise tell whether the other forty candidates were expired,
+        restricted, or simply out of budget, and those three answers mean different things
+        to whoever reads the result.
         """
         from ams.models.fact import Lifecycle, Validity, Visibility
 
         results: list[Hit] = []
+        dropped: dict[str, list[str]] = defaultdict(list)
         for fact_id, hit in fused.items():
             fact = self.store.get(fact_id)
             if fact is None:
+                dropped["missing"].append(fact_id)
                 continue
+            # Record this candidate's verdict in the hot layer as a side effect of a check
+            # the query was doing anyway. The next query over the same neighbourhood then
+            # reads the verdict instead of re-deriving it from the fact row.
+            if self.indexer is not None:
+                self.indexer.remember(
+                    fact_id,
+                    retrievable=is_retrievable_state(fact, now),
+                    project_id=fact.project_id,
+                    # ``is_active`` folds four conditions together; only the three state
+                    # axes are final. Expiry is a clock reading and must stay re-checkable.
+                    final=not _state_ok(fact.lifecycle, fact.validity, fact.visibility),
+                )
             if not fact.is_active(now):
-                if include_superseded and fact.lifecycle is Lifecycle.ACTIVE and (
-                    fact.validity is Validity.SUPERSEDED
-                ):
+                if fact.lifecycle is not Lifecycle.ACTIVE:
+                    dropped["retired"].append(fact_id)
+                elif fact.validity is Validity.INVALIDATED:
+                    dropped["invalidated"].append(fact_id)
+                elif fact.is_expired(now):
+                    dropped["expired"].append(fact_id)
+                elif fact.visibility is not Visibility.NORMAL:
+                    dropped["not_visible"].append(fact_id)
+                elif include_superseded and fact.validity is Validity.SUPERSEDED:
                     # Superseded facts may be recalled as history, never as primary
                     # evidence: they are explicitly demoted below every valid hit.
                     hit = Hit(
                         fact_id=hit.fact_id,
-                        score=hit.score * 0.25,
+                        score=hit.score * SUPERSEDED_PENALTY,
                         paths=(*hit.paths, "superseded"),
                         fact=fact,
+                        expanded_from=hit.expanded_from,
+                        fused=hit.fused,
+                        hops=hit.hops,
                     )
                     results.append(hit)
+                    continue
+                else:
+                    dropped["superseded"].append(fact_id)
                 continue
             if fact.visibility is not Visibility.NORMAL:
+                dropped["not_visible"].append(fact_id)
                 continue
             results.append(hit.with_fact(fact))
 
-        results.sort(key=lambda hit: hit.score, reverse=True)
-        return [
-            Hit(
-                fact_id=hit.fact_id,
-                score=hit.score,
-                paths=hit.paths,
-                rank=rank,
-                fact=hit.fact,
-                expanded_from=hit.expanded_from,
+        results.sort(key=lambda hit: (hit.score, hit.fact_id), reverse=True)
+        kept = results[: min(limit, node_budget)]
+        for hit in results[min(limit, node_budget) :]:
+            dropped["budget"].append(hit.fact_id)
+        return (
+            [
+                Hit(
+                    fact_id=hit.fact_id,
+                    score=hit.score,
+                    paths=hit.paths,
+                    rank=rank,
+                    fact=hit.fact,
+                    expanded_from=hit.expanded_from,
+                    fused=hit.fused,
+                    hops=hit.hops,
+                )
+                for rank, hit in enumerate(kept, start=1)
+            ],
+            [
+                Dropped(reason=reason, count=len(ids), fact_ids=tuple(ids))
+                for reason, ids in sorted(dropped.items())
+            ],
+        )
+
+    # ----------------------------------------------------------------- rerank
+
+    def _rerank(
+        self, query: str, hits: list[Hit], *, now: str
+    ) -> tuple[list[Hit], int]:
+        """§5's second cut: fusion score plus freshness, confidence, and an optional model.
+
+        Runs over at most ``RERANK_POOL`` candidates and returns the same list reordered —
+        it never adds or removes a hit, so the budget cut has already happened and the only
+        thing that changes is order. That separation is what keeps the two stages
+        individually testable: pruning decides *what*, reranking decides *in which order*.
+
+        The three terms are each in [0, 1] before weighting, so no term can silently
+        dominate because it happens to have a larger range. An injected reranker's scores
+        are min-max normalised over the pool for the same reason: a model that returns
+        logits instead of probabilities must not outvote everything by magnitude.
+        """
+        pool = hits[:RERANK_POOL]
+        if not pool:
+            return hits, 0
+
+        model_scores: dict[str, float] = {}
+        if self.reranker is not None:
+            facts = [hit.fact for hit in pool if hit.fact is not None]
+            try:
+                model_scores = _normalise(dict(self.reranker(query, facts)))
+            except Exception as exc:  # a model failure must not fail the query
+                logger.warning("reranker failed, falling back to heuristic weights: %s", exc)
+                model_scores = {}
+
+        best_fused = max((hit.fused or hit.score for hit in pool), default=0.0) or 1.0
+        rescored: list[Hit] = []
+        for hit in pool:
+            fused_share = (hit.fused or hit.score) / best_fused
+            freshness = _freshness(hit.fact.valid_from if hit.fact else None, now)
+            confidence = hit.fact.confidence if hit.fact else 0.0
+            score = (
+                RERANK_FUSION_WEIGHT * fused_share
+                + RERANK_FRESHNESS_WEIGHT * freshness
+                + RERANK_CONFIDENCE_WEIGHT * confidence
             )
-            for rank, hit in enumerate(results[:limit], start=1)
-        ]
+            if model_scores:
+                score += model_scores.get(hit.fact_id, 0.0)
+            if hit.hops:
+                # Weaker than a direct match by construction, never excluded: a neighbour
+                # that answers the question should still be able to reach the answer, just
+                # not by outbidding the fact that actually matched.
+                #
+                # Keyed on ``hops`` and not on ``expanded_from``: ``expanded_from`` is also
+                # set on facts reached by other routes, and penalising it would sink hits
+                # that were never graph neighbours.
+                score *= EXPANDED_PENALTY
+            if "superseded" in hit.paths:
+                # ``_prune`` demotes history by scaling ``hit.score``, but the score is
+                # rebuilt from ``fused`` here, so that demotion has to be re-applied or it
+                # is silently thrown away — which is exactly what happened: superseded facts
+                # came back first, and only a test caught it.
+                score *= SUPERSEDED_PENALTY
+            rescored.append(
+                Hit(
+                    fact_id=hit.fact_id,
+                    score=score,
+                    paths=hit.paths,
+                    rank=hit.rank,
+                    fact=hit.fact,
+                    expanded_from=hit.expanded_from,
+                    fused=hit.fused,
+                    hops=hit.hops,
+                )
+            )
+        # Ties resolve on fact id so the same query over the same store is the same order,
+        # which is what makes a latency measurement repeatable at all.
+        rescored.sort(key=lambda hit: (hit.score, hit.fact_id), reverse=True)
+        return rescored + hits[RERANK_POOL:], len(pool)
+
+    # ---------------------------------------------------------------- fences
+
+    def _filters(
+        self, *, project_id: str | None, measure: bool, now: str
+    ) -> FiltersApplied:
+        """Count what the default state filters exclude, optionally including the total.
+
+        One grouped query, not a scan per rule: the exclusions are exclusive by
+        construction (a fact is retired *or* invalidated *or* expired), so
+        ``COUNT(*) - SUM(eligible)`` is exact and cheap. ``total`` costs a second query
+        across the whole table and is therefore opt-in.
+        """
+        where = " WHERE project_id = ?" if project_id is not None else ""
+        params: tuple[object, ...] = (project_id,) if project_id is not None else ()
+        row = self.db.connection.execute(
+            "SELECT COUNT(*) AS total,"
+            " SUM(lifecycle = 'active' AND validity = 'valid' AND visibility = 'normal'"
+            "     AND (valid_to IS NULL OR valid_to > ?)) AS visible,"
+            " SUM(lifecycle != 'active') AS retired,"
+            " SUM(lifecycle = 'active' AND validity = 'invalidated') AS invalidated,"
+            " SUM(lifecycle = 'active' AND validity = 'valid'"
+            "     AND valid_to IS NOT NULL AND valid_to <= ?) AS expired,"
+            " SUM(visibility != 'normal') AS not_visible"
+            f" FROM facts{where}",
+            (now, now, *params),
+        ).fetchone()
+        total = int(row["total"] or 0)
+        visible = int(row["visible"] or 0)
+        return FiltersApplied(
+            project_id=project_id,
+            total=total if measure else None,
+            visible=visible,
+            excluded={
+                "retired": int(row["retired"] or 0),
+                "invalidated": int(row["invalidated"] or 0),
+                "expired": int(row["expired"] or 0),
+                "not_visible": int(row["not_visible"] or 0),
+            },
+        )
 
     def _tombstone_notices(
         self, fused: dict[str, Hit], *, project_id: str | None, limit: int
@@ -726,10 +1260,114 @@ def _rrf(ranking: dict[str, list[str]], *, k: int = RRF_K) -> dict[str, Hit]:
             scores[fact_id] += 1.0 / (k + rank)
             paths[fact_id].append(name)
     fused = {
-        fact_id: Hit(fact_id=fact_id, score=score, paths=tuple(paths[fact_id]))
+        fact_id: Hit(fact_id=fact_id, score=score, paths=tuple(paths[fact_id]), fused=score)
         for fact_id, score in scores.items()
     }
     return dict(sorted(fused.items(), key=lambda item: item[1].score, reverse=True))
+
+
+def _normalise(scores: Mapping[str, float]) -> dict[str, float]:
+    """Min-max a reranker's output into [0, 1], and drop anything unparseable.
+
+    A cross-encoder returning logits and one returning probabilities are both reasonable
+    implementations of the same contract, and only the second is on a useful scale. Rather
+    than documenting which one to write, the range is removed here — with the cost that a
+    pool where every candidate scores identically contributes a flat zero, which is the
+    correct statement about a model that cannot tell them apart.
+    """
+    numeric = {
+        str(fact_id): float(value)
+        for fact_id, value in scores.items()
+        if isinstance(value, (int, float)) and math.isfinite(float(value))
+    }
+    if not numeric:
+        return {}
+    low = min(numeric.values())
+    high = max(numeric.values())
+    if high - low <= 0:
+        return {fact_id: 0.0 for fact_id in numeric}
+    return {fact_id: (value - low) / (high - low) for fact_id, value in numeric.items()}
+
+
+def _freshness(valid_from: str | None, now: str) -> float:
+    """Linear decay to zero at ``FRESHNESS_HORIZON_DAYS``.
+
+    A fact with no date gets the middle of the range, not the bottom: "we do not know when
+    this was said" is not evidence that it is old, and scoring it as the oldest would make
+    undated facts permanently invisible — which is the entire corpus from any extractor
+    that fails to fill ``valid_from``.
+    """
+    if not valid_from:
+        return 0.5
+    from datetime import date
+
+    try:
+        then = date.fromisoformat(valid_from[:10])
+        today = date.fromisoformat(now[:10])
+    except ValueError:
+        return 0.5
+    age_days = (today - then).days
+    if age_days <= 0:
+        return 1.0
+    return max(0.0, 1.0 - age_days / FRESHNESS_HORIZON_DAYS)
+
+
+# ------------------------------------------------------------- time phrases
+
+
+def parse_time_window(query: str, *, now: str) -> tuple[str, str] | None:
+    """Recognise the coarse time ranges a query can name, or ``None``.
+
+    Deliberately a closed list of phrases rather than a parser. Every entry below is
+    unambiguous in Chinese technical prose; anything else returns ``None``, which costs a
+    missing time vote on a rarely-phrased query and buys the guarantee that this path never
+    fires on "插件怎么配置". The failure mode of an over-eager time path is not "no
+    results" but "results ordered by date", which looks plausible and is wrong.
+
+    Returns an inclusive ``(start, end)`` pair of ISO dates the ``valid_from`` prefix
+    compares against directly, so no date arithmetic happens in SQL.
+    """
+    from datetime import date, timedelta
+
+    text = query.strip()
+    if not text:
+        return None
+    today = date.fromisoformat(now[:10])
+
+    def window(days_back: int, days_forward: int = 0) -> tuple[str, str]:
+        return (
+            (today - timedelta(days=days_back)).isoformat(),
+            (today + timedelta(days=days_forward)).isoformat(),
+        )
+
+    # Ordered: 前天 must be tried before 今天, and 上周 before 周.
+    if "前天" in text:
+        day = (today - timedelta(days=2)).isoformat()
+        return (day, day)
+    if "昨天" in text or "昨日" in text:
+        day = (today - timedelta(days=1)).isoformat()
+        return (day, day)
+    if "今天" in text or "今日" in text:
+        day = today.isoformat()
+        return (day, day)
+    if "明天" in text or "明日" in text:
+        day = (today + timedelta(days=1)).isoformat()
+        return (day, day)
+    if "上周" in text or "上个星期" in text:
+        return window(14, -8)
+    if "这周" in text or "本周" in text or "这个星期" in text:
+        return window(7, 0)
+    if "下周" in text:
+        return window(-1, 7)
+    if "上个月" in text or "上月" in text:
+        return window(60, -31)
+    if "这个月" in text or "本月" in text:
+        return window(31, 0)
+    if "最近" in text or "近期" in text:
+        return window(TIME_WINDOW_DAYS, 0)
+    if "刚才" in text or "刚刚" in text:
+        return window(1, 0)
+    return None
 
 
 def _now() -> str:

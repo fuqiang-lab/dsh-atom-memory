@@ -1,11 +1,12 @@
 """L5's last stage: turn a retrieval result into what a caller can actually read.
 
-Retrieval ends with a ranked list of facts; a caller needs text, citations and a budget. The
-gap between the two is where most memory systems quietly become unsafe, because it is the
-stage that decides *what the model is allowed to see* — and it is usually a ``"\n".join`` in
-a prompt builder, which means none of the invariants hold there.
+Retrieval ends with a ranked list of facts; a caller needs text, citations, a budget and a
+statement of what it is *not* seeing. The gap between the two is where most memory systems
+quietly become unsafe, because it is the stage that decides *what the model is allowed to
+see* — and it is usually a ``"\\n".join`` in a prompt builder, which means none of the
+invariants hold there.
 
-Three properties this packer enforces:
+Four properties this packer enforces:
 
 **Budget is a hard stop, not a preference.** §10 fixes a token budget and a node budget and
 says truncation beats a timeout. Both are counted here, and what was dropped is reported,
@@ -19,6 +20,13 @@ decides that, so the packing path and the answer path cannot disagree about what
 (id + "here there was content, deleted"), never as text, and unresolved contradictions are
 attached as co-presented statements. Both are attached *after* the budget is spent on real
 facts: a notice is small and must not be crowded out by the content it warns about.
+
+**The context says what it omitted.** §5's 覆盖度声明 is built from what retrieval *recorded*
+(``RetrievalResult.dropped`` and ``filters``), never re-derived here. The distinction that
+matters: "there is no memory about this" and "there is memory and it was filtered, expired or
+cut" are the same three empty lines to a reader, and only the second is actionable. A footer
+is emitted only when something was in fact withheld — a declaration that always says "nothing
+was omitted" trains readers to ignore the one that matters.
 
 Deliberately not here: prose synthesis. Filling slots and writing sentences is the side
 LLM's job at query time (§7), and doing it here would put generated text inside the layer
@@ -73,13 +81,59 @@ class PackedContext:
     dropped_facts: int = 0
     dropped_for: str = ""
     degraded: tuple[str, ...] = ()
+    #: §5's coverage statement, from what retrieval recorded rather than re-derived here.
+    coverage: dict[str, object] = field(default_factory=dict)
+    #: Reasons this packer itself withheld something that reached it.
+    withheld: dict[str, int] = field(default_factory=dict)
 
     @property
     def fact_ids(self) -> tuple[str, ...]:
         return tuple(item.fact_id for item in self.items if item.state == PackedState.FACT)
 
     def render(self) -> str:
-        return "\n".join(item.citation for item in self.items)
+        """The context as text, with the coverage footer when there is one."""
+        body = "\n".join(item.citation for item in self.items)
+        footer = self.coverage_line()
+        if not footer:
+            return body
+        return f"{body}\n\n{footer}" if body else footer
+
+    def coverage_line(self) -> str:
+        """One line naming what the answer does *not* contain, or ``""``.
+
+        Empty when nothing was withheld, on purpose: a declaration that is always present
+        and almost always says "nothing was omitted" teaches the reader to skip the one
+        that says otherwise.
+        """
+        withheld = dict(self.coverage.get("dropped") or {})  # type: ignore[arg-type]
+        for reason, count in self.withheld.items():
+            withheld[reason] = withheld.get(reason, 0) + count
+        parts: list[str] = []
+        labels = {
+            "budget": "预算截断",
+            "expired": "已过期",
+            "superseded": "已被取代",
+            "not_visible": "受限或已删除",
+            "invalidated": "待人工复核",
+            "retired": "已退役",
+            "missing": "已不存在",
+            "invalid": "无有效引文",
+            "tombstones": "已删除通知未容纳",
+            "contradictions": "矛盾提示未容纳",
+        }
+        for reason in sorted(withheld):
+            count = int(withheld[reason])
+            if count:
+                parts.append(f"{labels.get(reason, reason)} {count}")
+        if self.dropped_facts and "预算截断" not in " ".join(parts):
+            parts.append(f"预算截断 {self.dropped_facts}")
+        if not parts:
+            return ""
+        scope = self.coverage.get("scope") or ""
+        prefix = f"[覆盖度] 仅列出 {len(self.fact_ids)} 条"
+        if scope:
+            prefix += f"（{scope}）"
+        return prefix + "；未列出：" + "、".join(parts) + "。这是过滤与预算的结果，不代表没有更多记录。"
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -90,6 +144,9 @@ class PackedContext:
             "dropped_facts": self.dropped_facts,
             "dropped_for": self.dropped_for,
             "states": sorted({item.state for item in self.items}),
+            "coverage": self.coverage,
+            "withheld": dict(self.withheld),
+            "coverage_line": self.coverage_line(),
         }
 
 
@@ -111,6 +168,12 @@ def pack(
     top for the notices that are known to exist, and they spend from the full budget.
     """
     context = PackedContext(query=result.query, degraded=result.degraded)
+    # Copy, not reference: the caller's result is a value, and a context that mutates the
+    # record it was built from is a debugging trap the moment two contexts exist for one
+    # query (which is exactly what the budget ladder does).
+    context.coverage = dict(result.coverage() if hasattr(result, "coverage") else {})
+    if result.filters is not None:
+        context.coverage["scope"] = result.filters.project_id or "全部项目"
     if token_budget <= 0 or node_budget <= 0:
         context.dropped_for = "budget"
         context.dropped_facts = len(result.hits)
@@ -134,18 +197,21 @@ def pack(
             if _attach_notice(context, PackedState.TOMBSTONE, render_citation(evidence), hit.fact_id, token_budget, node_budget):
                 continue
             context.dropped_for = context.dropped_for or "budget"
+            context.withheld["budget"] = context.withheld.get("budget", 0) + 1
             continue
         if not evidence.quotable:
             # Restricted, gone or changed: the reader gets the reason, not the content.
             if _attach_notice(context, PackedState.TOMBSTONE, render_citation(evidence), hit.fact_id, token_budget, node_budget):
                 continue
             context.dropped_for = context.dropped_for or "budget"
+            context.withheld["not_visible"] = context.withheld.get("not_visible", 0) + 1
             continue
 
         cost = _cost(hit.fact, evidence)
         if not _fits(context, cost, len(context.items), node_budget, facts_budget):
             context.dropped_for = "tokens"
             context.dropped_facts = remaining + 1
+            context.withheld["budget"] = context.withheld.get("budget", 0) + remaining + 1
             break
         context.items.append(
             PackedItem(
@@ -211,6 +277,7 @@ def _attach_tombstones(
             dropped += 1
     if dropped:
         context.dropped_for = context.dropped_for or f"tombstones:{dropped}"
+        context.withheld["tombstones"] = dropped
 
 
 def _attach_contradictions(
@@ -232,6 +299,7 @@ def _attach_contradictions(
             dropped += 1
     if dropped:
         context.dropped_for = context.dropped_for or f"contradictions:{dropped}"
+        context.withheld["contradictions"] = dropped
 
 
 def _render(fact: Fact, evidence: Evidence) -> str:

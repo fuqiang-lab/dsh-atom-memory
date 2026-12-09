@@ -43,7 +43,10 @@ def test_all_five_gate_sets_run(result: dict) -> None:
         "p4-reflection",
         "p5-operational",
     }
-    assert result["gates_total"] == 25
+    # A count, not a name list: the point is that adding a gate set cannot silently drop a
+    # gate. The numbers below only move when a gate is added or removed on purpose, and the
+    # bench README carries the same figure.
+    assert result["gates_total"] == 27
 
 
 def test_the_unmeasurable_script_is_excluded() -> None:

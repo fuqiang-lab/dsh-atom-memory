@@ -13,7 +13,13 @@ import pytest
 from ams.dedup import normalize_slot
 from ams.index import Indexer
 from ams.models.fact import AttributedTo, FactSource, FactType
-from ams.retrieve import RRF_K, EXPANDABLE_EDGES, Retriever, _rrf
+from ams.retrieve import (
+    EXPANDABLE_EDGES,
+    RRF_K,
+    RetrievalBudget,
+    Retriever,
+    _rrf,
+)
 from ams.storage.db import Database
 from ams.store import FactStore, build_fact, record_edge
 
@@ -60,6 +66,22 @@ def store() -> FactStore:
     database = Database.in_memory()
     database.migrate()
     return FactStore(database)
+
+
+def _flat(retriever: Retriever) -> Retriever:
+    """The same retriever with the fast path as its default.
+
+    Since ``search(depth=-1)`` runs at ``budget.depth`` (1), a bare ``search(...)`` is
+    no longer guaranteed flat. Tests about the *fast* path have to say so, and a shared
+    budget keeps them from each growing their own copy of the constants.
+    """
+    return Retriever(
+        retriever.store,
+        indexer=retriever.indexer,
+        reranker=retriever.reranker,
+        budget=RetrievalBudget(depth=0),
+        clock=retriever._clock,
+    )
 
 
 @pytest.fixture()
@@ -144,7 +166,7 @@ def test_fast_path_returns_the_matching_fact(store, retriever) -> None:
     fact_id = _add(store, "插件计划周四上线", anchors=("插件",))
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线", project_id="p1")
+    result = _flat(retriever).search("插件上线", project_id="p1")
     assert [hit.fact_id for hit in result.hits] == [fact_id]
     assert result.hits[0].rank == 1
 
@@ -153,7 +175,7 @@ def test_result_records_which_paths_voted(store, retriever) -> None:
     _add(store, "插件计划周四上线", anchors=("插件",))
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线", project_id="p1")
+    result = _flat(retriever).search("插件上线", project_id="p1")
     paths = result.hits[0].paths
     assert "fts" in paths
     assert result.path_sizes["fts"] >= 1
@@ -164,7 +186,7 @@ def test_project_fence_is_applied_before_ranking(store, retriever) -> None:
     _add(store, "插件计划周四上线", project_id="p2", subject="other", anchors=("插件",))
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线", project_id="p1")
+    result = _flat(retriever).search("插件上线", project_id="p1")
     assert [hit.fact_id for hit in result.hits] == [mine]
 
 
@@ -174,14 +196,14 @@ def test_unfenced_search_sees_both_projects(store, retriever) -> None:
     _add(store, "插件计划周四上线", project_id="p2", subject="other", anchors=("插件",))
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线", None)
+    result = _flat(retriever).search("插件上线", None)
     assert len(result.hits) == 2
 
 
 def test_project_id_is_required(store, retriever) -> None:
     """Invariant 4: the project is the *default* fence, so forgetting it must not search all."""
     with pytest.raises(TypeError):
-        retriever.search("插件上线")  # type: ignore[call-arg]
+        _flat(retriever).search("插件上线")  # type: ignore[call-arg]
 
 
 def test_slot_path_still_answers_without_any_index(store) -> None:
@@ -190,7 +212,7 @@ def test_slot_path_still_answers_without_any_index(store) -> None:
     # Deliberately do not index: the slot path is the fallback.
     retriever = Retriever(store, indexer=None)
 
-    result = retriever.search(normalize_slot("调度器"), project_id="p1")
+    result = _flat(retriever).search(normalize_slot("调度器"), project_id="p1")
     assert fact_id in [hit.fact_id for hit in result.hits]
     assert result.degraded == ("vector",)
 
@@ -200,20 +222,20 @@ def test_limit_caps_the_returned_hits(store, retriever) -> None:
         _add(store, f"插件计划第{index}次上线", subject=f"插件{index}", anchors=("插件",))
     retriever.indexer.repair()
 
-    assert len(retriever.search("插件上线", project_id="p1", limit=3).hits) == 3
+    assert len(_flat(retriever).search("插件上线", project_id="p1", limit=3).hits) == 3
 
 
 def test_empty_query_does_not_crash(store, retriever) -> None:
     _add(store, "插件计划周四上线")
     retriever.indexer.repair()
-    result = retriever.search("   ", project_id="p1")
+    result = _flat(retriever).search("   ", project_id="p1")
     assert result.hits == []
 
 
 def test_elapsed_time_is_reported(store, retriever) -> None:
     _add(store, "插件计划周四上线")
     retriever.indexer.repair()
-    assert retriever.search("插件", project_id="p1").elapsed_ms >= 0.0
+    assert _flat(retriever).search("插件", project_id="p1").elapsed_ms >= 0.0
 
 
 # --------------------------------------------------------------- state pruning
@@ -223,7 +245,7 @@ def test_superseded_fact_is_not_primary_evidence(store, retriever) -> None:
     _add(store, "插件计划周四上线", subject="插件", validity_state="superseded")
     retriever.indexer.repair()
 
-    assert retriever.search("插件上线", project_id="p1").hits == []
+    assert _flat(retriever).search("插件上线", project_id="p1").hits == []
 
 
 def test_superseded_fact_can_be_recalled_as_history(store, retriever) -> None:
@@ -231,11 +253,13 @@ def test_superseded_fact_can_be_recalled_as_history(store, retriever) -> None:
     new = _add(store, "插件计划周五上线", subject="插件", object_="周五")
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线", project_id="p1", include_superseded=True)
+    result = _flat(retriever).search("插件上线", project_id="p1", include_superseded=True)
     ids = [hit.fact_id for hit in result.hits]
-    assert ids[0] == new
     assert old in ids
-    # History is demoted below every live hit, never mixed in by score alone.
+    # History is demoted below every live hit, never mixed in by score alone. Asserted as
+    # "after the live hit", not "second": the rerank stage reorders the pool by freshness,
+    # so a fixed position would encode today's freshness of the fixture's ``day``.
+    assert ids.index(new) < ids.index(old)
     old_hit = next(hit for hit in result.hits if hit.fact_id == old)
     assert "superseded" in old_hit.paths
 
@@ -244,7 +268,7 @@ def test_tombstone_is_reported_not_served(store, retriever) -> None:
     fact_id = _add(store, "插件计划周四上线", subject="插件", validity_state="tombstoned")
     retriever.indexer.repair()
 
-    result = retriever.search("插件上线", project_id="p1")
+    result = _flat(retriever).search("插件上线", project_id="p1")
     assert fact_id not in [hit.fact_id for hit in result.hits]
     assert fact_id in result.tombstones
 
@@ -256,7 +280,7 @@ def test_expired_fact_is_skipped(store, retriever) -> None:
     )
     retriever.indexer.repair()
 
-    assert retriever.search("插件上线", project_id="p1").hits == []
+    assert _flat(retriever).search("插件上线", project_id="p1").hits == []
 
 
 # ------------------------------------------------------------------- deep path
@@ -273,7 +297,7 @@ def test_expansion_adds_a_neighbour(store) -> None:
     indexer.repair()
     retriever = Retriever(store, indexer=indexer)
 
-    flat = retriever.search("调度器", project_id="p1")
+    flat = _flat(retriever).search("调度器", project_id="p1")
     deep = retriever.search("调度器", project_id="p1", depth=1)
     assert neighbour not in [hit.fact_id for hit in flat.hits]
     assert neighbour in [hit.fact_id for hit in deep.hits]

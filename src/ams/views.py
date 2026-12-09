@@ -48,6 +48,11 @@ class ViewKind(StrEnum):
     LESSON = "lesson"
     PLAYBOOK = "playbook"
     PROGRESS = "progress"
+    # §7's fourth variable, 下一步, is deliberately *not* a kind here: it has no slot-shaped
+    # derivation to replay, so it is served live by ``ams.reflect.next_step`` instead of being
+    # stored. ``0006`` recreated this table with the four-column set and this value in the
+    # CHECK; it was removed again after the P4 reproducibility gate rejected it, and the
+    # migration comment records why so the next reader does not re-add it.
 
 
 class ViewStatus(StrEnum):

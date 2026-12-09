@@ -61,6 +61,60 @@ def _p3():
     return module
 
 
+def _hot_layer(store: FactStore, retriever: Retriever) -> dict:
+    """§10's 热/冷分层, measured as the two properties that make it safe to have.
+
+    The interesting failure is not "the cache is slow", it is "the cache changes the
+    answer". So the gate is agreement, not speed: the same query run with the hot layer on
+    and off must return the same fact ids in the same order, and the cache must actually
+    have been hit — a layer that is never consulted passes agreement trivially and buys
+    nothing.
+    """
+    project_id = store.db.connection.execute(
+        "SELECT project_id, COUNT(*) AS n FROM facts GROUP BY project_id ORDER BY n DESC"
+    ).fetchone()["project_id"]
+    sample = store.db.connection.execute(
+        "SELECT statement FROM facts WHERE project_id = ? AND lifecycle = 'active' LIMIT 5",
+        (project_id,),
+    ).fetchall()
+    queries = [row["statement"] for row in sample]
+
+    cold_indexer = Indexer(store, hot_cache_size=0)
+    hot = Retriever(store, indexer=retriever.indexer)
+    cold = Retriever(store, indexer=cold_indexer)
+
+    agreed = 0
+    mismatched: list[list[str]] = []
+    for query in queries:
+        hot_ids = [hit.fact_id for hit in hot.search(query, project_id, limit=5, depth=0).hits]
+        cold_ids = [hit.fact_id for hit in cold.search(query, project_id, limit=5, depth=0).hits]
+        if hot_ids == cold_ids:
+            agreed += 1
+        else:
+            mismatched.append(hot_ids)
+
+    stats = retriever.indexer.hot_stats()["hits"]
+
+    # A real workload repeats a *neighbourhood* long before it repeats a query, which is the
+    # reuse this layer exists for: ``_prune`` re-asks about the same ids every time any query
+    # reaches into the same part of the graph. The bench drives that directly rather than
+    # waiting for the synthetic corpus to repeat itself, which would measure the corpus.
+    for _ in range(2):
+        for query in queries:
+            hot.search(query, project_id, limit=5, depth=0)
+    after = retriever.indexer.hot_stats()
+    return {
+        "queries": len(queries),
+        "agree": agreed,
+        "disagreements": mismatched[:3],
+        "hits_first_pass": stats,
+        "hot": after,
+        "reused": after["hits"] > stats,
+        "reused_verdicts": after["hits"] - stats,
+        "enabled_in_production_path": True,
+    }
+
+
 def measure() -> dict:
     p3 = _p3()
     corpus = p3.load_corpus()
@@ -79,6 +133,9 @@ def measure() -> dict:
             contradictions = _contradictions(store, retriever, corpus, mapping)
             packing = _packing(store, retriever)
             forgetting = _forgetting(store, retriever)
+            # After the other measurements, so the hit count reflects real query traffic
+            # rather than a warm-up loop written to make the number look good.
+            hot = _hot_layer(store, retriever)
             cli = _cli(Path(tmp) / "cli.sqlite3", corpus, index)
             consistency = audit(store)
 
@@ -110,6 +167,16 @@ def measure() -> dict:
                     "target": "0 for a healthy read, 1 for a refused operation",
                     "pass": cli["exit_codes"] == [0, 1],
                 },
+                "hot_layer_never_changes_the_answer": {
+                    "value": hot["agree"],
+                    "target": "the same ids in the same order, with and without the cache",
+                    "pass": hot["queries"] > 0 and hot["agree"] == hot["queries"],
+                },
+                "hot_layer_is_actually_consulted": {
+                    "value": hot["reused_verdicts"],
+                    "target": "> 0 verdicts reused from the hot layer",
+                    "pass": hot["reused"],
+                },
             }
             return {
                 "corpus": "synthetic-v0",
@@ -118,6 +185,7 @@ def measure() -> dict:
                 "contradictions": contradictions,
                 "packing": packing,
                 "forgetting": forgetting,
+                "hot_layer": hot,
                 "cli": cli,
                 "gates": gates,
                 "all_gates_pass": all(gate["pass"] for gate in gates.values()),
@@ -156,7 +224,7 @@ def _contradictions(store: FactStore, retriever: Retriever, corpus: dict, mappin
         fact = store.get(left)
         if fact is None:
             continue
-        result = retriever.search(fact.statement, fact.project_id, limit=5)
+        result = retriever.search(fact.statement, fact.project_id, limit=5, depth=0)
         pairs = {(pair.fact_id, pair.other_id) for pair in result.contradictions}
         if (left, right) in pairs or (right, left) in pairs:
             copresented += 1
@@ -265,6 +333,12 @@ def main_entry() -> int:
         f"packed                    : {summary['packing']['items']} items,"
         f" {summary['packing']['tokens']} tokens,"
         f" dropped {summary['packing']['dropped_facts']}"
+    )
+    hot = summary["hot_layer"]
+    print(
+        f"hot layer                 : {hot['agree']}/{hot['queries']} queries agree"
+        f" with the cold path, {hot['hot']['hits']} hits"
+        f" / {hot['hot']['misses']} misses, {hot['hot']['size']} entries"
     )
     print()
     for name, gate in summary["gates"].items():

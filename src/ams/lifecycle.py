@@ -36,7 +36,11 @@ _VISIBILITY_ALLOWED: dict[Visibility, frozenset[Visibility]] = {
     # Nothing leaves the tombstone: a tombstone is an audit anchor, and resurrecting
     # content after a governance deletion is a new fact, not a state change.
     Visibility.NORMAL: frozenset({Visibility.RESTRICTED, Visibility.TOMBSTONED}),
-    Visibility.RESTRICTED: frozenset({Visibility.TOMBSTONED}),
+    # A restriction *is* reversible, and §11 requires it: 遗忘机制 lists TTL alongside
+    # sensitive deletion, and a TTL that cannot end is not a TTL. The two are asymmetric on
+    # purpose — `restrict` is a decision about *access* to content that still exists, while
+    # `tombstone` is a decision about the content itself.
+    Visibility.RESTRICTED: frozenset({Visibility.NORMAL, Visibility.TOMBSTONED}),
     Visibility.TOMBSTONED: frozenset(),
 }
 
@@ -119,6 +123,21 @@ def tombstone(fact: Fact) -> Fact:
 def restrict(fact: Fact) -> Fact:
     """Visibility -> restricted: content withheld, existence still auditable."""
     return Transition(visibility=Visibility.RESTRICTED).apply(fact)
+
+
+def unrestrict(fact: Fact) -> Fact:
+    """Visibility restricted -> normal: a restriction lifted (§11 TTL, project reopened).
+
+    The inverse of ``restrict`` and the counterpart of rollback on the validity axis. Only
+    reachable from ``restricted``: a tombstone stays terminal, because lifting a deletion is
+    a new fact with new provenance, not a state change on an old one.
+    """
+    if fact.visibility is not Visibility.RESTRICTED:
+        raise SchemaError(
+            f"fact {fact.fact_id} is {fact.visibility}, not restricted: only a restriction"
+            " can be lifted"
+        )
+    return Transition(visibility=Visibility.NORMAL).apply(fact)
 
 
 def restore_superseded(fact: Fact) -> Fact:

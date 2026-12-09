@@ -43,7 +43,7 @@ from typing import Iterable, Mapping, Sequence
 
 from ams.errors import SchemaError
 from ams.models.fact import Fact, FactType, Lifecycle, Validity, Visibility
-from ams.store import FactStore
+from ams.store import FactStore, now_iso
 from ams.views import (
     MATURE_OCCURRENCES,
     Attribution,
@@ -441,3 +441,144 @@ def inducers() -> dict[ViewKind, Inducer]:
         ViewKind.PLAYBOOK: induce_by_slot,
         ViewKind.PROGRESS: induce_by_slot,
     }
+
+
+# ------------------------------------------------------- next step (§7), live
+#
+# §7's fourth variable, 下一步, is derived here and is **not a stored view** — a decision worth
+# stating because the opposite was implemented, measured and reverted.
+#
+# What makes L1-L4 views work is that a view and the live path are *the same derivation*
+# replayed: the view stores a slot, ``views.check`` replays that slot, and agreement proves
+# the view has not rotted (invariant 6). A next step has no such derivation. "What is blocked
+# and what is ready" is a query over the whole project, not a slot, so a stored next-step view
+# would have exactly one honest justification — that a snapshot of the dependency skeleton was
+# current at ``coverage_end`` — and no way to prove it still is. Measured on ``synthetic-v0``
+# it failed the P4 reproducibility gate outright: 396 evidence facts stored, and the replayed
+# answer disagreed as soon as any fact moved.
+#
+# Serving it live is §7's own instruction for this variable ("实时判定阻塞"). The cost is two
+# indexed queries over one project, the same order as a retrieval; storing it would buy the
+# scheduler problem P4 already decided against.
+
+# Movable work: what a "next step" could actually be.
+MOVABLE_TYPES = frozenset({FactType.PLAN, FactType.PROGRESS, FactType.DECISION})
+
+# A ``blocker``-typed fact says something is stuck; a ``risk``-typed fact says something *might*
+# go wrong. Reporting both as "blocked" overstates the project, and on a corpus where risks are
+# how concerns get recorded it simply copies the fact table into the answer — the first version
+# of this listed three risks as three blockers. A risk becomes blocking only when an edge says
+# something already ``depends_on`` it.
+_BLOCKING_SQL = (
+    "(f.fact_type = ?"
+    " OR (f.fact_type = ? AND EXISTS (SELECT 1 FROM edges e WHERE e.dst_fact = f.id"
+    "   AND e.etype = 'depends_on' AND e.state = 'active')))"
+)
+_READY_SQL = (
+    f"f.fact_type IN ({','.join('?' for _ in MOVABLE_TYPES)})"
+    " AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.dst_fact = f.id"
+    "   AND e.etype = 'depends_on' AND e.state = 'active')"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class NextStep:
+    """What blocks a project, and what is ready to move.
+
+    Both halves, because either alone lies: blockers alone suggest "you can do nothing", ready
+    work alone suggests "nothing is in the way". Carrying both is what lets the caller decide
+    which to present.
+    """
+
+    project_id: str
+    blocked: tuple[Fact, ...] = ()
+    ready: tuple[Fact, ...] = ()
+
+    @property
+    def evidence(self) -> tuple[str, ...]:
+        return tuple(fact.fact_id for fact in (*self.blocked, *self.ready))
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.blocked and not self.ready
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "project_id": self.project_id,
+            "blocked": [
+                {"fact_id": fact.fact_id, "statement": fact.statement, "type": str(fact.fact_type)}
+                for fact in self.blocked
+            ],
+            "ready": [
+                {"fact_id": fact.fact_id, "statement": fact.statement, "type": str(fact.fact_type)}
+                for fact in self.ready
+            ],
+        }
+
+
+def next_step(store: FactStore, project_id: str, *, now: str | None = None) -> NextStep:
+    """The live derivation of §7's fourth variable, for one project.
+
+    Three rules, each of which exists because the obvious version returns nonsense:
+
+    * only *live* facts count — an expired or superseded blocker is a state the project has
+      already escaped, and reporting it as current is the most misleading thing a "what's next"
+      answer can do;
+    * a fact something ``depends_on`` is not ready, because the dependency is the reason it is
+      not next;
+    * facts with no subject are excluded — the slot is what makes the claim checkable.
+
+    Always returns a value, possibly empty. Unlike a view, "nothing to report" is a valid answer
+    here rather than a reason to have no answer at all.
+    """
+    # Compare at day granularity: ``valid_from`` is stored as a date (``2026-12-08``) while a
+    # caller-supplied ``now`` is a timestamp, and ``'2026-12-08' <= '2026-12-08T00:00:00Z'`` is
+    # False — so a timestamp comparison silently excluded every fact created on the current
+    # day. Slicing to ten characters makes both sides the same type of thing.
+    today = (now or now_iso())[:10]
+    blocked = _live_facts(
+        store,
+        "AND " + _BLOCKING_SQL,
+        [str(FactType.BLOCKER), str(FactType.RISK)],
+        project_id=project_id,
+        now=today,
+    )
+    ready = _live_facts(
+        store,
+        "AND " + _READY_SQL,
+        [str(kind) for kind in sorted(MOVABLE_TYPES)],
+        project_id=project_id,
+        now=today,
+    )
+    return NextStep(project_id=project_id, blocked=tuple(blocked), ready=tuple(ready))
+
+
+def _live_facts(
+    store: FactStore,
+    condition: str,
+    params: Sequence[str],
+    *,
+    project_id: str,
+    now: str,
+) -> list[Fact]:
+    """Live, visible, slotted, *unexpired* facts of one project matching ``condition``.
+
+    The clock is a predicate here, not a post-filter. Expiry is derived and never stored
+    (§3.1), so the three state columns alone do not answer "is this still true" — a plan
+    whose ``valid_to`` has passed is still ``active``/``valid``/``normal`` in the table. The
+    first version of this function filtered only those three columns and reported escaped
+    blockers as current, which is the single most misleading thing a "what is next" answer can
+    do; the integration test for it failed with exactly one stale row.
+
+    Ordered by content rather than by id so the same store yields the same list twice: a
+    "next step" that reshuffles between two identical calls is one nobody trusts.
+    """
+    rows = store.db.connection.execute(
+        "SELECT f.* FROM facts f WHERE f.project_id = ? AND f.subject_norm != ''"
+        " AND f.lifecycle = 'active' AND f.validity = 'valid' AND f.visibility = 'normal'"
+        " AND (f.valid_to IS NULL OR f.valid_to = '' OR f.valid_to > ?)"
+        " AND (f.valid_from IS NULL OR f.valid_from = '' OR f.valid_from <= ?)"
+        f" {condition} ORDER BY f.valid_from, f.statement, f.id",
+        (project_id, now, now, *params),
+    ).fetchall()
+    return [store._row_to_fact(row) for row in rows]

@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from ams import governance, pack, views
+from ams import governance, qlog, pack, views
 from ams.blocks import segment_session
 from ams.consistency import RepairLevel, audit
 from ams.edges import EdgeGenerator, dangling_edges, unreferenced_edges
@@ -38,7 +38,7 @@ from ams.evidence import resolve
 from ams.index import Indexer
 from ams.provenance import BlockState
 from ams.rebuild import has_snapshot, history, pending, rollback
-from ams.reflect import consolidate_and_save
+from ams.reflect import consolidate_and_save, next_step
 from ams.repair import operator_repair, repair
 from ams.retrieve import Retriever
 from ams.storage.db import open_database
@@ -109,6 +109,33 @@ def _parser() -> argparse.ArgumentParser:
     restrict = sub.add_parser("restrict", help="withhold a fact's content")
     restrict.add_argument("fact_id")
     restrict.add_argument("--reason", default="")
+    restrict.add_argument(
+        "--expires",
+        default=None,
+        help="ISO date after which the restriction lifts on its own (YYYY-MM-DD)",
+    )
+
+    resurface = sub.add_parser("resurface", help="lift a restriction (a tombstone cannot be)")
+    resurface.add_argument("fact_id")
+    resurface.add_argument("--reason", default="")
+
+    expire = sub.add_parser("expire", help="lift every restriction whose deadline has passed")
+    expire.add_argument("--now", default=None, help="override the clock, for a dry run")
+
+    close_cmd = sub.add_parser("close-project", help="withhold every fact in a project")
+    close_cmd.add_argument("project_id")
+    close_cmd.add_argument("--reason", default="")
+
+    reopen_cmd = sub.add_parser("reopen-project", help="undo close-project, and only that")
+    reopen_cmd.add_argument("project_id")
+    reopen_cmd.add_argument("--reason", default="")
+
+    next_cmd = sub.add_parser("next", help="what blocks a project and what is ready")
+    next_cmd.add_argument("--project", required=True)
+
+    qlog_cmd = sub.add_parser("qlog", help="recent queries and the online metrics")
+    qlog_cmd.add_argument("--limit", type=int, default=20)
+    qlog_cmd.add_argument("--metrics-only", action="store_true")
 
     show = sub.add_parser("show", help="one fact: state, evidence, edges, log")
     show.add_argument("fact_id")
@@ -132,6 +159,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             "history": _history,
             "forget": _forget,
             "restrict": _restrict,
+            "resurface": _resurface,
+            "expire": _expire,
+            "close-project": _close_project,
+            "reopen-project": _reopen_project,
+            "next": _next,
+            "qlog": _qlog,
             "show": _show,
             "views": _views,
         }[args.command]
@@ -303,8 +336,81 @@ def _forget(store: FactStore, args: argparse.Namespace) -> int:
 
 
 def _restrict(store: FactStore, args: argparse.Namespace) -> int:
-    report = governance.restrict(store, args.fact_id, reason=args.reason)
+    report = governance.restrict(
+        store, args.fact_id, reason=args.reason, expires=args.expires
+    )
     _emit(args, report.as_dict(), json.dumps(report.as_dict(), ensure_ascii=False))
+    return 0
+
+
+def _resurface(store: FactStore, args: argparse.Namespace) -> int:
+    report = governance.resurface(store, args.fact_id, reason=args.reason)
+    _emit(args, report.as_dict(), json.dumps(report.as_dict(), ensure_ascii=False))
+    return 0
+
+
+def _expire(store: FactStore, args: argparse.Namespace) -> int:
+    """Report what was lifted, even when nothing was. ``0 lifted`` is a fact, not silence."""
+    reports = governance.expire_due(store, now=args.now)
+    payload = {"lifted": len(reports), "facts": [report.fact_id for report in reports]}
+    _emit(args, payload, f"lifted {len(reports)} restrictions")
+    return 0
+
+
+def _close_project(store: FactStore, args: argparse.Namespace) -> int:
+    payload = governance.close_project(store, args.project_id, reason=args.reason)
+    _emit(args, payload, json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def _reopen_project(store: FactStore, args: argparse.Namespace) -> int:
+    payload = governance.reopen_project(store, args.project_id, reason=args.reason)
+    _emit(args, payload, json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def _next(store: FactStore, args: argparse.Namespace) -> int:
+    outcome = next_step(store, args.project)
+    payload = outcome.as_dict()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if outcome.is_empty:
+        print(f"{args.project}: nothing blocked, nothing ready")
+        return 0
+    if outcome.blocked:
+        print("blocked:")
+        for fact in outcome.blocked:
+            print(f"  {fact.fact_id}  {fact.statement}")
+    if outcome.ready:
+        print("ready:")
+        for fact in outcome.ready:
+            print(f"  {fact.fact_id}  {fact.statement}")
+    return 0
+
+
+def _qlog(store: FactStore, args: argparse.Namespace) -> int:
+    """The log and the metrics it feeds, in one command.
+
+    Both, because neither is useful alone: a metric without its rows cannot be checked, and
+    rows without the aggregate do not answer "how is it doing".
+    """
+    metrics = qlog.metrics(store, limit=args.limit)
+    payload: dict = {"metrics": metrics}
+    if not args.metrics_only:
+        payload["rows"] = [record.as_dict() for record in qlog.recent(store, limit=args.limit)]
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    for key, value in metrics.items():
+        print(f"{key:24} {value}")
+    if not args.metrics_only:
+        print()
+        for record in qlog.recent(store, limit=args.limit):
+            print(
+                f"{record.at}  {record.query[:40]:40}  pruned {record.pruned:2}"
+                f"  {record.elapsed_ms:7.1f} ms"
+            )
     return 0
 
 
