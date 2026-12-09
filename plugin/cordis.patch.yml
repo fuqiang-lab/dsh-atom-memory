@@ -26,7 +26,10 @@
         enabled: true
         server:
           python: python
-          db: ams.sqlite3
+          # One memory for the whole machine, not one per profile: a relative path resolves
+          # against THIS profile (~\.dsh\profiles\<name>), so `ams.sqlite3` would give every
+          # profile its own database and split the memory. This is the code default, spelled out.
+          db: .dsh/memory/ams.sqlite3
           readWrite: true
         ams:
           pythonPath: ''

@@ -32,7 +32,7 @@ overrides it. Every value below is optional except the side LLM.
 | Key | Default | Notes |
 | --- | --- | --- |
 | `server.python` | `python` | Must import AMS. Editable installs put the `.pth` in a user site, so this has to be the right interpreter. |
-| `server.db` | `<home>/ams.sqlite3` | A relative path resolves against the profile home, not the working directory. |
+| `server.db` | `<user home>/.dsh/memory/ams.sqlite3` | Shared by every profile on the machine. An explicit value wins; an absolute path is kept, a relative one resolves against the profile home. |
 | `server.readWrite` | `true` | `false` disables the write server, the checkpoint hook and 记住. |
 | `ams.pythonPath` | — | Passed as `PYTHONPATH`; needed when AMS is a `src/` checkout and not installed. |
 | `ams.llmEndpoint`, `ams.llmModel` | — | The side LLM. **No default**, see G2 below. |
@@ -80,11 +80,28 @@ Copy-Item -Recurse .\plugin "$env:USERPROFILE\.dsh\profiles\<profile>\node_modul
   name: dsh-atom-memory
   config:
     enabled: true
+    server:
+      # Shared by every profile. Do NOT use a relative path like `memory/memory.sqlite3`: it
+      # resolves against this profile and gives each profile its own memory.
+      db: .dsh/memory/ams.sqlite3
     ams:
       llmEndpoint: http://your-side-llm/v1
       llmModel: your-model
       llmApiKey: YOUR_KEY_VARIABLE_NAME
 ```
+
+### One memory across profiles
+
+A DSH profile is its own home (`~/.dsh/profiles/<name>`), so anything this plugin resolves
+against the profile lands inside it. The memory is deliberately not one of those things: the
+default database is `~/.dsh/memory/ams.sqlite3`, beside the `profiles` directory, so the desktop,
+headless and web profiles all read and write the same facts. The user profile (`user.md`) follows
+the database and is shared for the same reason.
+
+Moving an existing install: stop DSH, move the old `profiles/<name>/memory/memory.sqlite3`
+(plus its `-wal` and `-shm` siblings) to `~/.dsh/memory/ams.sqlite3`, then set `server.db` as
+above. Nothing to carry over means nothing to move: point `server.db` at the path and AMS
+creates the file on first use.
 
 The profile patch **replaces** the whole `mcp-manager` `servers` map, so never put these servers
 there — this plugin registers them itself as effects of its own fiber.

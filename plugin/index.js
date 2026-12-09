@@ -55,8 +55,16 @@ export function apply(ctx, rawConfig) {
   const logger = ctx.logger ?? console;
   // Resolved once: reading the environment at each site could disagree with itself if a
   // caller changed it between the config and the profile, and the two must name one tree.
-  const home = resolveHome(process.env, homedir());
-  const config = resolveConfig(rawConfig, { home });
+  //
+  // Two bases, because DSH has two homes. `home` is where DSH keeps this *profile*, and is what
+  // relative config paths mean. `userHome` is the account's home, which is what the *default*
+  // memory path is keyed to: every profile must see the same memory, and a memory inside a
+  // profile is a memory the other profiles cannot reach. `DSH_HOME` overrides the profile home
+  // only — it is already the profile override — so the user home is `homedir()` unless a test
+  // or a portable install wired both to the same place.
+  const userHome = homedir();
+  const home = resolveHome(process.env, userHome);
+  const config = resolveConfig(rawConfig, { home, userHome });
   if (!config.enabled) {
     logger.info?.('ams: disabled by config');
     return () => ({ enabled: false });

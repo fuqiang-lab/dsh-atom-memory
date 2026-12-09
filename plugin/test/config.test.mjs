@@ -34,6 +34,30 @@ test('a relative database path resolves against home, not the working directory'
   assert.ok(config.server.db.endsWith('memory/ams.sqlite3') || config.server.db.endsWith('memory\\ams.sqlite3'));
 });
 
+test('the default database is one per user, not one per profile', () => {
+  // DSH profiles are separate homes: `home` is `~/.dsh/profiles/<name>` and the account home is
+  // `~`. The whole point of the default is that a second profile sees the same memory, so it
+  // must land in the shared `~/.dsh/memory`, not inside the profile that happens to be open.
+  const profileHome = process.platform === 'win32'
+    ? 'C:\\Users\\demo\\.dsh\\profiles\\desktop'
+    : '/home/demo/.dsh/profiles/desktop';
+  const config = resolveConfig({}, { home: profileHome, userHome: HOME });
+  assert.equal(config.server.db, `${HOME}/.dsh/memory/ams.sqlite3`);
+  assert.ok(!config.server.db.includes('profiles'), config.server.db);
+
+  // A different profile resolves to the same file: that equality is the requirement.
+  const other = resolveConfig({}, { home: `${profileHome}-2`, userHome: HOME });
+  assert.equal(other.server.db, config.server.db);
+});
+
+test('an explicit database path still wins, and still means the profile home', () => {
+  const absolute = process.platform === 'win32' ? 'D:\\data\\ams.sqlite3' : '/data/ams.sqlite3';
+  assert.equal(resolveConfig({ server: { db: absolute } }, { home: HOME, userHome: HOME }).server.db, absolute);
+  // A user writing a relative path in a profile means "relative to this profile".
+  const relative = resolveConfig({ server: { db: 'ams.sqlite3' } }, { home: 'C:\\p', userHome: HOME });
+  assert.equal(relative.server.db, 'C:\\p/ams.sqlite3');
+});
+
 test('an absolute database path is kept exactly', () => {
   const db = process.platform === 'win32' ? 'D:\\data\\ams.sqlite3' : '/data/ams.sqlite3';
   assert.equal(resolveConfig({ server: { db } }, { home: HOME }).server.db, db);
@@ -114,6 +138,12 @@ test('DSH_HOME relocates every relative path, so a second install stays isolated
   // `resolvePath` joins with a literal '/', leaving the home separator as the caller wrote it.
   assert.equal(config.server.db, 'D:\\iso/memory/ams.sqlite3');
   assert.ok(!config.server.db.startsWith(HOME), 'the real home leaked into the isolated path');
+});
+
+test('a caller with only one home still gets the shared default', () => {
+  // `userHome` is new; a caller that does not pass it must not get a pathless database. The
+  // default falls back to `home`, which keeps the function total.
+  assert.equal(resolveConfig({}, { home: HOME }).server.db, `${HOME}/.dsh/memory/ams.sqlite3`);
 });
 
 test('an unset or empty DSH_HOME falls back to the real home', () => {

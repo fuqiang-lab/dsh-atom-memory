@@ -53,9 +53,10 @@ export const PROFILE_TEMPLATE = `# 用户画像
  * Resolve where the profile lives.
  *
  * `configured` wins when set, so a user can point several workspaces at one profile; otherwise
- * the file sits next to the memory database, which is where the rest of this plugin's data is.
- * A relative `db` path is already resolved against the Harness home by `resolveConfig`, so a
- * relative result here would mean a caller bypassed that — resolve it against `home` anyway.
+ * the file sits beside the memory database, which is the shared `.dsh` directory of the user
+ * home. The active DSH profile is deliberately not the base: memory is per user, and a profile
+ * bundled with its own `user.md` would describe the profile rather than the person. A relative
+ * result is resolved against `home` only as a guard, since callers resolve config first.
  *
  * @param {{configured?: string, dbPath?: string, home: string}} input
  * @returns {string} absolute path to the profile file

@@ -17,18 +17,30 @@ export const SESSION_LLM_ENDPOINT_ENV = 'DSH_AMS_SESSION_LLM_ENDPOINT';
 /**
  * Overrides the Harness home directory that relative paths resolve against.
  *
- * The plugin otherwise takes `home` from `os.homedir()`, which is correct for a normal
- * install and wrong for everything that wants a second, isolated one: a test that must not
- * touch the real database, a portable install on a USB drive, or two profiles kept apart.
- * Without this the only way to relocate is to fake `homedir()`, which means the tested path
- * is not the shipped path.
+ * That home is the active *profile* (`~/.dsh/profiles/<name>`): it is what a relative
+ * `server.db` in a profile's patch means, and what a relative `profile.file` means. It is not
+ * where the default database lives — that default is keyed to the user home so every profile
+ * shares one memory (see {@link DEFAULT_DB}).
+ *
+ * The override exists for installs that want a second, isolated tree: a test that must not
+ * touch the real database, or a portable install on a USB drive. Without it the only way to
+ * relocate is to fake `homedir()`, which means the tested path is not the shipped path.
  *
  * An empty value is ignored rather than honoured, so `DSH_HOME=` un-sets the override instead
  * of resolving every path against the empty string.
  */
 export const HOME_ENV = 'DSH_HOME';
 
-const DEFAULT_DB = 'ams.sqlite3';
+/**
+ * Where a memory lives when nobody says otherwise, relative to the *user* home rather than to
+ * `home`.
+ *
+ * `home` is the active DSH profile (a profile is its own home: `~/.dsh/profiles/<name>`), so a
+ * database named against it would be a different memory per profile. Memory is about the user,
+ * not about which profile they opened, so the default sits one level up and every profile on the
+ * machine shares it. An explicit `server.db` — relative or absolute — still overrides this.
+ */
+const DEFAULT_DB = '.dsh/memory/ams.sqlite3';
 
 /**
  * The home directory to resolve relative paths against.
@@ -62,7 +74,7 @@ function num(value, fallback, { min = -Infinity, max = Infinity } = {}) {
  * Unknown keys are ignored rather than rejected: a forward-compatible config that a newer
  * version wrote must not make an older one refuse to load, and every default below is safe.
  */
-export function resolveConfig(raw, { home = '' } = {}) {
+export function resolveConfig(raw, { home = '', userHome = '' } = {}) {
   const config = raw ?? {};
   const server = config.server ?? {};
   const ams = config.ams ?? {};
@@ -76,9 +88,10 @@ export function resolveConfig(raw, { home = '' } = {}) {
     server: {
       python: str(server.python, 'python'),
       // The database is the whole configuration an AMS deployment needs; everything else has a
-      // default that works. Relative paths resolve against the user's home, not the working
-      // directory, because a session's directory changes and the memory must not.
-      db: resolvePath(str(server.db, DEFAULT_DB), home),
+      // default that works. An explicit path resolves against the profile home, because that is
+      // what `db: memory/x.sqlite3` in a profile means. The *default* does not: it resolves
+      // against the user home, so every profile on the machine shares one memory (DEFAULT_DB).
+      db: server.db ? resolvePath(str(server.db), home) : resolvePath(DEFAULT_DB, userHome || home),
       startupTimeoutMs: num(server.startupTimeoutMs, 30_000, { min: 1_000 }),
       toolCallTimeoutMs: num(server.toolCallTimeoutMs, 120_000, { min: 1_000 }),
       readWrite: bool(server.readWrite, true),
@@ -160,7 +173,7 @@ function apiKey(value, fallback) {
   return raw;
 }
 
-/** Absolute paths are kept; relative ones resolve against the profile home. */
+/** Absolute paths are kept; relative ones resolve against the given base directory. */
 function resolvePath(value, home) {
   if (!value) return '';
   if (/^([A-Za-z]:[\\/]|\\\\|\/)/.test(value)) return value;

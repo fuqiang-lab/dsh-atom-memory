@@ -179,10 +179,11 @@ async function main() {
   // ----------------------------------------------------- config, as the patch layer would load
   // The session endpoint is a *different* host here, which is what the profile must be, because
   // AMS refuses a side LLM that shares the session's endpoint (G2) — checked at the end.
+  // No `db`: the default is what the check is about, and it must land outside the profile.
   const config = resolveConfig(
     {
       enabled: true,
-      server: { python: process.env.PYTHON || 'python', db: 'ams.sqlite3', readWrite: true },
+      server: { python: process.env.PYTHON || 'python', readWrite: true },
       ams: {
         llmEndpoint: SIDE_LLM,
         llmModel: 'deepseek-v4.1-flash',
@@ -191,13 +192,16 @@ async function main() {
       },
       project: { id: 'global', scope: 'global' },
     },
-    { home },
+    { home: profileDir, userHome: home },
   );
   console.log(`  db:      ${config.server.db}`);
   console.log(`  side LLM ${config.ams.llmEndpoint} ${config.ams.llmModel}`);
 
-  await check('the database path resolves into the profile home', () => {
+  await check('the database path resolves into the user home, not the profile', () => {
+    // One memory for every profile: a database inside `~/.dsh/profiles/<name>` is invisible to
+    // the other profiles, which is the whole failure this default exists to avoid.
     assert.ok(config.server.db.startsWith(home), config.server.db);
+    assert.ok(!config.server.db.includes(`${path.sep}profiles${path.sep}`), config.server.db);
   });
   await check('the side LLM is configured, so the write hooks stay on', () => {
     assert.ok(config.ams.llmEndpoint && config.ams.llmModel);
