@@ -146,6 +146,22 @@ class Indexer:
 
     # ------------------------------------------------------------------ setup
 
+    def embed_query(self, query: str) -> list[float]:
+        """Embed a query, using the model's query-side convention when it has one.
+
+        ``Embedder`` is a plain callable and cannot express "queries and passages are
+        encoded differently". BGE does exactly that — queries carry an instruction
+        prefix, facts must not — so the distinction is honoured here rather than by
+        asking every caller to remember which side of the index it is on. A caller
+        that passed a bare callable gets the callable, which is the old behaviour.
+        """
+        if self.embedder is None:
+            raise RuntimeError("no embedder configured")
+        specialise = getattr(self.embedder, "embed_query", None)
+        if specialise is not None:
+            return list(specialise(query))
+        return list(self.embedder([query])[0])
+
     def ensure_vector_table(self) -> bool:
         """Create the vec0 virtual table if embeddings are enabled.
 

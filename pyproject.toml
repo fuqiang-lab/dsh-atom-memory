@@ -11,6 +11,11 @@ dependencies = []
 
 [project.optional-dependencies]
 vec = ["sqlite-vec>=0.1.9"]
+# The vector recall path: models/ supplies the weights, these supply the runtime that
+# reads them. Kept out of dependencies because the base install must stay usable
+# without a model - load_embedder() returns None and retrieval degrades to BM25 +
+# entity rather than failing.
+embed = ["sqlite-vec>=0.1.9", "torch>=2.0", "transformers>=4.40"]
 dev = ["pytest>=8"]
 
 [project.scripts]

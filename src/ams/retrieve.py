@@ -782,7 +782,7 @@ artefact that would otherwise be returned simply for existing.
         if indexer is None or indexer.embedder is None:
             return []
         try:
-            embedding = indexer.embedder([query])[0]
+            embedding = indexer.embed_query(query)
         except Exception as exc:
             logger.warning("query embedding failed: %s", exc)
             return []

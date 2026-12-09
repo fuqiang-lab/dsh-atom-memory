@@ -298,10 +298,11 @@ class MemoryTools:
         cross_project: bool = False,
     ) -> dict[str, object]:
         """Ranked hits without the packed context, for a caller that only needs ids."""
+        from ams.embedding import load_embedder
         from ams.index import Indexer
         from ams.retrieve import Retriever
 
-        indexer = Indexer(self.store)
+        indexer = Indexer(self.store, embedder=load_embedder())
         indexer.repair()
         result = Retriever(self.store, indexer).search(
             query, project, limit=limit, depth=depth, cross_project=cross_project

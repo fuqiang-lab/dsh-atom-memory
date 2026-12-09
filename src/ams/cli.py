@@ -219,7 +219,9 @@ def _ingest(store: FactStore, args: argparse.Namespace) -> int:
 
 
 def _search(store: FactStore, args: argparse.Namespace) -> int:
-    indexer = Indexer(store)
+    from ams.embedding import load_embedder
+
+    indexer = Indexer(store, embedder=load_embedder())
     indexer.repair()
     result = Retriever(store, indexer).search(
         args.query,

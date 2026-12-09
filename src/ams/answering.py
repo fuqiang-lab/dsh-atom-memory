@@ -103,9 +103,14 @@ def answer(
         # answered with fewer, worse facts, so "I forgot to index" looked exactly like "the
         # memory does not have much to say". ``repair()`` is idempotent, so indexing on the
         # answer path costs one indexed-facts query on a warm store.
+        from ams.embedding import load_embedder
         from ams.index import Indexer
 
-        indexer = Indexer(store)
+        # ``load_embedder`` returns ``None`` when the vendored snapshot is absent, which
+        # is the supported degraded mode: the vector path stops voting and the other
+        # three still answer. Wiring it here rather than at each entry point is what
+        # keeps the CLI, the MCP server and the plugin on the same configuration.
+        indexer = Indexer(store, embedder=load_embedder())
         indexer.repair()
         retriever = Retriever(store, indexer, budget=budget)
     result = retriever.search(
