@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-const require = createRequire('D:/Coding/dsh-atom-memory/tools/nm/package.json');
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+// Resolve from this file rather than a hard-coded checkout path: the probe has to run
+// from a clone at any location. `nm/` holds the react versions the render depends on,
+// kept beside the probe so the check does not touch a global install.
+const here = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(join(here, 'nm', 'package.json'));
 const React = require('react');
 const jsxRuntime = require('react/jsx-runtime');
 const ReactDOMServer = require('react-dom/server');
@@ -27,7 +33,7 @@ globalThis.fetch=async(url)=>{const u=String(url);
  const m=/method=([a-z]+)/i.exec(u);
  return{ok:true,status:200,text:async()=>JSON.stringify(ROUTES[m?.[1]]??{})};};
 
-const src=fs.readFileSync('D:/Coding/dsh-atom-memory/plugin/client.js','utf8');
+const src=fs.readFileSync(join(here, '..', 'plugin', 'client.js'),'utf8');
 let captured;
 globalThis.window={__ModuleLoader__:{load(e){captured=e;}}};
 new Function(src)();
