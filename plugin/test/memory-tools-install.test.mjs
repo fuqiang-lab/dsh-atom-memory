@@ -232,7 +232,8 @@ test('the prompt section names the four tools only while they are callable', asy
   const section = harness.sections[0];
   const text = section.text({});
   for (const name of PLUGIN_TOOL_NAMES) assert.match(text, new RegExp(name));
-  assert.match(text, /disagree/);
+  // The section carries the same contradiction rule as the standalone renderer, worded short.
+  assert.match(text, /conflict/);
 
   // With the tools gone (a step whose tool set excludes them) the section contributes nothing.
   for (const name of PLUGIN_TOOL_NAMES) harness.global.delete(name);

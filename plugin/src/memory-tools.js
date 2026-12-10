@@ -567,43 +567,51 @@ export function renderMemoryGuidance(visible) {
   // Nothing callable means no guidance at all: an empty frame on every step trains the model to
   // skip the frame, and a paragraph about a memory it cannot reach is worse than silence.
   if (!visible.length) return '';
+  // Headings are `##` because the client folds this section by its Markdown headings, and a
+  // short line per tool beats a paragraph the model skims past.
   const lines = [
-    'You have a long-term memory that persists across sessions. It is how you know the user\'s '
-    + 'work, preferences and past decisions without them repeating any of it.',
+    'You have a long-term memory that persists across sessions: it is how you know the user\'s work, '
+    + 'preferences and past decisions without them repeating any of it.',
   ];
 
   const readLines = [];
   if (has(PLUGIN_TOOLS.read)) {
     readLines.push(
-      `- \`${PLUGIN_TOOLS.read}\`: what do you actually know about something. Call it before asking the user to `
-      + 'restate context they have already given you, and before claiming not to know something that may be remembered.',
+      `- \`${PLUGIN_TOOLS.read}\` — what you actually know about a topic. Use it instead of asking the user `
+      + 'to restate context they already gave you, and before claiming you don\'t know something that may be stored.',
     );
   }
   if (has(PLUGIN_TOOLS.search)) {
     readLines.push(
-      `- \`${PLUGIN_TOOLS.search}\`: whether something is remembered at all, when you want ids rather than content.`,
+      `- \`${PLUGIN_TOOLS.search}\` — whether something is stored at all; returns ids, not content.`,
     );
   }
   if (has(PLUGIN_TOOLS.lookup)) {
     readLines.push(
-      `- \`${PLUGIN_TOOLS.lookup}\`: the full record behind one remembered fact, so you can say why you believe it.`,
+      `- \`${PLUGIN_TOOLS.lookup}\` — the full record behind one fact, for citing why you believe it.`,
     );
   }
-  if (readLines.length) lines.push('To read:\n' + readLines.join('\n'));
+  if (readLines.length) lines.push('## Read\n\n' + readLines.join('\n'));
 
   if (has(PLUGIN_TOOLS.add)) {
     lines.push(
-      `To write: \`${PLUGIN_TOOLS.add}\` when the user asks you to remember something, states a durable `
-      + 'preference, or corrects something you had wrong. Pass the instruction as the user expressed it and let '
-      + 'memory work out the facts — do not break it into fact objects yourself. Do not record passing details or '
-      + 'things the user has not agreed to keep.',
+      '## Write\n\n'
+      + `- \`${PLUGIN_TOOLS.add}\` — when the user asks you to remember something, states a lasting `
+      + 'preference, or corrects you. Pass their instruction verbatim and let memory derive the facts; do not '
+      + 'decompose it into fact objects yourself.\n'
+      + '- Never store transient details, or anything the user has not agreed to keep.',
     );
   }
 
   lines.push(
-    'Memory can hold two answers that disagree. When it does, give the user both and say they '
-    + 'disagree. Never pick one silently and never present a guess as something you remember: a '
-    + 'statement without a citation from one of these tools is your inference, not a memory.',
+    '## Integrity\n\n'
+    + '- Memory may contain conflicting entries. Surface both and state that they conflict; never silently '
+    + 'pick one.\n'
+    // Without a reading tool there is no citation to point at, so the rule would name a capability
+    // this step does not have.
+    + (visible.some((name) => name !== PLUGIN_TOOLS.add)
+      ? '- Only tool-cited statements are memories. Anything else is your inference — say so.'
+      : '- Anything you did not get from memory this session is your inference — say so.'),
   );
 
   return lines.join('\n\n');

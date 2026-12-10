@@ -75,8 +75,26 @@ test('guidance never teaches AMS internals', () => {
 test('guidance always states the contradiction rule', () => {
   // Every combination gets it: it is the one instruction that must survive a partial surface.
   for (const visible of [[PLUGIN_TOOLS.read], [PLUGIN_TOOLS.add], PLUGIN_TOOL_NAMES]) {
-    assert.match(renderMemoryGuidance(visible), /disagree/);
+    assert.match(renderMemoryGuidance(visible), /conflict/);
   }
+});
+
+test('guidance is split into the three headings the client folds on', () => {
+  // The section is long enough to be published as a folded block; without the headings it is one
+  // wall of text and the model reads the first line only.
+  const text = renderMemoryGuidance(PLUGIN_TOOL_NAMES);
+  for (const heading of ['## Read', '## Write', '## Integrity']) {
+    assert.equal(text.includes(heading), true, `guidance is missing "${heading}"`);
+  }
+});
+
+test('the citation rule is dropped when no tool can cite anything', () => {
+  // With only `memory_add` there is nothing to cite from, so the rule would promise a capability
+  // the step does not have. The inference warning stays, in the form that step can act on.
+  const writeOnly = renderMemoryGuidance([PLUGIN_TOOLS.add]);
+  assert.equal(writeOnly.includes('tool-cited'), false);
+  assert.match(writeOnly, /inference/);
+  assert.match(renderMemoryGuidance(PLUGIN_TOOL_NAMES), /tool-cited/);
 });
 
 /**
