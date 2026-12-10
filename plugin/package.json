@@ -1,6 +1,6 @@
 {
   "name": "dsh-atom-memory",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "DeepSeek Harness bundle: the DSH half of the AMS memory system. Injects a memory brief at session start, writes a checkpoint note before compaction, and stores what the user explicitly says to remember — all through AMS over MCP.",
   "license": "MIT",
   "repository": {
