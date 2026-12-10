@@ -12,6 +12,7 @@
  * request and blank the section.
  */
 
+import { API_KEY_ENV_NAME } from './config.js';
 import { readGraph, listFacts, readFact, readOverview } from './store.js';
 import { describeProfile, PROFILE_MAX_CHARS, PROFILE_TEMPLATE, readProfile, writeProfile } from './profile.js';
 
@@ -28,6 +29,13 @@ const SIDE_LLM_KEYS = {
 
 /** Fields of the bundle row's `brief` section this page owns. */
 const BRIEF_FIELDS = ['enabled', 'limit', 'tokens'];
+
+/**
+ * Longest value still treated as a credential. A key is opaque, so there is no shape to check;
+ * the ceiling only catches a paragraph pasted into the field by mistake. The page uses the same
+ * number (`client.js` `API_KEY_MAX`).
+ */
+const API_KEY_MAX = 512;
 
 function errorText(error) {
   return error instanceof Error ? error.message : String(error ?? 'unknown error');
@@ -50,7 +58,7 @@ function amsSection(config) {
     // The key is a credential *name* or a literal; it is echoed only as a boolean plus the
     // name, because the page has no business shipping a secret back into the browser.
     apiKey: ams.llmApiKey ?? '',
-    apiKeyKind: !ams.llmApiKey ? 'none' : /^[A-Z][A-Z0-9_]{2,63}$/.test(ams.llmApiKey) ? 'env' : 'literal',
+    apiKeyKind: !ams.llmApiKey ? 'none' : API_KEY_ENV_NAME.test(ams.llmApiKey) ? 'env' : 'literal',
     sessionEndpoint: ams.sessionLlmEndpoint ?? '',
   };
 }
@@ -155,9 +163,14 @@ export function createHostApi({ ctx, config, logger, profilePath, status }) {
     if (endpoint && !/^https?:\/\/\S+$/i.test(endpoint)) {
       return { problem: 'the side LLM endpoint must be an http(s) URL' };
     }
+    // The same rule the page applies (`client.js` `acceptableApiKey`): a credential is either the
+    // name of the environment variable holding it or the key itself, so the only malformed shapes
+    // are embedded whitespace/control characters and a value far too long to be a key. No minimum
+    // length: keys for local OpenAI-compatible gateways are routinely shorter than eight
+    // characters, and rejecting them made this page unable to save a working configuration.
     const apiKey = typeof ams.apiKey === 'string' ? ams.apiKey.trim() : '';
-    if (apiKey && !/^[A-Z][A-Z0-9_]{2,63}$/.test(apiKey) && apiKey.length < 8) {
-      return { problem: 'the API key looks too short; enter the key itself or the name of the environment variable holding it' };
+    if (apiKey && !API_KEY_ENV_NAME.test(apiKey) && (apiKey.length > API_KEY_MAX || /[\s\u0000-\u001f\u007f]/.test(apiKey))) {
+      return { problem: 'the API key cannot contain spaces or control characters; enter the key itself or the name of the environment variable holding it' };
     }
 
     await ctx.configEditor.edit(entry, (current) => {

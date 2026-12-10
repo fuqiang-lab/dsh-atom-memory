@@ -32,6 +32,15 @@ export const SESSION_LLM_ENDPOINT_ENV = 'DSH_AMS_SESSION_LLM_ENDPOINT';
 export const HOME_ENV = 'DSH_HOME';
 
 /**
+ * How a credential is told apart from the name of the variable holding it.
+ *
+ * Exported because the settings page has to apply the same split on the way in
+ * (`src/settings-api.js`), and two copies of the pattern are two chances to disagree about what
+ * the user just saved.
+ */
+export const API_KEY_ENV_NAME = /^[A-Z][A-Z0-9_]{2,63}$/;
+
+/**
  * Where a memory lives when nobody says otherwise, relative to the *user* home rather than to
  * `home`.
  *
@@ -166,10 +175,11 @@ export function resolveConfig(raw, { home = '', userHome = '' } = {}) {
 function apiKey(value, fallback) {
   const raw = str(value);
   if (!raw) return str(fallback);
-  // An env-var *name* is an identifier; a key is opaque and almost always longer. A name that
+  // An env-var *name* is an identifier and a key is opaque, so the upper-case shape decides
+  // between them and the length decides nothing: short keys are ordinary. A name that
   // resolves to nothing is left as the name, which fails loudly at the side LLM instead of
   // silently sending the variable name as a key — AMS rejects that with a 401.
-  if (/^[A-Z][A-Z0-9_]{2,63}$/.test(raw)) return str(process.env[raw], raw);
+  if (API_KEY_ENV_NAME.test(raw)) return str(process.env[raw], raw);
   return raw;
 }
 

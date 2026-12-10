@@ -133,7 +133,7 @@ window.__ModuleLoader__.load({
         briefLimit: '摘要条数',
         briefTokens: '摘要 token 上限',
         invalidEndpoint: '接口地址必须以 http:// 或 https:// 开头。',
-        invalidApiKey: '请填写环境变量名（如 DGX_CLUSTER_API_KEY）或至少 8 个字符的密钥。',
+        invalidApiKey: '密钥不能包含空格、换行或其他控制字符；也可以填写保存它的环境变量名（如 DGX_CLUSTER_API_KEY）。',
         readOnly: '当前配置无法写入，请在配置文件中修改。',
       },
       profile: {
@@ -256,7 +256,8 @@ window.__ModuleLoader__.load({
         briefTokens: 'Brief token budget',
         readOnly: 'This configuration cannot be written from here; edit the profile file instead.',
         invalidEndpoint: 'The endpoint must start with http:// or https://.',
-        invalidApiKey: 'Use an environment variable name (such as DGX_CLUSTER_API_KEY) or a key of at least 8 characters.',
+        invalidApiKey:
+          'The key cannot contain spaces, line breaks or other control characters. You can also enter the name of the environment variable that holds it (such as DGX_CLUSTER_API_KEY).',
       },
       profile: {
         intro:
@@ -347,6 +348,50 @@ window.__ModuleLoader__.load({
       return endpointPromise
     }
 
+    /**
+     * Drop the discovered path so the next call asks the discovery endpoint again.
+     *
+     * The Host mints the route token per activation (`index.js`), and a settings save restarts
+     * the plugin: `configEditor.edit` resolves only after Loader reconciliation. So the path this
+     * page learned when it mounted is dead from the first save onwards. Caching it for the life
+     * of the page made the read that follows a save 404 against a route nobody owns any more, and
+     * the page then reported "无法连接到记忆插件，请确认插件仍在运行。" about a plugin that was
+     * running fine and had already stored the change.
+     */
+    function forgetEndpoint() {
+      endpointPromise = undefined
+    }
+
+    /**
+     * Backoff between attempts while the channel re-registers, in ms. The first attempt is
+     * immediate; the rest cover the window in which the old route is gone and the new one is not
+     * registered yet. ~2.2s in total: longer than any restart this page has to sit through, short
+     * enough that a plugin which really is down still fails visibly.
+     */
+    const RESTART_BACKOFF_MS = [0, 80, 160, 320, 640, 1000]
+
+    /**
+     * True for the shapes a channel produces while its owner is restarting: the old path answers
+     * with an empty 404/403 (the route went away with the fiber that registered it), discovery has
+     * not come back yet, or the connection is refused outright. A `{problem}` reply is not one of
+     * these — that is an answer, and it has to reach the caller unchanged.
+     */
+    function isRestartingChannel(error) {
+      const message = String(error?.message ?? '')
+      return (
+        message === 'HTTP 404' ||
+        message === 'HTTP 403' ||
+        message === 'the memory plugin did not return a route' ||
+        error instanceof TypeError
+      )
+    }
+
+    function sleep(ms) {
+      return new Promise((resolve) => {
+        setTimeout(resolve, ms)
+      })
+    }
+
     function callRaw(path, init) {
       return fetch(path, { ...init, cache: 'no-store', credentials: 'same-origin' }).then(async (response) => {
         const text = await response.text()
@@ -364,7 +409,7 @@ window.__ModuleLoader__.load({
       })
     }
 
-    async function call(method, args) {
+    async function callOnce(method, args) {
       const path = await endpoint()
       const url = `${path}?method=${encodeURIComponent(method)}`
       const payload = await callRaw(url, {
@@ -377,9 +422,55 @@ window.__ModuleLoader__.load({
       return payload
     }
 
+    /**
+     * One Host method, retried across a plugin restart.
+     *
+     * Every save restarts this plugin (see `forgetEndpoint`), so the read that follows one can
+     * land while the old route is gone and the new one is not registered yet. Retrying is safe
+     * because these methods are absolute setters — replaying `saveSettings` writes the same
+     * values — and a `{problem}` answer is never retried: the Host answered, and the page owes
+     * the user that answer rather than a delay.
+     */
+    async function call(method, args) {
+      let failure
+      for (const delay of RESTART_BACKOFF_MS) {
+        if (delay > 0) await sleep(delay)
+        try {
+          return await callOnce(method, args)
+        } catch (error) {
+          // Anything that is not a restarting channel is the answer; hand it up immediately.
+          if (!isRestartingChannel(error)) throw error
+          failure = error
+          // The path went stale, not the plugin: ask discovery for the current one before retrying.
+          forgetEndpoint()
+        }
+      }
+      throw failure
+    }
+
     // ---------------------------------------------------------------------
     // Small helpers.
     // ---------------------------------------------------------------------
+    /**
+     * How the Host reads a side-LLM credential, and therefore what the page may reject.
+     *
+     * `src/config.js` resolves an `^[A-Z][A-Z0-9_]{2,63}$` value as the name of the environment
+     * variable holding the key and every other non-empty value as the key itself, so both shapes
+     * are legal and only two things are actually malformed: whitespace or control characters
+     * (what a copy-paste from a terminal or a docs page drags along) and a value far too long to
+     * be a key. A minimum length is deliberately not checked — keys for the local, OpenAI-
+     * compatible gateways AMS is pointed at are routinely shorter than eight characters, and
+     * refusing them showed a red error the user could not act on: the value was already what the
+     * Host accepts. `src/settings-api.js` applies the same rule on the Host side.
+     */
+    const API_KEY_ENV_NAME = /^[A-Z][A-Z0-9_]{2,63}$/
+    const API_KEY_MAX = 512
+
+    function acceptableApiKey(value) {
+      if (API_KEY_ENV_NAME.test(value)) return true
+      return value.length <= API_KEY_MAX && !/[\s\u0000-\u001f\u007f]/.test(value)
+    }
+
     function formatTime(value) {
       if (typeof value !== 'string' || value === '') return ''
       const stamp = new Date(value.includes('T') ? value : value.replace(' ', 'T') + 'Z')
@@ -816,7 +907,7 @@ window.__ModuleLoader__.load({
           return
         }
         const apiKey = form.apiKey.trim()
-        if (apiKey !== '' && !/^[A-Z][A-Z0-9_]{2,63}$/.test(apiKey) && apiKey.length < 8) {
+        if (apiKey !== '' && !acceptableApiKey(apiKey)) {
           setProblem(t.llm.invalidApiKey)
           return
         }
@@ -835,6 +926,9 @@ window.__ModuleLoader__.load({
           })
           setNotice(t.llm.saved)
           setForm({ ...form, apiKey: '' })
+          // The save restarted the plugin, so the path learned at mount is dead now. Re-discover
+          // on the reload below instead of spending a 404 — and a visible failure state — on it.
+          forgetEndpoint()
           reload()
           onSaved()
         } catch (error) {
@@ -901,7 +995,12 @@ window.__ModuleLoader__.load({
               jsx('input', {
                 className: 'ams-control',
                 type: 'password',
-                autoComplete: 'off',
+                // `off` is not honoured for password inputs: the browser fills a saved credential
+                // into this field, the page then shows masked characters the user never typed and
+                // fails them against its own rule. `new-password` is the value that says "this is
+                // not a login form" and stops the fill at the source.
+                autoComplete: 'new-password',
+                name: 'ams-side-llm-api-key',
                 value: form.apiKey,
                 placeholder:
                   keyKind === 'env' ? t.llm.apiKeyEnv : keyKind === 'literal' ? t.llm.apiKeySaved : t.llm.apiKeyNone,
