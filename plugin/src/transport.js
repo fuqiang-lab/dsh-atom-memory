@@ -13,7 +13,7 @@
  *
  * "The plugin only" is load-bearing, not a description. These servers are a harness-side
  * interface: they exist so hooks written in JavaScript can reach a memory written in Python.
- * Their vocabulary -- projects, fences, tombstones, edges, coverage -- is an operator's, and
+ * Their vocabulary — projects, fences, tombstones, edges, coverage — is an operator's, and
  * putting it in front of a model asks the model to reason about the storage instead of the user.
  * The model therefore never sees them: `installMemoryTools` masks every `mcp__ams__*` and
  * `mcp__ams_writer__*` name with `ctx.tools.restrict()` on the agent's own scope, and offers four
@@ -102,32 +102,59 @@ export function serverEntries(config) {
 }
 
 /**
- * The JSON value of a DSH tool result.
+ * Whether a value is one MCP `tools/call` result, as DSH's MCP client hands it on.
  *
- * DSH's canonical value for an MCP tool *is* the MCP result — `{ content, structuredContent }` —
- * and it surfaces in three places depending on the layer that reads it: as `value` (canonical),
- * as `structuredContent` (already unwrapped), or as loose `content` blocks. A reader that took
- * `value` at face value would hand AMS's `content` array to a hook expecting `facts`, so the
- * wrapper is unwrapped once before the payload is returned.
+ * The client's executor builds it as `{ content, structuredContent? }`: `content` is always the
+ * server's block array and every block names its `type`. Checking that shape, rather than the
+ * presence of the key, is what keeps an AMS payload that happens to have a `content` field from
+ * being mistaken for the wrapper.
  */
-export function unwrapToolValue(call) {
-  if (!call) return null;
-  if (call.value !== undefined) {
-    const value = call.value;
-    // The canonical value may *be* the MCP result; recurse so both shapes end up as the payload.
-    if (value && typeof value === 'object' && !Array.isArray(value)
-      && ('structuredContent' in value || 'content' in value) && !('facts' in value)) {
-      return unwrapToolValue(value);
-    }
-    return value;
-  }
-  if (call.structuredContent !== undefined) return call.structuredContent;
-  const blocks = call.content;
-  if (!Array.isArray(blocks)) return null;
-  const text = blocks
+function isMcpResult(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (!Array.isArray(value.content)) return false;
+  return value.content.every((block) => block && typeof block === 'object' && typeof block.type === 'string');
+}
+
+/** The text of a content-block array, concatenated in order; every other block contributes nothing. */
+function textOfBlocks(blocks) {
+  if (!Array.isArray(blocks)) return '';
+  return blocks
     .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('');
+}
+
+/**
+ * The JSON payload of one MCP result.
+ *
+ * AMS sends both `structuredContent` and a `content` text block that is `json.dumps` of that same
+ * payload, so either field answers; the text is parsed for any server that sends only content.
+ */
+function mcpPayload(result) {
+  if (result.structuredContent !== undefined) return result.structuredContent;
+  const text = textOfBlocks(result.content);
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * The JSON value of a DSH tool result.
+ *
+ * A successful MCP call carries its payload in one of two places, depending on who is holding it:
+ * a `ToolExecutionSuccess.value` *is* the MCP result `{ content, structuredContent }`, while a raw
+ * `tools/call` answer is that same result unwrapped already. Both become the payload AMS computed,
+ * because a reader that took the MCP result at face value would hand AMS's `content` array to a
+ * hook expecting `stored`.
+ */
+export function unwrapToolValue(call) {
+  if (!call || typeof call !== 'object') return null;
+  if (call.value !== undefined) return isMcpResult(call.value) ? mcpPayload(call.value) : call.value;
+  if (call.structuredContent !== undefined) return call.structuredContent;
+  const text = textOfBlocks(call.content);
   if (!text) return null;
   try {
     return JSON.parse(text);
@@ -148,7 +175,7 @@ export function unwrapToolValue(call) {
  * `ToolExecutionInput.signal` is DSH's *required* caller-owned cancellation: the batch scheduler
  * reads `signal.aborted` before it dispatches anything. A call that omits it therefore throws a
  * `TypeError` inside `tools.execute()`, and the harness reports that to its caller through
- * {@link ToolBatchExecutionError} as the opaque message "Tool batch execution failed" -- not as
+ * {@link ToolBatchExecutionError} as the opaque message "Tool batch execution failed" — not as
  * "memory is broken". Every hook catches that, records it, and carries on; the session starts
  * without a brief, 记住 stores nothing, and the four model tools answer with that message. The
  * database stays empty while the plugin looks perfectly healthy, which is the one failure mode a
@@ -159,6 +186,15 @@ export function unwrapToolValue(call) {
  * may undercut it; a hook has no caller and gets `AbortSignal.timeout` for the budget below. An
  * explicit per-call `timeoutMs` composes with a caller signal, so a hook that wants both gets
  * both, and neither a hung AMS nor a cancelled turn can leave a call running.
+ *
+ * ## The answer is `results`, and it is keyed by `callId`
+ *
+ * The batch settles as DSH's `ToolBatchResult` — `{ results: [{ callId, result }],
+ * additionalContexts, concluded }` — and the outcome itself is nested under `result`. There is no
+ * `calls` array and no tool name on an entry, so a reader that looks for either finds nothing,
+ * reports "the tool dispatcher returned no result" for a call that actually succeeded, and leaves
+ * the memory empty while every log line blames the transport. {@link findCallEntry} reads the
+ * real shape and correlates on the `id` this bridge put on the call block.
  *
  * @param {object} ctx the plugin context, whose `tools.execute` carries the batch
  * @param {object} [options]
@@ -197,7 +233,7 @@ export function createBridge(ctx, { log = () => {}, defaultTimeoutMs = 120_000 }
       }
       throw error;
     }
-    const entry = findCallEntry(result, name);
+    const entry = findCallEntry(result, block.id);
     if (!entry) {
       // A batch aborted on our deadline commits no result for its skipped calls; that is a
       // timeout, not a dispatcher bug, and saying so is what keeps the next reader from
@@ -207,12 +243,9 @@ export function createBridge(ctx, { log = () => {}, defaultTimeoutMs = 120_000 }
       }
       throw new Error(`${name}: the tool dispatcher returned no result`);
     }
-    if (entry.isError) {
-      const payload = unwrapToolValue(entry);
-      const detail = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      throw new Error(`${name}: ${detail ?? 'the tool reported an error'}`);
-    }
-    const payload = unwrapToolValue(entry);
+    const outcome = entry.result ?? entry;
+    if (outcome.isError === true) throw new Error(`${name}: ${failureDetail(outcome)}`);
+    const payload = unwrapToolValue(outcome);
     if (payload === null) throw new Error(`${name}: the tool returned no payload`);
     return payload;
   };
@@ -221,20 +254,37 @@ export function createBridge(ctx, { log = () => {}, defaultTimeoutMs = 120_000 }
 }
 
 /**
- * Find the result for one call inside a dispatch result.
+ * The model-facing reason a call failed.
  *
- * `ctx.tools.execute` answers with `{ calls: [...] }` in call order; a single call is also
- * accepted as a bare entry so a future shape change does not silently turn every hook into a
- * "no result" failure.
+ * DSH records a failure as `{ isError: true, error: { message, info }, content }`, where `content`
+ * is the diagnostic the model would have been shown. The MCP client throws the server's own text,
+ * so that content names the cause ("the side LLM refused the request"); `error.message` is only
+ * the fallback for a failure that never reached the server body.
  */
-function findCallEntry(result, name) {
-  const calls = Array.isArray(result?.calls) ? result.calls : Array.isArray(result) ? result : null;
-  if (!calls) return result && typeof result === 'object' && 'content' in result ? result : null;
-  return (
-    calls.find((entry) => entry && (entry.name === name || entry.toolName === name))
-    ?? calls[0]
-    ?? null
-  );
+function failureDetail(outcome) {
+  const text = textOfBlocks(outcome.content).replace(/^Error:\s*/, '');
+  if (text) return text;
+  const message = typeof outcome.error?.message === 'string' ? outcome.error.message : '';
+  return message || 'the tool reported an error';
+}
+
+/**
+ * Find the settled outcome for one call inside a dispatch result.
+ *
+ * `ctx.tools.execute` answers with DSH's `ToolBatchResult`, `{ results: [{ callId, result }] }`,
+ * model-ordered and one entry per call. Entries are correlated by `callId` — the batch never
+ * repeats the tool name, which is why an earlier version that matched on `name` failed every
+ * call — and a single-entry batch is also accepted bare so a shape change degrades into a
+ * working call instead of into "the tool dispatcher returned no result".
+ */
+function findCallEntry(result, callId) {
+  const entries = Array.isArray(result?.results) ? result.results : null;
+  if (entries === null) {
+    if (!result || typeof result !== 'object') return null;
+    const bare = ['result', 'isError', 'value', 'content'].some((key) => key in result);
+    return bare ? result : null;
+  }
+  return entries.find((entry) => entry && entry.callId === callId) ?? (entries.length === 1 ? entries[0] : null);
 }
 
 /** What the manager says about one server right now: `connected`, `failed`, `connecting`… */

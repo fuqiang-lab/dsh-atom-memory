@@ -167,7 +167,7 @@ checking.
 
 Every write path can fail while the plugin still looks healthy — hooks record the failure and
 carry on, the model tools answer with the same one-line message, and the database stays empty.
-The cause this package has shipped once is worth knowing because the message names nothing:
+Two causes have shipped, and both messages blame the transport for a call that never happened:
 
 > `Tool batch execution failed`
 
@@ -177,8 +177,19 @@ almost always the bridge, not AMS: `ToolExecutionInput.signal` is **required**, 
 scheduler reads `signal.aborted` before dispatching, and an omitted signal is a `TypeError` — not
 a "memory is not configured" error. `src/transport.js` therefore always supplies one: the step's
 own signal for model tools, `AbortSignal.timeout(budget)` for hooks, combined with `AbortSignal.any`
-so neither a hung sidecar nor a cancelled turn leaves a call running. `test/bridge.test.mjs` pins
-that contract.
+so neither a hung sidecar nor a cancelled turn leaves a call running.
+
+> `mcp__ams_writer__hook_remember: the tool dispatcher returned no result`
+
+That one is the *answer*, read as the wrong shape. A batch settles as DSH's `ToolBatchResult`,
+`{ results: [{ callId, result }], additionalContexts, concluded }`: entries are keyed by `callId`,
+never by tool name, and the outcome is nested under `result`. A reader that looks for a `calls`
+array finds nothing on every call — including the ones that succeeded — and reports the line
+above. `findCallEntry` in `src/transport.js` reads the real shape and correlates on the id the
+bridge itself put on the call block.
+
+`test/bridge.test.mjs` pins both contracts, and its fakes are copies of `ToolBatchInput` and
+`ToolBatchResult` from `@deepseek-ai/dsh-tools` rather than guesses.
 
 If the database is still empty after that, check the two things this plugin disables on purpose:
 
@@ -192,9 +203,9 @@ checkpoints turned off, and says so at load.
 ## What is verified, and what is not
 
 Verified: the hooks against a fake harness; the bridge against DSH's dispatch contract (a signal,
-a model-shaped call block, a deadline, cancellation, error payloads); both MCP servers over stdio
-with AMS's real behaviour; the capability split; the isolation refusal; the bundle's module shape
-and patch.
+a model-shaped call block, a `results`/`callId` answer, a deadline, cancellation, error payloads,
+the MCP wrapper unwrapped once); both MCP servers over stdio with AMS's real behaviour; the
+capability split; the isolation refusal; the bundle's module shape and patch.
 
 Not verified, because it needs a running Host: that `agent/turn-stopping` delivers an `agent` in
 its payload (the hook falls back to `ctx.agents.currentInitiator?.()` when it does not), and that

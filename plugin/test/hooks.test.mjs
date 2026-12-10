@@ -11,8 +11,9 @@
  *
  * The fake is deliberately literal about DSH's contracts: `ctx.on` per event, a waterfall
  * `pre-step` whose `next()` returns the entering messages, a serial `turn-stopping`, the
- * `(session, event)` shape of `session/event`, and `ctx.tools.execute` answering
- * `{ calls: [{ content, structuredContent }] }`.
+ * `(session, event)` shape of `session/event`, and `ctx.tools.execute` answering the
+ * `ToolBatchResult` it really answers — `{ results: [{ callId, result }] }`, where `result` is a
+ * `ToolExecutionSuccess` carrying the MCP result `{ content, structuredContent }` under `value`.
  */
 
 import assert from 'node:assert/strict';
@@ -103,15 +104,20 @@ function fakeCtx({ connected = [READ_SERVER, WRITE_SERVER], reply = () => ({}) }
         });
         const payload = reply(entry?.name, entry?.arguments);
         if (payload instanceof Error) throw payload;
+        const text = JSON.stringify(payload);
         return {
-          calls: [
+          results: [
             {
-              name: entry?.name,
-              value: { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload },
-              content: [{ type: 'text', text: JSON.stringify(payload) }],
-              structuredContent: payload,
+              callId: entry?.id,
+              result: {
+                isError: false,
+                value: { content: [{ type: 'text', text }], structuredContent: payload },
+                content: [{ type: 'text', text }],
+              },
             },
           ],
+          additionalContexts: [],
+          concluded: false,
         };
       },
     },

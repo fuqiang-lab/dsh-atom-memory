@@ -1,23 +1,58 @@
 /**
  * The bridge, against the batch contract DSH actually enforces.
  *
- * This file exists because of a failure that no other test in this suite could see: the bridge
- * used to call `ctx.tools.execute({ calls })` without a signal. DSH's scheduler reads
- * `signal.aborted` before it dispatches anything, so every call threw a `TypeError` that the
- * harness reports as "Tool batch execution failed". Hooks caught it and recorded a line nobody
- * read; the model tools answered with that message. The plugin ran, the prompts were installed,
- * and the database stayed empty for days.
+ * This file exists because of two failures that no other test in this suite could see, both of
+ * which left the plugin looking healthy while the database stayed empty:
  *
- * The fakes below are literal about that contract on purpose: the executor throws unless it is
- * given a signal, exactly as the installed one does.
+ * 1. The bridge called `ctx.tools.execute({ calls })` without a signal. DSH's scheduler reads
+ *    `signal.aborted` before it dispatches anything, so every call threw a `TypeError` the
+ *    harness reported as "Tool batch execution failed".
+ * 2. The bridge then read the answer as `{ calls: [{ name, ... }] }`. DSH settles a batch as
+ *    `{ results: [{ callId, result }], additionalContexts, concluded }`: there is no `calls`
+ *    array and no tool name on an entry, so every successful call was reported as "the tool
+ *    dispatcher returned no result".
+ *
+ * The fakes below are copied from `ToolBatchInput`/`ToolBatchResult` in
+ * `@deepseek-ai/dsh-tools`, not invented: a signal-less batch throws, and an answer is a batch
+ * of `{ callId, result }` entries whose outcome is a `ToolExecutionSuccess`
+ * (`{ isError: false, value, content }`) or a `ToolExecutionFailure`
+ * (`{ isError: true, error, content }`).
  */
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { READ_SERVER, createBridge, toolName } from '../src/transport.js';
+import { READ_SERVER, WRITE_SERVER, createBridge, toolName } from '../src/transport.js';
 
-/** A dispatcher that enforces the signal contract and answers with one payload. */
+/** The MCP result shape, exactly as DSH's MCP client builds it for `value`. */
+function mcpResult(payload) {
+  return {
+    content: [{ type: 'text', text: typeof payload === 'string' ? payload : JSON.stringify(payload) }],
+    ...typeof payload === 'string' ? {} : { structuredContent: payload },
+  };
+}
+
+/** One settled success, correlated to the call block the bridge produced. */
+function success(block, payload) {
+  return {
+    callId: block.id,
+    result: { isError: false, value: mcpResult(payload), content: [{ type: 'text', text: 'rendered' }] },
+  };
+}
+
+/** One settled failure, correlated to the call block the bridge produced. */
+function failure(block, text) {
+  return {
+    callId: block.id,
+    result: {
+      isError: true,
+      error: { message: text, info: { name: 'Error', code: 'TOOL_ERROR' } },
+      content: [{ type: 'text', text: `Error: ${text}` }],
+    },
+  };
+}
+
+/** A dispatcher that enforces the signal contract and settles one success. */
 function dispatcher(payload = { ok: true }) {
   const calls = [];
   const ctx = {
@@ -25,20 +60,9 @@ function dispatcher(payload = { ok: true }) {
       async execute(input) {
         calls.push(input);
         // The first line of DSH's scheduler, in spirit: no signal, no dispatch.
-        let aborted = input.signal.aborted;
-        assert.equal(aborted, false);
-        const entry = input.calls[0];
-        return {
-          calls: [
-            {
-              name: entry.name,
-              value: {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                structuredContent: payload,
-              },
-            },
-          ],
-        };
+        assert.equal(input.signal.aborted, false);
+        const block = input.calls[0];
+        return { results: [success(block, payload)], additionalContexts: [], concluded: false };
       },
     },
   };
@@ -124,20 +148,53 @@ test('an explicit budget composes with the caller signal instead of replacing it
   assert.equal(controller.signal.aborted, false);
 });
 
+test('the payload AMS computed is what the caller gets, not the MCP wrapper', async () => {
+  // The regression: `value` is `{ content, structuredContent }`, and handing that wrapper to a
+  // hook that reads `stored` is the same as handing it nothing.
+  const payload = {
+    stored: [{ fact_id: 'f1', statement: '回答一律使用中文', status: 'inserted', contradiction_with: [] }],
+    conflicted: false,
+  };
+  const { ctx } = dispatcher(payload);
+  const bridge = createBridge(ctx);
+
+  assert.deepEqual(await bridge.call(WRITE_SERVER, 'hook_remember', { session_id: 's1', instruction: '记住' }), payload);
+});
+
+test('a server that sends only content text is still unwrapped', async () => {
+  const payload = { facts: [{ fact_id: 'f1' }] };
+  const ctx = {
+    tools: {
+      async execute(input) {
+        const block = input.calls[0];
+        return {
+          results: [
+            {
+              callId: block.id,
+              result: {
+                isError: false,
+                value: { content: [{ type: 'text', text: JSON.stringify(payload) }] },
+                content: [{ type: 'text', text: 'rendered' }],
+              },
+            },
+          ],
+          additionalContexts: [],
+          concluded: false,
+        };
+      },
+    },
+  };
+  const bridge = createBridge(ctx);
+
+  assert.deepEqual(await bridge.call(READ_SERVER, 'memory_recall', { query: 'deploy' }), payload);
+});
+
 test('an AMS error payload is reported with the tool it came from', async () => {
   const ctx = {
     tools: {
       async execute(input) {
         input.signal.aborted;
-        return {
-          calls: [
-            {
-              name: input.calls[0].name,
-              isError: true,
-              value: { content: [{ type: 'text', text: 'the side LLM refused the request' }] },
-            },
-          ],
-        };
+        return { results: [failure(input.calls[0], 'the side LLM refused the request')], additionalContexts: [], concluded: false };
       },
     },
   };
@@ -153,8 +210,31 @@ test('an AMS error payload is reported with the tool it came from', async () => 
   );
 });
 
-test('a dispatcher that returns nothing is an error, not an empty answer', async () => {
-  const ctx = { tools: { async execute() { return { calls: [] }; } } };
+test('a batch that answers for other calls is not matched to ours', async () => {
+  // Correlation is by `callId`. With more than one entry nothing may be guessed, or a hook would
+  // read another call's facts and write them under the wrong project.
+  const ctx = {
+    tools: {
+      async execute() {
+        return {
+          results: [
+            { callId: 'a', result: { isError: false, value: { ok: 1 }, content: [] } },
+            { callId: 'b', result: { isError: false, value: { ok: 2 }, content: [] } },
+          ],
+          additionalContexts: [],
+          concluded: false,
+        };
+      },
+    },
+  };
+  await assert.rejects(
+    () => createBridge(ctx).call(READ_SERVER, 'memory_recall', { query: 'deploy' }),
+    /returned no result/,
+  );
+});
+
+test('a dispatcher that settles nothing is an error, not an empty answer', async () => {
+  const ctx = { tools: { async execute() { return { results: [], additionalContexts: [], concluded: false }; } } };
   const bridge = createBridge(ctx);
   await assert.rejects(
     () => bridge.call(READ_SERVER, 'memory_recall', { query: 'deploy' }),
