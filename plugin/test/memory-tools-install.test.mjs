@@ -88,11 +88,85 @@ function fakeHarness({ globalTools = [], defineTool } = {}) {
   return { ctx, agent, emit, restrictions, sections, global, defineTool };
 }
 
-/** A `defineTool` that records its options and validates the shape the harness requires. */
+/**
+ * The two author-facing schema shapes, as the installed `defineTool` compiles them.
+ *
+ * Restated here rather than imported because the harness's own package lives inside the app
+ * archive; the rules below are copied from `@deepseek-ai/dsh-tools`'s schema compiler
+ * (0.2.2-rc.5) and are what it throws on. A stub looser than the real thing is how 0.2.0
+ * shipped four tools the host refused to build, and how the host then failed to start.
+ */
+const ANNOTATION_KEYS = ['description', 'title', 'default', 'examples'];
+const SCALARS = ['string', 'number', 'integer', 'boolean', 'null'];
+
+/** Throw unless `spec` is a parameter *map*: properties first, `required` per property. */
+function assertParameterMap(name, spec) {
+  assert.equal(typeof spec, 'object', `${name}: parameters must be an object`);
+  assert.ok(spec !== null && !Array.isArray(spec), `${name}: parameters must be a property map`);
+  for (const [key, value] of Object.entries(spec)) {
+    // A JSON-Schema wrapper (`{ type: 'object', properties, required: [...] }`) is the mistake
+    // this exists to catch: the harness reads those keys as *property names*.
+    for (const forbidden of ['type', 'properties', 'required', 'additionalProperties']) {
+      assert.notEqual(key, forbidden, `${name}: parameters is a property map, but has a top-level "${forbidden}"`);
+    }
+    assertValueSchema(name, `parameters.${key}`, value, true);
+  }
+}
+
+/** Throw unless `spec` is a node of the author-facing value schema DSL. */
+function assertValueSchema(name, path, spec, allowRequired) {
+  assert.ok(spec !== null && typeof spec === 'object' && !Array.isArray(spec), `${name}: ${path} must be a schema object`);
+  const allowed = [...ANNOTATION_KEYS, ...(allowRequired ? ['required'] : [])];
+  const type = spec.type;
+  if (type === undefined) throw new Error(`${name}: ${path}.type is missing`);
+  if (type === 'json') {
+    for (const key of Object.keys(spec)) assert.ok([...allowed, 'type'].includes(key), `${name}: ${path}.${key} is not supported`);
+    return;
+  }
+  if (type === 'object') {
+    const allowedKeys = [...allowed, 'type', 'properties', 'additionalProperties'];
+    for (const key of Object.keys(spec)) assert.ok(allowedKeys.includes(key), `${name}: ${path}.${key} is not supported`);
+    assert.equal(typeof spec.additionalProperties, 'boolean', `${name}: ${path}.additionalProperties must be explicit`);
+    for (const [key, value] of Object.entries(spec.properties ?? {})) {
+      assertValueSchema(name, `${path}.properties.${key}`, value, true);
+    }
+    return;
+  }
+  if (type === 'array') {
+    const allowedKeys = [...allowed, 'type', 'items'];
+    for (const key of Object.keys(spec)) assert.ok(allowedKeys.includes(key), `${name}: ${path}.${key} is not supported`);
+    if (spec.items !== undefined) assertValueSchema(name, `${path}.items`, spec.items, false);
+    return;
+  }
+  assert.ok(SCALARS.includes(type), `${name}: ${path}.type "${type}" is not one of ${SCALARS.join('/')}`);
+  const allowedKeys = [...allowed, 'type', 'enum', 'const'];
+  for (const key of Object.keys(spec)) assert.ok(allowedKeys.includes(key), `${name}: ${path}.${key} is not supported`);
+}
+
+/**
+ * A `defineTool` that holds its options to the installed contract and records them.
+ *
+ * The three things it enforces are the three the harness enforces before a tool exists at all:
+ * `output.render` (read unconditionally), `output.schema` (compiled at definition time), and a
+ * parameter map. The rendered blocks are checked too, because a tool whose render returns
+ * nothing reaches the model as nothing.
+ */
 function recordingDefineTool(seen) {
   return (options) => {
     for (const field of ['name', 'description', 'parameters', 'execute']) {
       if (!options[field]) throw new Error(`${options.name}: missing ${field}`);
+    }
+    assert.ok(options.output, `${options.name}: missing output (the host reads options.output.render)`);
+    assert.equal(typeof options.output.render, 'function', `${options.name}: output.render must be a function`);
+    assert.ok(options.output.schema, `${options.name}: missing output.schema`);
+    assertValueSchema(options.name, 'output.schema', options.output.schema, false);
+    assertParameterMap(options.name, options.parameters);
+
+    const blocks = options.output.render({}, {});
+    assert.ok(Array.isArray(blocks) && blocks.length > 0, `${options.name}: output.render returned no content blocks`);
+    for (const block of blocks) {
+      assert.equal(block.type, 'text', `${options.name}: render blocks must be text`);
+      assert.equal(typeof block.text, 'string', `${options.name}: render block text must be a string`);
     }
     seen.push(options);
     return { ...options, __tool: true };

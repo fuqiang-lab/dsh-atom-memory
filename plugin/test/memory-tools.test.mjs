@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { maskableNames, renderMemoryGuidance } from '../src/memory-tools.js';
+import { buildMemoryTools, maskableNames, renderMemoryGuidance } from '../src/memory-tools.js';
 import { PLUGIN_TOOL_NAMES, PLUGIN_TOOLS } from '../src/memory-tool-names.js';
 
 test('the four tools are named as the contract says', () => {
@@ -77,4 +77,87 @@ test('guidance always states the contradiction rule', () => {
   for (const visible of [[PLUGIN_TOOLS.read], [PLUGIN_TOOLS.add], PLUGIN_TOOL_NAMES]) {
     assert.match(renderMemoryGuidance(visible), /disagree/);
   }
+});
+
+/**
+ * The four definitions, built with a pass-through `defineTool`.
+ *
+ * The contract itself is enforced in `memory-tools-install.test.mjs`; here only the model-facing
+ * text of a result is under test, which is the half a definition can lose silently.
+ */
+function memoryTools() {
+  return buildMemoryTools({
+    defineTool: (options) => options,
+    bridge: { call: async () => ({}) },
+    projectFor: () => 'global',
+    sessionFor: () => ({ sessionId: 's1' }),
+  });
+}
+
+/** The one text block a tool rendered, or a failure. */
+function rendered(tool, value) {
+  const blocks = tool.output.render({}, value);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, 'text');
+  return blocks[0].text;
+}
+
+test('a recall shows the packed context and what was withheld, not the payload', () => {
+  const read = memoryTools().find((tool) => tool.name === PLUGIN_TOOLS.read);
+  const text = rendered(read, {
+    query: 'deploy',
+    context: 'Deploys go through the release branch [f1].',
+    coverage_line: '1 fact withheld: superseded.',
+    facts: ['f1'],
+  });
+  assert.match(text, /Deploys go through the release branch/);
+  assert.match(text, /1 fact withheld/);
+  // AMS's bookkeeping is the audit surface, not the answer: it must not reach the model.
+  assert.equal(text.includes('facts'), false);
+  assert.equal(text.includes('{'), false);
+});
+
+test('a recall that found nothing says so, rather than rendering an empty field', () => {
+  const read = memoryTools().find((tool) => tool.name === PLUGIN_TOOLS.read);
+  assert.equal(rendered(read, { query: 'deploy', context: '', coverage_line: '' }), 'Memory has nothing on that.');
+});
+
+test('a search names ids and statements one per line', () => {
+  const search = memoryTools().find((tool) => tool.name === PLUGIN_TOOLS.search);
+  const text = rendered(search, {
+    query: 'deploy',
+    hits: [
+      { fact_id: 'f1', score: 0.91234, statement: 'Deploys use the release branch.' },
+      { fact_id: 'f2', score: 0.5, statement: 'Rollbacks are manual.' },
+    ],
+  });
+  assert.equal(text, [
+    '- f1 (0.9123) Deploys use the release branch.',
+    '- f2 (0.5000) Rollbacks are manual.',
+  ].join('\n'));
+});
+
+test('an empty search is a sentence, not an empty string', () => {
+  const search = memoryTools().find((tool) => tool.name === PLUGIN_TOOLS.search);
+  assert.equal(rendered(search, { query: 'x', hits: [] }), 'Memory holds no fact mentioning that.');
+});
+
+test('a write names the facts it stored and the ones it contradicts', () => {
+  const add = memoryTools().find((tool) => tool.name === PLUGIN_TOOLS.add);
+  const text = rendered(add, {
+    instruction: 'remember the deploy rule',
+    stored: [
+      { fact_id: 'f3', statement: 'Deploys use the release branch.', status: 'inserted', contradiction_with: [] },
+      { fact_id: 'f4', statement: 'Deploys are manual.', status: 'inserted', contradiction_with: ['f3'] },
+    ],
+  });
+  assert.match(text, /f3 \[inserted\] Deploys use the release branch\./);
+  assert.match(text, /f4 .*contradicts f3/);
+});
+
+test('a lookup renders the whole record as JSON, because that is the question', () => {
+  const lookup = memoryTools().find((tool) => tool.name === PLUGIN_TOOLS.lookup);
+  const text = rendered(lookup, { fact_id: 'f1', statement: 'Deploys use the release branch.', state: { lifecycle: 'active' } });
+  assert.match(text, /"fact_id": "f1"/);
+  assert.match(text, /"lifecycle": "active"/);
 });

@@ -95,12 +95,21 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
         + 'disagree, present both and say they disagree rather than choosing one. A fact with no '
         + 'citation is not something you should state as known.',
       parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: 'What to recall, in natural language.' },
-          tokens: { type: 'integer', description: 'Budget for the returned context. Omit for the default.' },
+        query: { type: 'string', required: true, description: 'What to recall, in natural language.' },
+        tokens: { type: 'integer', description: 'Budget for the returned context. Omit for the default.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            query: { type: 'string', required: true, description: 'The query this context answers.' },
+            context: { type: 'string', description: 'The packed memory text, with citations.' },
+            coverage_line: { type: 'string', description: 'What was withheld, in one line, when anything was.' },
+            tokens: { type: 'integer', description: 'Tokens the returned context spends.' },
+          },
         },
-        required: ['query'],
+        render: (_args, value) => renderRecall(value),
       },
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,
@@ -118,12 +127,24 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
         + 'this when you only need to know whether something is remembered, or to get fact ids '
         + 'to pass to memory_lookup. Prefer memory_read when you want the actual answer.',
       parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: 'What to search for.' },
-          limit: { type: 'integer', description: 'Maximum number of matches.' },
+        query: { type: 'string', required: true, description: 'What to search for.' },
+        limit: { type: 'integer', description: 'Maximum number of matches.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            query: { type: 'string', required: true, description: 'The query these hits answer.' },
+            hits: {
+              type: 'array',
+              description: 'Ranked hits, best first: fact id, score, and the statement it scores.',
+              items: { type: 'object', additionalProperties: true },
+            },
+            elapsed_ms: { type: 'number', description: 'How long the search took.' },
+          },
         },
-        required: ['query'],
+        render: (_args, value) => renderSearch(value),
       },
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,
@@ -143,11 +164,23 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
         + 'extracted, so provenance is preserved. Call this when the user says to remember '
         + 'something, states a durable preference, or corrects something you had wrong.',
       parameters: {
-        type: 'object',
-        properties: {
-          instruction: { type: 'string', description: 'The instruction to remember, verbatim.' },
+        instruction: { type: 'string', required: true, description: 'The instruction to remember, verbatim.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            instruction: { type: 'string', required: true, description: 'The instruction as it was passed.' },
+            stored: {
+              type: 'array',
+              description: 'The facts the instruction produced, with their ids and status.',
+              items: { type: 'object', additionalProperties: true },
+            },
+            block_id: { type: 'string', description: 'The stored block the facts were extracted from.' },
+          },
         },
-        required: ['instruction'],
+        render: (_args, value) => renderAdded(value),
       },
       timeoutMs: 180_000,
       isConcurrencySafe: () => false,
@@ -166,11 +199,23 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
         + 'connected to, and what has happened to it. Use this to explain why you believe '
         + 'something, or why a fact no longer appears in recall.',
       parameters: {
-        type: 'object',
-        properties: {
-          fact_id: { type: 'string', description: 'Fact id, as returned by memory_read or memory_search.' },
+        fact_id: { type: 'string', required: true, description: 'Fact id, as returned by memory_read or memory_search.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            fact_id: { type: 'string', required: true, description: 'The fact that was looked up.' },
+            statement: { type: 'string', description: 'The fact text, empty when it is not visible to the model.' },
+            state: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'The three state axes: lifecycle, validity and visibility.',
+            },
+          },
         },
-        required: ['fact_id'],
+        render: (_args, value) => textBlocks(jsonText(value)),
       },
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,
@@ -184,6 +229,69 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
 }
 
 /**
+ * The model-facing text of a result.
+ *
+ * `defineTool` validates the returned value against `output.schema` and then hands the *model*
+ * only what `output.render` returns: a definition without a render function does not exist as
+ * far as the model is concerned, and the harness refuses to build one. So each tool below turns
+ * AMS's payload into the few lines a model can act on, and keeps its storage vocabulary out of
+ * them.
+ */
+
+/** One content block. Every memory answer is text; nothing here needs a card. */
+const textBlocks = (text) => [{ type: 'text', text }];
+
+/** The payload as JSON, for the one tool whose answer *is* a record. */
+function jsonText(value) {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** `memory_read`: the packed context first, then what was withheld from it. */
+function renderRecall(value) {
+  if (typeof value === 'string') return textBlocks(value);
+  const context = typeof value?.context === 'string' ? value.context.trim() : '';
+  const coverage = typeof value?.coverage_line === 'string' ? value.coverage_line.trim() : '';
+  if (!context) {
+    return textBlocks(coverage ? `Memory has nothing on that. ${coverage}` : 'Memory has nothing on that.');
+  }
+  return textBlocks(coverage ? `${context}\n\n${coverage}` : context);
+}
+
+/** `memory_search`: ids, scores and the statement each one scores, one per line. */
+function renderSearch(value) {
+  const hits = Array.isArray(value?.hits) ? value.hits : [];
+  if (hits.length === 0) return textBlocks('Memory holds no fact mentioning that.');
+  const lines = hits.map((hit) => {
+    const id = typeof hit?.fact_id === 'string' ? hit.fact_id : '(no id)';
+    const score = typeof hit?.score === 'number' ? ` (${hit.score.toFixed(4)})` : '';
+    const statement = typeof hit?.statement === 'string' && hit.statement ? ` ${hit.statement}` : '';
+    return `- ${id}${score}${statement}`;
+  });
+  return textBlocks(lines.join('\n'));
+}
+
+/** `memory_add`: what was stored, and what it contradicts. */
+function renderAdded(value) {
+  const stored = Array.isArray(value?.stored) ? value.stored : [];
+  if (stored.length === 0) {
+    return textBlocks('Nothing was stored: the instruction stated no durable fact.');
+  }
+  const lines = stored.map((fact) => {
+    const id = typeof fact?.fact_id === 'string' ? fact.fact_id : '(no id)';
+    const status = typeof fact?.status === 'string' ? `[${fact.status}] ` : '';
+    const statement = typeof fact?.statement === 'string' ? fact.statement : '';
+    const conflicts = Array.isArray(fact?.contradiction_with) ? fact.contradiction_with : [];
+    const clash = conflicts.length > 0 ? ` — contradicts ${conflicts.join(', ')}` : '';
+    return `- ${id} ${status}${statement}${clash}`;
+  });
+  return textBlocks(lines.join('\n'));
+}
+
+/**
  * Install the four tools and hide the raw MCP surface from the model.
  *
  * The mask is installed on each agent's own context, inside that agent's effect, and the
@@ -192,8 +300,10 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
  *
  * The four definitions are built here rather than by the caller because they need the `defineTool`
  * helper, which lives in the running installation's `app.asar` and is therefore resolved
- * asynchronously. A composition that cannot resolve it keeps the mask (the model then sees no
- * memory tools at all, which is honest) rather than exposing the MCP surface as a fallback.
+ * asynchronously. A composition that cannot resolve it -- or that hands it definitions the
+ * installed version refuses to build -- keeps the mask (the model then sees no memory tools at
+ * all, which is honest) rather than exposing the MCP surface as a fallback, and rather than
+ * failing the host's load.
  *
  * @param {object} options
  * @param {object} options.ctx the plugin's context
@@ -249,7 +359,15 @@ export function installMemoryTools({ ctx, logger, tools, servers, resolveDefineT
       logger.warn?.(`ams: memory tools unavailable: ${errorMessage(error)}`);
       return;
     }
-    const definitions = buildMemoryTools({ defineTool, ...tools });
+    let definitions;
+    try {
+      definitions = buildMemoryTools({ defineTool, ...tools });
+    } catch (error) {
+      // A definition the harness refuses to build is this plugin's bug, not the session's:
+      // the model goes without memory tools, the mask below still hides AMS, and the host starts.
+      logger.warn?.(`ams: memory tools unavailable: ${errorMessage(error)}`);
+      return;
+    }
     for (const definition of definitions) {
       if (disposed) return;
       try {
