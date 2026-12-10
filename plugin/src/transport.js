@@ -8,8 +8,18 @@
  *
  * | namespace | tools | who calls them |
  * |---|---|---|
- * | `ams` (`mcp__ams__memory_recall`, …) | the read surface | the **model**, and the plugin's hooks |
- * | `ams_writer` (`mcp__ams_writer__hook_…`) | `hook_remember`, `hook_checkpoint` only | the plugin's hooks |
+ * | `ams` (`mcp__ams__memory_recall`, …) | the read surface | the plugin only |
+ * | `ams_writer` (`mcp__ams_writer__hook_…`) | `hook_remember`, `hook_checkpoint` only | the plugin only |
+ *
+ * "The plugin only" is load-bearing, not a description. These servers are a harness-side
+ * interface: they exist so hooks written in JavaScript can reach a memory written in Python.
+ * Their vocabulary -- projects, fences, tombstones, edges, coverage -- is an operator's, and
+ * putting it in front of a model asks the model to reason about the storage instead of the user.
+ * The model therefore never sees them: `installMemoryTools` masks every `mcp__ams__*` and
+ * `mcp__ams_writer__*` name with `ctx.tools.restrict()` on the agent's own scope, and offers four
+ * plain tools (`memory_read`, `memory_search`, `memory_add`, `memory_lookup`) that translate to
+ * these calls. The mask is on the agent and not on the root because `restrict()` governs
+ * `ctx.tools.execute` too, which is the path this module itself uses.
  *
  * The writer is narrowed with `--tools`. AMS refuses an unknown tool name at startup, so the
  * narrowing cannot silently drop a capability the plugin needs: a typo is a failed connection
@@ -37,7 +47,7 @@ export const AMS_TOOLS = Object.freeze({
 /** The two hook writes, as AMS declares them; AMS refuses any other name at startup. */
 export const WRITER_TOOLS = Object.freeze([AMS_TOOLS.remember, AMS_TOOLS.checkpoint]);
 
-/** The public (model-facing) name of one AMS tool on one server. */
+/** The registry name of one AMS tool on one server. Not model-facing: see the header. */
 export function toolName(server, tool) {
   return `mcp__${server}__${tool}`;
 }

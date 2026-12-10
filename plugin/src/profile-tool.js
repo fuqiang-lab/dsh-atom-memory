@@ -46,7 +46,7 @@ function installAnchors() {
  * @param {string} specifier bare package name
  * @returns {Promise<object>} the module namespace
  */
-async function importFromInstall(specifier) {
+export async function importFromInstall(specifier) {
   const errors = [];
   for (const anchor of installAnchors()) {
     try {

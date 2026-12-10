@@ -11,6 +11,15 @@
  * AMS is a separate process reached over MCP. This plugin owns *when*; AMS owns *what*, which
  * is why nothing here composes a fact, picks a citation or talks to a model.
  *
+ * ## Two surfaces, one of which the model ever sees
+ *
+ * The MCP servers are a harness-side interface. Their tools speak AMS's vocabulary -- projects,
+ * fences, tombstones, edges, coverage -- which is what makes the memory auditable and what would
+ * make a model reason about storage instead of the user. So they are masked from every agent
+ * (`ctx.tools.restrict()` in `src/memory-tools.js`) and the model is given four tools instead:
+ * `memory_read`, `memory_search`, `memory_add`, `memory_lookup`. Those are ordinary DSH tools;
+ * they translate to the MCP calls and describe the behaviour, never the implementation.
+ *
  * Neither MCP server is fatal: a Harness whose memory is down is still a working Harness, and
  * each hook degrades to "no memory" with a recorded reason.
  */
@@ -20,11 +29,13 @@ import { homedir } from 'node:os';
 
 import { configProblems, resolveConfig, resolveHome } from './src/config.js';
 import { installHooks } from './src/hooks.js';
+import { installMemoryTools } from './src/memory-tools.js';
+import { resolveProject } from './src/project.js';
 import { resolveProfilePath } from './src/profile.js';
 import { installProfileTool } from './src/profile-tool.js';
 import { createHostApi } from './src/settings-api.js';
 import { registerSettingsRoute } from './src/settings-route.js';
-import { READ_SERVER, WRITE_SERVER, serverEntries, serverState } from './src/transport.js';
+import { READ_SERVER, WRITE_SERVER, createBridge, serverEntries, serverState } from './src/transport.js';
 
 export const name = 'dsh-atom-memory';
 
@@ -121,6 +132,32 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => () => {
     disposeProfileTool();
   }, 'dsh-atom-memory: user profile tool lifetime');
+
+  // The model's entire memory surface: four tools that speak its language, and a mask that
+  // hides the MCP tools underneath. The mask is what keeps the model's picture of memory at
+  // "I have one, I can read and write it" instead of AMS's vocabulary of fences, tombstones and
+  // coverage. It is installed per agent because `restrict()` also governs `ctx.tools.execute`,
+  // which the plugin's own hooks call.
+  const modelBridge = createBridge(ctx, { log: (message) => logger.info?.(message) });
+  const agentFor = () => ctx.agents?.currentInitiator?.() ?? null;
+  const memoryTools = installMemoryTools({
+    ctx,
+    logger,
+    servers: [READ_SERVER, WRITE_SERVER],
+    tools: {
+      bridge: modelBridge,
+      projectFor: () => resolveProject({
+        configured: config.project.id,
+        scope: config.project.scope,
+        directory: agentFor()?.session?.header?.cwd ?? '',
+      }),
+      sessionFor: () => {
+        const agent = agentFor();
+        return { sessionId: String(agent?.id ?? agent?.session?.id ?? '') };
+      },
+    },
+  });
+  ctx.effect(() => () => memoryTools.dispose(), 'dsh-atom-memory: model tool lifetime');
 
   /** What this plugin is doing, and what each session has done so far. */
   const status = () => ({

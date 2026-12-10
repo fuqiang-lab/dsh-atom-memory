@@ -13,7 +13,7 @@ ams-mcp --db ams.sqlite3 --allow-write   # 外加 6 个写工具
 
 | 方法 | 说明 |
 |---|---|
-| `initialize` | 握手。返回协议版本、能力、`serverInfo` 与 `instructions` |
+| `initialize` | 握手。返回协议版本、能力与 `serverInfo`（刻意不带 `instructions`，见下） |
 | `notifications/initialized` | 通知，无响应 |
 | `ping` | 心跳 |
 | `tools/list` | 工具目录，按 `--allow-write` 过滤 |
@@ -22,6 +22,13 @@ ams-mcp --db ams.sqlite3 --allow-write   # 外加 6 个写工具
 
 **版本协商**：只回自己实现的版本（`2024-11-05` / `2024-10-07` / `2024-06-18`）。
 客户端要一个没实现的版本时，答最新的已实现版本，不答"是"——答应了却调不到方法是更糟的失败。
+
+**为什么不带 `instructions`**：MCP 客户端会把 `instructions` 变成一段系统提示词。这个服务的
+工具词汇是给操作员看的——项目、围栏、墓碑、边、覆盖度——模型不需要、也不应该用它来思考存储。
+对模型暴露的是 DSH 插件注册的四个工具（`memory_read` / `memory_search` / `memory_add` /
+`memory_lookup`），插件同时用 `ctx.tools.restrict()` 把 `mcp__ams__*` 与 `mcp__ams_writer__*`
+从每个 agent 上遮掉。因此这里不再输出 `instructions`：否则两个服务会各贡献一段同样的文字，
+且其中用裸名提到 `memory_recall`——那是模型调不到的名字。
 
 ## 工具
 

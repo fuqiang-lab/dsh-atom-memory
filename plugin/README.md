@@ -14,12 +14,40 @@ Three triggers, one rule each:
 
 ## Why two servers on one database
 
-Both hooks and the model need memory, but they must not have the same power over it:
+Both hooks and the model need memory, but they must not have the same power over it — and they
+must not share a vocabulary:
 
 | Server | Catalogue | Who calls it |
 | --- | --- | --- |
-| `ams` | the whole read catalogue, plus `hook_extract`/`hook_summarise` | the model, as `mcp__ams__*` |
-| `ams_writer` | `hook_remember`, `hook_checkpoint` only | the plugin's hooks |
+| `ams` | the whole read catalogue, plus `hook_extract`/`hook_summarise` | the plugin only |
+| `ams_writer` | `hook_remember`, `hook_checkpoint` only | the plugin only |
+
+### What the model actually sees
+
+Neither server reaches the model. They are a harness-side interface: a way for hooks written in
+JavaScript to reach a memory written in Python. Their tools speak an operator's language —
+projects, fences, tombstones, edges, coverage — which makes the memory auditable and would make
+a model reason about storage instead of about the user.
+
+So the plugin masks every `mcp__ams__*` and `mcp__ams_writer__*` name with
+`ctx.tools.restrict({ deny })` on each agent's own scope, and registers four ordinary DSH tools
+in their place:
+
+| Tool | Does |
+| --- | --- |
+| `memory_read` | Recall: the remembered text, with citations and any contradictions. |
+| `memory_search` | Whether something is remembered at all; ids and scores, no contents. |
+| `memory_add` | Ask memory to remember an instruction, exactly as the user put it. |
+| `memory_lookup` | One fact's whole record, so the model can say why it believes something. |
+
+Two consequences worth knowing before changing this:
+
+- The mask is **deny-only and computed from the registry**, never hardcoded. `restrict()` throws
+  on a name that does not exist, and a thrown mask hides nothing — so the names are read from
+  what the MCP client registered. A build with fewer tools masks fewer tools.
+- The mask is **on the agent, not on the root**, because `restrict()` also governs
+  `ctx.tools.execute`, which is the path every hook write uses. A root-level mask would silence
+  the plugin's own checkpoints along with the model's access.
 
 The writer runs with `--allow-write --tools hook_remember,hook_checkpoint`, so `memory_forget`
 is not merely unused where the hooks write — it is not reachable there at all.

@@ -1376,13 +1376,11 @@ class McpServer:
                 "resources": {"listChanged": False, "subscribe": False},
             },
             "serverInfo": {"name": SERVER_NAME, "version": self.server_version},
-            "instructions": (
-                "Long-term memory for this project. Call memory_recall before asking the user "
-                "to restate context; call memory_next_step to see what blocks the project. "
-                "Contradictions come back side by side and unresolved: present both, do not "
-                "pick one. Facts without a citation are not in memory, and a coverage line in "
-                "a result means content was withheld, not that the memory is empty."
-            ),
+            # No ``instructions``. MCP clients turn this field into a prompt section, and the
+            # model-facing surface is the DSH plugin's four tools, not this server: this one
+            # exists so the plugin's hooks can reach Python. Instructions here would reach
+            # the model twice (once per server) and name tools by their raw MCP names, which
+            # are not what the model calls. The plugin owns that guidance instead.
         }
 
     def _visible_tools(self) -> list[Tool]:
