@@ -159,12 +159,42 @@ python ../scripts/probe_ams_hooks.py   # AMS's half, end to end, with a stub sid
 
 `verify_bundle.mjs` is the one that matters before trusting a deployment: it starts both servers
 under the same environment the Host would give them, checks the writer's narrowed catalogue, and
-checks that a side LLM colliding with the session endpoint is refused rather than used.
+checks that a side LLM colliding with the session endpoint is refused rather than used. It runs
+against a throwaway database: a verification run must never add a fact to the memory it is
+checking.
+
+### An empty database, with nothing in the log to explain it
+
+Every write path can fail while the plugin still looks healthy — hooks record the failure and
+carry on, the model tools answer with the same one-line message, and the database stays empty.
+The cause this package has shipped once is worth knowing because the message names nothing:
+
+> `Tool batch execution failed`
+
+That is `ToolBatchExecutionError`, the harness's wrapper around whatever threw inside
+`tools.execute()`. When it appears for `memory_read`/`memory_search`/`memory_add`, the cause is
+almost always the bridge, not AMS: `ToolExecutionInput.signal` is **required**, the batch
+scheduler reads `signal.aborted` before dispatching, and an omitted signal is a `TypeError` — not
+a "memory is not configured" error. `src/transport.js` therefore always supplies one: the step's
+own signal for model tools, `AbortSignal.timeout(budget)` for hooks, combined with `AbortSignal.any`
+so neither a hung sidecar nor a cancelled turn leaves a call running. `test/bridge.test.mjs` pins
+that contract.
+
+If the database is still empty after that, check the two things this plugin disables on purpose:
+
+```powershell
+python -m ams.cli --db "$env:USERPROFILE\.dsh\memory\ams.sqlite3" status   # AMS's own view
+```
+
+and `ams.llmEndpoint`/`ams.llmModel`: without a side LLM the plugin starts with 记住 and
+checkpoints turned off, and says so at load.
 
 ## What is verified, and what is not
 
-Verified: the hooks against a fake harness; both MCP servers over stdio with AMS's real
-behaviour; the capability split; the isolation refusal; the bundle's module shape and patch.
+Verified: the hooks against a fake harness; the bridge against DSH's dispatch contract (a signal,
+a model-shaped call block, a deadline, cancellation, error payloads); both MCP servers over stdio
+with AMS's real behaviour; the capability split; the isolation refusal; the bundle's module shape
+and patch.
 
 Not verified, because it needs a running Host: that `agent/turn-stopping` delivers an `agent` in
 its payload (the hook falls back to `ctx.agents.currentInitiator?.()` when it does not), and that

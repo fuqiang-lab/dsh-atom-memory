@@ -131,7 +131,10 @@ function messagesOf(decision, payload) {
  * can call directly, plus a snapshot of what each session has done so far.
  */
 export function installHooks({ ctx, config, logger = ctx.logger }) {
-  const bridge = createBridge(ctx);
+  // Hooks run outside a model step, so no caller signal exists to hand down; the bridge's own
+  // deadline is the cancellation, and each call below narrows it to that hook's configured
+  // budget. Without a signal the harness refuses the batch before dispatching anything.
+  const bridge = createBridge(ctx, { defaultTimeoutMs: config.server.toolCallTimeoutMs });
   const enqueue = createQueue();
   const sessions = new Map();
   const disposers = [];
@@ -223,14 +226,15 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
     const project = projectFor(agent);
     try {
       const query = config.brief.query || '当前活跃任务、近期进展与未完成的事项';
+      const budget = { timeoutMs: config.brief.timeoutMs };
       const [recall, nextStep] = await Promise.all([
         bridge.call(READ_SERVER, AMS_TOOLS.recall, {
           query,
           project,
           limit: config.brief.limit,
           tokens: config.brief.tokens,
-        }),
-        bridge.call(READ_SERVER, AMS_TOOLS.nextStep, { project }),
+        }, budget),
+        bridge.call(READ_SERVER, AMS_TOOLS.nextStep, { project }, budget),
       ]);
       const brief = renderBrief({ project, recall, nextStep, at: nowIso() });
       if (!brief) {
@@ -287,7 +291,7 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
         digest: tail,
         users: humans,
         at,
-      });
+      }, { timeoutMs: config.checkpoint.timeoutMs });
       // A checkpoint at turn N satisfies the cooldown for turns up to N + minTurnGap, so the
       // next one is due at N + minTurnGap. Storing N here would make `minTurnGap: 2` mean a gap
       // of three, which is exactly the off-by-one a "cooldown" reads as working correctly.
@@ -364,7 +368,7 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
           session_id: String(agent?.id ?? ''),
           instruction: item.instruction,
           at: nowIso(),
-        });
+        }, { timeoutMs: config.remember.timeoutMs });
         const facts = Array.isArray(stored?.stored) ? stored.stored : [];
         if (!facts.length) {
           info(`记住 at turn ${turn}: the extractor found no fact in ${JSON.stringify(item.instruction.slice(0, 60))}`);

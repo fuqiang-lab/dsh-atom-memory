@@ -13,8 +13,8 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
@@ -173,7 +173,17 @@ async function main() {
     assert.equal(mod.name, 'dsh-atom-memory');
     assert.ok(Array.isArray(mod.inject));
     assert.equal(typeof mod.apply, 'function');
-    assert.deepEqual(mod.inject, ['mcpManager', 'tools', 'agents']);
+    // All six: `index.js` reads every one of them at load (the prompt sections, the settings
+    // route, and the settings page's config writer). This list drifted once -- 0.2.0 declared
+    // three and then failed to start on the undeclared `systemPrompt` read -- so it is pinned.
+    assert.deepEqual(mod.inject, [
+      'mcpManager',
+      'tools',
+      'agents',
+      'systemPrompt',
+      'webServer',
+      'configEditor',
+    ]);
   });
 
   // ----------------------------------------------------- config, as the patch layer would load
@@ -210,6 +220,15 @@ async function main() {
   });
 
   // ---------------------------------------------------- both servers, under the Host's env
+  //
+  // The path check above read the *default*, which is the deployment's real memory. The servers
+  // below must not write there: a verification run must never add a fact to the user's memory,
+  // and AMS keeps a forgotten fact's tombstone forever, so a fixed project in the real database
+  // also makes the second run fail a check that is supposed to prove writing works. One throwaway
+  // database per run, seeded by the same config the profile resolves.
+  const runDb = path.join(await mkdtemp(path.join(tmpdir(), 'ams-verify-')), 'verify.sqlite3');
+  config.server.db = runDb;
+  console.log(`  run db:  ${runDb}`);
   const entries = serverEntries(config);
   let reader;
   let writer;
@@ -235,7 +254,12 @@ async function main() {
   });
 
   // ----------------------------------------------------- the tools the hooks actually call
-  const project = 'verify-global';
+  //
+  // A fresh fence per run: AMS keeps a erased fact's existence as a tombstone forever, so a fixed
+  // project name would make the *second* run dedup into that tombstone and then fail a check that
+  // is supposed to prove writing works. A per-run project also keeps the check out of any real
+  // project the user has.
+  const project = `verify-${Date.now().toString(36)}`;
   await check('hook_remember writes a fact through provenance', async () => {
     const stored = await writer.callRaw('hook_remember', {
       project,

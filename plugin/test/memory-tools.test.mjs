@@ -179,3 +179,31 @@ test('a lookup renders the whole record as JSON, because that is the question', 
   assert.match(text, /"fact_id": "f1"/);
   assert.match(text, /"lifecycle": "active"/);
 });
+
+test('every tool hands the step signal to the bridge', async () => {
+  // The harness aborts this signal at the tool's own timeoutMs. Dropping it does not just lose
+  // cancellation: a call dispatched without any signal fails before it reaches AMS.
+  const seen = [];
+  const bridge = {
+    call: async (_server, _tool, _args, options) => {
+      seen.push(options?.signal);
+      return {};
+    },
+  };
+  const tools = buildMemoryTools({
+    defineTool: (options) => options,
+    bridge,
+    projectFor: () => 'global',
+    sessionFor: () => ({ sessionId: 's1' }),
+  });
+  const controller = new AbortController();
+  const exec = { signal: controller.signal };
+
+  await tools.find((tool) => tool.name === PLUGIN_TOOLS.read).execute({ query: 'deploy' }, exec);
+  await tools.find((tool) => tool.name === PLUGIN_TOOLS.search).execute({ query: 'deploy' }, exec);
+  await tools.find((tool) => tool.name === PLUGIN_TOOLS.add).execute({ instruction: '记住部署规则' }, exec);
+  await tools.find((tool) => tool.name === PLUGIN_TOOLS.lookup).execute({ fact_id: 'f1' }, exec);
+
+  assert.equal(seen.length, 4);
+  for (const signal of seen) assert.equal(signal, controller.signal);
+});

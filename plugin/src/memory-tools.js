@@ -81,9 +81,18 @@ export function maskableNames(listNames, servers) {
  * @returns {object[]} registry-ready definitions, in the order a model should consider them
  */
 export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor }) {
-  /** Every AMS call goes through one place so the project fence can never be forgotten. */
-  const callRead = async (tool, args) => bridge.call('ams', tool, { project: projectFor(), ...args });
-  const callWrite = async (tool, args) => bridge.call('ams_writer', tool, { project: projectFor(), ...args });
+  /**
+   * Every AMS call goes through one place so the project fence can never be forgotten, and every
+   * call carries the step's cancellation straight through: `exec.signal` is what the harness
+   * aborts at this tool's own `timeoutMs`, and passing it down is the difference between a slow
+   * recall that stops on time and a tool that ignores its caller. The inner dispatch deliberately
+   * passes neither `agent` nor `toolSet`: those two apply the step's scoped mask, which denies
+   * the very `mcp__ams__*` names this call is made of.
+   */
+  const callRead = async (tool, args, exec) =>
+    bridge.call('ams', tool, { project: projectFor(), ...args }, { signal: exec?.signal });
+  const callWrite = async (tool, args, exec) =>
+    bridge.call('ams_writer', tool, { project: projectFor(), ...args }, { signal: exec?.signal });
 
   return [
     defineTool({
@@ -114,8 +123,8 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,
       presentCall: () => ({ card: 'generic', title: 'Recall memory', kind: 'read' }),
-      async execute({ query, tokens }) {
-        const result = await callRead('memory_recall', tokens === undefined ? { query } : { query, tokens });
+      async execute({ query, tokens }, exec) {
+        const result = await callRead('memory_recall', tokens === undefined ? { query } : { query, tokens }, exec);
         return { query, ...result };
       },
     }),
@@ -149,8 +158,8 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,
       presentCall: () => ({ card: 'generic', title: 'Search memory', kind: 'read' }),
-      async execute({ query, limit }) {
-        const result = await callRead('memory_search', limit === undefined ? { query } : { query, limit });
+      async execute({ query, limit }, exec) {
+        const result = await callRead('memory_search', limit === undefined ? { query } : { query, limit }, exec);
         return { query, ...result };
       },
     }),
@@ -185,9 +194,9 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
       timeoutMs: 180_000,
       isConcurrencySafe: () => false,
       presentCall: () => ({ card: 'generic', title: 'Add to memory', kind: 'write' }),
-      async execute({ instruction }) {
+      async execute({ instruction }, exec) {
         const { sessionId } = sessionFor();
-        const result = await callWrite('hook_remember', { session_id: sessionId, instruction });
+        const result = await callWrite('hook_remember', { session_id: sessionId, instruction }, exec);
         return { instruction, ...result };
       },
     }),
@@ -220,8 +229,8 @@ export function buildMemoryTools({ defineTool, bridge, projectFor, sessionFor })
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,
       presentCall: () => ({ card: 'generic', title: 'Look up fact', kind: 'read' }),
-      async execute({ fact_id: factId }) {
-        const result = await callRead('memory_fact', { fact_id: factId });
+      async execute({ fact_id: factId }, exec) {
+        const result = await callRead('memory_fact', { fact_id: factId }, exec);
         return { fact_id: factId, ...result };
       },
     }),

@@ -32,6 +32,8 @@
  * cancellation semantics of the client that already holds the connection.
  */
 
+import { randomUUID } from 'node:crypto';
+
 /** The MCP server names. `[A-Za-z0-9_-]{1,32}`; two servers may not share one. */
 export const READ_SERVER = 'ams';
 export const WRITE_SERVER = 'ams_writer';
@@ -140,17 +142,71 @@ export function unwrapToolValue(call) {
  * The result is parsed offline: the shapes here are what AMS's own tests pin, and a parse
  * failure that only happened after the call succeeded (an `isError` result, a truncated frame)
  * has to be reported as a tool failure rather than as an empty answer.
+ *
+ * ## The signal is not optional, and leaving it out is silent
+ *
+ * `ToolExecutionInput.signal` is DSH's *required* caller-owned cancellation: the batch scheduler
+ * reads `signal.aborted` before it dispatches anything. A call that omits it therefore throws a
+ * `TypeError` inside `tools.execute()`, and the harness reports that to its caller through
+ * {@link ToolBatchExecutionError} as the opaque message "Tool batch execution failed" -- not as
+ * "memory is broken". Every hook catches that, records it, and carries on; the session starts
+ * without a brief, 记住 stores nothing, and the four model tools answer with that message. The
+ * database stays empty while the plugin looks perfectly healthy, which is the one failure mode a
+ * memory plugin cannot have.
+ *
+ * So a signal is always supplied. Whose it is depends on the caller: a model tool hands down the
+ * step's own signal, which the harness aborts at that tool's `timeoutMs`, so no deadline of ours
+ * may undercut it; a hook has no caller and gets `AbortSignal.timeout` for the budget below. An
+ * explicit per-call `timeoutMs` composes with a caller signal, so a hook that wants both gets
+ * both, and neither a hung AMS nor a cancelled turn can leave a call running.
+ *
+ * @param {object} ctx the plugin context, whose `tools.execute` carries the batch
+ * @param {object} [options]
+ * @param {(message: string) => void} [options.log] diagnostic sink, unused for now
+ * @param {number} [options.defaultTimeoutMs] budget for callers that have no signal of their own
  */
-export function createBridge(ctx, { log = () => {} } = {}) {
-  const call = async (server, tool, args, { timeoutMs } = {}) => {
+export function createBridge(ctx, { log = () => {}, defaultTimeoutMs = 120_000 } = {}) {
+  const call = async (server, tool, args, { signal, timeoutMs } = {}) => {
     const name = toolName(server, tool);
-    const callArgs = { name, arguments: args };
-    const callOptions = timeoutMs ? { timeoutMs } : undefined;
-    const result = await ctx.tools.execute(
-      callOptions ? { calls: [callArgs], ...callOptions } : { calls: [callArgs] },
-    );
+    const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : defaultTimeoutMs;
+    // A caller signal already carries the caller's timeout; our own deadline is only needed when
+    // there is no caller, or when the caller asked for a tighter one explicitly.
+    const deadline = signal !== undefined && timeoutMs === undefined ? undefined : AbortSignal.timeout(budget);
+    // `AbortSignal.any` exists in every Node this bundle supports (engines: ^22.19 || >=24).
+    const cancellation = signal === undefined
+      ? deadline
+      : deadline === undefined ? signal : AbortSignal.any([signal, deadline]);
+    // A *model-shaped* call block, not just a name: the scheduler parses `arguments` as the raw
+    // JSON string a model produced, and correlates results by `id`. The object-arguments form
+    // happens to survive `parseArguments` (it falls back to the raw value), but it is not the
+    // contract, and a stricter executor would reject it.
+    const block = {
+      type: 'tool-call',
+      id: randomUUID(),
+      name,
+      arguments: JSON.stringify(args ?? {}),
+    };
+    let result;
+    try {
+      result = await ctx.tools.execute({ calls: [block], signal: cancellation });
+    } catch (error) {
+      // A deadline we imposed is not a batch failure the caller should have to decode; a caller
+      // cancellation is, because the caller already knows it cancelled.
+      if (deadline?.aborted && !signal?.aborted) {
+        throw new Error(`${name}: no answer within ${budget} ms`);
+      }
+      throw error;
+    }
     const entry = findCallEntry(result, name);
-    if (!entry) throw new Error(`${name}: the tool dispatcher returned no result`);
+    if (!entry) {
+      // A batch aborted on our deadline commits no result for its skipped calls; that is a
+      // timeout, not a dispatcher bug, and saying so is what keeps the next reader from
+      // chasing the transport.
+      if (deadline?.aborted && !signal?.aborted) {
+        throw new Error(`${name}: no answer within ${budget} ms`);
+      }
+      throw new Error(`${name}: the tool dispatcher returned no result`);
+    }
     if (entry.isError) {
       const payload = unwrapToolValue(entry);
       const detail = typeof payload === 'string' ? payload : JSON.stringify(payload);

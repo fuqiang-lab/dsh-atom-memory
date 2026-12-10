@@ -143,7 +143,10 @@ export function apply(ctx, rawConfig) {
   // "I have one, I can read and write it" instead of AMS's vocabulary of fences, tombstones and
   // coverage. It is installed per agent because `restrict()` also governs `ctx.tools.execute`,
   // which the plugin's own hooks call.
-  const modelBridge = createBridge(ctx, { log: (message) => logger.info?.(message) });
+  const modelBridge = createBridge(ctx, {
+    log: (message) => logger.info?.(message),
+    defaultTimeoutMs: config.server.toolCallTimeoutMs,
+  });
   const agentFor = () => ctx.agents?.currentInitiator?.() ?? null;
   const memoryTools = installMemoryTools({
     ctx,

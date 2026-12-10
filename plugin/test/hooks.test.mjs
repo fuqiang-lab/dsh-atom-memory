@@ -87,8 +87,20 @@ function fakeCtx({ connected = [READ_SERVER, WRITE_SERVER], reply = () => ({}) }
     },
     tools: {
       async execute(request) {
+        // DSH's batch scheduler dereferences `signal` before it dispatches; a batch without one
+        // fails as a whole with "Tool batch execution failed". Enforcing it here is what keeps a
+        // hook that quietly stopped writing from passing its own tests.
+        if (!(request?.signal instanceof AbortSignal)) {
+          throw new TypeError("Cannot read properties of undefined (reading 'aborted')");
+        }
         const entry = request?.calls?.[0];
-        calls.push({ name: entry?.name, args: entry?.arguments });
+        // `arguments` is the raw JSON string the executor parses, exactly as a model call would
+        // carry it; parsing it here keeps the assertions about what AMS was asked.
+        calls.push({
+          name: entry?.name,
+          args: typeof entry?.arguments === 'string' ? JSON.parse(entry.arguments) : entry?.arguments,
+          signal: request.signal,
+        });
         const payload = reply(entry?.name, entry?.arguments);
         if (payload instanceof Error) throw payload;
         return {
