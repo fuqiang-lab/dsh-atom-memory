@@ -41,17 +41,22 @@ export const name = 'dsh-atom-memory';
 
 /**
  * `mcpManager` mounts the two AMS servers; `tools` is how the hooks call them; `agents` is how
- * a `session/event` finds the agent that owns the session; `webServer` carries the settings
- * route the Client half talks to; `configEditor` is the only supported way to persist a
- * settings-page change back into this plugin's profile row.
+ * a `session/event` finds the agent that owns the session; `systemPrompt` carries the two prompt
+ * sections (the memory guidance and the user profile); `webServer` carries the settings route the
+ * Client half talks to; `configEditor` is the only supported way to persist a settings-page
+ * change back into this plugin's profile row.
  *
  * Cordis declares dependencies as required-only (`inject` is a name list, or a name→intercept
- * map), and reading an undeclared Service throws instead of yielding `undefined`. So `webServer`
- * must be declared to be read at all; `registerSettingsRoute` still tolerates a web server that
- * registers nothing, and a composition that has none fails here rather than half-loading with a
- * settings page that can never answer.
+ * map), and reading an undeclared Service *throws* instead of yielding `undefined`: the load
+ * fails with `cannot get property "systemPrompt" without inject`, and the host exits. So a
+ * service this plugin reads but does not list here is not a degraded feature, it is a plugin that
+ * cannot be enabled at all -- which is what 0.2.0 shipped.
+ *
+ * `registerSettingsRoute` still tolerates a web server that registers nothing, and a composition
+ * that has none fails here rather than half-loading with a settings page that can never answer.
+ * `test/inject.test.mjs` fails on a read that is missing from this list.
  */
-export const inject = ['mcpManager', 'tools', 'agents', 'webServer', 'configEditor'];
+export const inject = ['mcpManager', 'tools', 'agents', 'systemPrompt', 'webServer', 'configEditor'];
 
 function errorText(error) {
   return error instanceof Error ? error.message : String(error ?? 'unknown error');
