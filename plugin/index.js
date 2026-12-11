@@ -3,10 +3,10 @@
  *
  * Three hooks, one rule each:
  *
- *   session start  → recall active tasks and recent work into one brief
- *   turn settling  → (opt-in) a checkpoint note while the transcript is still cheap
- *   compaction     → a checkpoint note before the context is replaced
- *   「记住…」      → hand the instruction to AMS, which extracts and stores the facts
+ *   session start  → the brief: active tasks, recent work, one hop, last checkpoint
+ *   turn settling  → the turn: the human's request and the assistant's conclusion
+ *   compaction     → a snapshot of the visible conversation before it is replaced
+ *   「记住…」      → nudge the model to call `memory_add`, which stores the facts
  *
  * AMS is a separate process reached over MCP. This plugin owns *when*; AMS owns *what*, which
  * is why nothing here composes a fact, picks a citation or talks to a model.
@@ -88,11 +88,13 @@ export function apply(ctx, rawConfig) {
 
   for (const problem of configProblems(config) ?? []) logger.warn?.(`ams: ${problem}`);
 
-  // A write hook whose side LLM is missing would fail on every 记住 and every checkpoint, so it
-  // is turned off here — once, with the reason — instead of being retried every turn.
+  // A write whose side LLM is missing would fail on every 记住 and attempt an extraction on
+  // every turn, so the derivation is turned off here — once, with the reason — instead of being
+  // retried every turn. The turn *records* still happen: they need no model, and the text they
+  // keep is what `ams ingest --extract` derives from later.
   if (!(config.ams.llmEndpoint && config.ams.llmModel)) {
     config.remember.enabled = false;
-    config.checkpoint.enabled = false;
+    config.turns.extract = false;
   }
 
   const entries = serverEntries(config);
@@ -121,8 +123,9 @@ export function apply(ctx, rawConfig) {
 
   logger.info?.(
     `ams: memory at ${config.server.db}, project fence "${config.project.id || config.project.scope}" `
-      + `(brief ${onOff(config.brief.enabled)}, checkpoint ${config.checkpoint.enabled ? (config.checkpoint.onTurn ? 'turn+compaction' : 'compaction') : 'off'}, `
-      + `记住 ${onOff(config.remember.enabled)}), user profile at ${profilePath}`,
+      + `(brief ${onOff(config.brief.enabled)}, turns ${config.turns.enabled ? (config.turns.extract ? 'recorded+extracted' : 'recorded only') : 'off'}, `
+      + `snapshot ${onOff(config.snapshot.enabled)}, 记住 ${onOff(config.remember.enabled)}), `
+      + `records beside the database, user profile at ${profilePath}`,
   );
 
   // The user profile tool is registered asynchronously because `@deepseek-ai/dsh-tools` is

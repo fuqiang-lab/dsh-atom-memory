@@ -25,8 +25,8 @@ side LLM; ``forget`` erases content. Reading memory must not require the ability
 ``tools/list`` advertises writes only when the server was started with ``--allow-write``, and
 ``tools/call`` refuses them by name otherwise. A caller that filters the list but forgets the
 call is not a defence, and a client that ignores ``tools/list`` entirely is common enough to
-assume. ``--tools`` narrows the catalogue further, which is how the DSH plugin serves the two
-hook tools on a connection where ``memory_forget`` does not exist at all.
+assume. ``--tools`` narrows the catalogue further, which is how the DSH plugin serves the hook
+writes on a connection where ``memory_forget`` does not exist at all.
 
 **Errors are protocol errors, not exits.** Bad JSON, an unknown method, a missing parameter and
 a tool that raised are four different things, and each answers with the JSON-RPC code that says
@@ -43,9 +43,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import logging
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -53,15 +55,18 @@ from pathlib import Path
 
 from ams import governance, qlog, views
 from ams.answering import answer as answer_query
-from ams.blocks import Block, block_hash, segment_session, verify_offsets
+from ams.blocks import Block, Role, block_hash, segment_session, verify_offsets
+from ams.brief import CHECKPOINT_EXTRACTOR, compose_brief
 from ams.config import Config
 from ams.consistency import audit
 from ams.errors import AmsError, ConfigError
 from ams.llm import SideLlmClient
 from ams.models.fact import AttributedTo, FactSource, FactType
+from ams.extract import Extractor, locate_quote
 from ams.reflect import consolidate_and_save, next_step
+from ams.session_record import SessionRecord
 from ams.storage.db import open_database
-from ams.store import FactStore, build_fact, record_edge
+from ams.store import FactStore, build_fact
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +130,16 @@ class Param:
     maximum: float | None = None
 
     def schema(self) -> dict[str, object]:
-        body: dict[str, object] = {"type": self.type, "description": self.description}
+        # ``messages`` is a shape, not a JSON primitive: it is declared as an array of the one
+        # object this server accepts (see ``_coerce_messages``).
+        if self.type == "messages":
+            body: dict[str, object] = {
+                "type": "array",
+                "description": self.description,
+                "items": dict(_MESSAGE_ITEM),
+            }
+        else:
+            body = {"type": self.type, "description": self.description}
         if self.enum:
             body["enum"] = list(self.enum)
         if self.default is not None:
@@ -234,7 +248,55 @@ def _coerce(tool: str, param: Param, value: object) -> object:
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise McpError(INVALID_PARAMS, f"{where}: expected an array of strings")
         return value
+    if param.type == "messages":
+        return _coerce_messages(where, value)
     raise McpError(INTERNAL_ERROR, f"{where}: declared type {param.type!r} is not implemented")
+
+
+#: One conversation message, as the hook writes accept it. Exported into ``inputSchema`` so a
+#: client reads the same shape this server enforces.
+_MESSAGE_ITEM: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "role": {"type": "string", "enum": ["user", "assistant"]},
+        "text": {"type": "string"},
+    },
+    "required": ["role", "text"],
+    "additionalProperties": False,
+}
+
+
+def _coerce_messages(where: str, value: object) -> list[dict[str, str]]:
+    """A conversation excerpt: role-tagged text, and nothing else.
+
+    Tool output, reasoning and framework messages are refused by *shape*. That is the design
+    decision, written where a caller will hit it: a tool result is reproducible from the
+    repository and a sentence is not, so the record holds only what a later reader could not
+    reconstruct. Recording process context is therefore a schema change someone has to argue
+    for, not a keyword a caller can slip in.
+    """
+    if not isinstance(value, list):
+        raise McpError(INVALID_PARAMS, f"{where}: expected an array of {{role, text}} objects")
+    out: list[dict[str, str]] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise McpError(
+                INVALID_PARAMS, f"{where}[{index}]: expected an object with role and text"
+            )
+        unknown = sorted(set(item) - {"role", "text"})
+        if unknown:
+            raise McpError(INVALID_PARAMS, f"{where}[{index}]: unknown key(s) {', '.join(unknown)}")
+        role = item.get("role")
+        text = item.get("text")
+        if role not in ("user", "assistant"):
+            raise McpError(
+                INVALID_PARAMS,
+                f"{where}[{index}].role: must be one of user, assistant; got {role!r}",
+            )
+        if not isinstance(text, str):
+            raise McpError(INVALID_PARAMS, f"{where}[{index}].text: expected a string")
+        out.append({"role": str(role), "text": text})
+    return out
 
 
 # ----------------------------------------------------------------- tool bodies
@@ -249,16 +311,22 @@ class MemoryTools:
     ``repair()`` is idempotent precisely so it can be called from a long-lived reader.
 
     ``tools`` narrows the catalogue to the named tools. It exists for the DSH plugin's hook
-    server, which must expose *only* ``hook_remember`` and ``hook_checkpoint``: a server that
-    can erase memory (``memory_forget``) should not be reachable at all from the agent, and
-    ``--allow-write`` alone would make every write tool reachable on the connection the hooks
-    use. An unknown name is a startup failure rather than a silent omission, because a typo
-    here would remove a capability the plugin depends on without any visible symptom.
+    server, which must expose *only* the hook writes (``hook_remember``, ``hook_turn``,
+    ``hook_snapshot``): a server that can erase memory (``memory_forget``) should not be
+    reachable at all from the agent, and ``--allow-write`` alone would make every write tool
+    reachable on the connection the hooks use. An unknown name is a startup failure rather than
+    a silent omission, because a typo here would remove a capability the plugin depends on
+    without any visible symptom.
+
+    ``session_root`` is where the L0 session records are appended. ``None`` means "beside the
+    database", which is what keeps a citation's ``sessions/…`` path resolvable by whoever moved
+    the ``.sqlite3``.
     """
 
     store: FactStore
     allow_write: bool = False
     tools: tuple[str, ...] | None = None
+    session_root: Path | None = None
 
     # ---------------------------------------------------------------- read
 
@@ -410,24 +478,28 @@ class MemoryTools:
             raise McpError(INVALID_PARAMS, "memory_ingest: project must not be blank")
 
         source_path = Path(path) if path else None
+        session = session_id or (source_path.stem if source_path is not None else "inline")
         if source_path is not None:
             if not source_path.is_file():
                 raise McpError(
                     RESOURCE_NOT_FOUND, f"memory_ingest: no such session file: {source_path}"
                 )
             body = source_path.read_text(encoding="utf-8")
+            blocks = segment_session(body, session, file_path=source_path.as_posix())
+            try:
+                verify_offsets(body, blocks)
+            except ValueError as exc:  # pragma: no cover - defensive: segmentation is tested
+                raise McpError(INTERNAL_ERROR, f"memory_ingest: {exc}") from exc
             file_name = source_path.as_posix()
-            session = session_id or source_path.stem
         else:
+            # Text has no file behind it, so the record *becomes* the file: a citation has to
+            # name something an operator can open, and this path used to invent a name instead.
             body = text
-            file_name = f"sessions/{session_id or 'inline'}.md"
-            session = session_id or "inline"
-
-        blocks = segment_session(body, session, file_path=file_name)
-        try:
-            verify_offsets(body, blocks)
-        except ValueError as exc:  # pragma: no cover - defensive: segmentation is tested
-            raise McpError(INTERNAL_ERROR, f"memory_ingest: {exc}") from exc
+            write = self._record(project, session).write_document(
+                marker=f"ingest={_digest(text)}", body=text
+            )
+            blocks = list(write.blocks)
+            file_name = write.file_path
 
         payload: dict[str, object] = {
             "blocks": len(blocks),
@@ -442,14 +514,11 @@ class MemoryTools:
                 "(needs AMS_SIDE_LLM_ENDPOINT and AMS_SIDE_LLM_MODEL)"
             )
             return payload
-        from ams.extract import Extractor
-        from ams.llm import SideLlmClient
-
-        config = Config.from_env(db_path=self.store.db.path)
-        extractor = Extractor(SideLlmClient(config.llm, db=self.store.db), self.store)
-        stored = 0
-        for block in blocks:
-            stored += len(extractor.extract_block(block, project_id=project).stored)
+        stored, rejected, error = self._extract(blocks, project)
+        if error:
+            raise AmsError(f"memory_ingest: {error}")
+        payload.update({"extracted": True, "stored": stored, "rejected": rejected})
+        return payload
         payload["extracted"] = True
         payload["stored"] = stored
         return payload
@@ -544,23 +613,38 @@ class MemoryTools:
     ) -> dict[str, object]:
         """Store the facts one explicit user instruction states.
 
-        The instruction arrives as text and is *segmented here*, so the citation AMS stores
-        points at real character offsets in a real block rather than at a string the caller
-        made up. That is the same provenance rule ``memory_remember`` enforces, applied to the
-        one path where the caller has no block id to offer.
+        The instruction is appended to the session's L0 record *first* and extracted second, so
+        the citation names a block in a file an operator can open. The order is also the failure
+        policy: an extraction error leaves the record intact, and re-running the extractor later
+        (``ams ingest --extract``) derives the facts from the text instead of from a model's
+        memory of the text.
 
-        Extraction goes through the side LLM (``extract_facts``) inside this process. The point
-        of the split is G2: the session model may say *when* the user asked to remember, never
-        *what* the memory will hold, and never gets to run the extractor itself.
+        Extraction is the side LLM's job, inside this process. G2 in one line: the session model
+        may say *when* to remember, never *what* the memory holds.
         """
         instruction = instruction.strip()
         if not instruction:
             raise McpError(INVALID_PARAMS, "hook_remember: instruction must not be blank")
         if not project.strip():
             raise McpError(INVALID_PARAMS, "hook_remember: project must not be blank")
-        block, offset = self._segment_instruction(instruction, session_id)
-        file_path = _REMEMBER_FILE
-        day = _day_from(at)
+
+        write = self._record(project, session_id).write_round(
+            marker=f"remember={_digest(instruction)}",
+            sections=[(Role.USER, instruction)],
+            at=at,
+        )
+        block = write.blocks[0]
+        # The instruction is the quote. ``locate_quote`` finds it inside the block and returns
+        # file-absolute offsets, which is the only shape a citation stores; a block that somehow
+        # does not contain it falls back to the block's own range rather than to a made-up one.
+        start, end = locate_quote(block, instruction) or (block.char_start, block.char_end)
+        source = FactSource(
+            file_path=write.file_path,
+            block_id=block.block_id,
+            block_hash=block.block_hash,
+            char_start=start,
+            char_end=end,
+        )
 
         extracted = self._ask_side_llm_json(
             "extract_facts",
@@ -582,13 +666,6 @@ class MemoryTools:
             statement = str(proposal.get("statement") or "").strip()
             if not statement:
                 continue
-            source = FactSource(
-                file_path=file_path,
-                block_id=block.block_id,
-                block_hash=block.block_hash,
-                char_start=offset,
-                char_end=offset + len(instruction),
-            )
             written = self.store.add(
                 build_fact(
                     statement=statement,
@@ -598,137 +675,161 @@ class MemoryTools:
                     # Never the session model: the instruction is the user's, and the
                     # attribution is part of the dedup key (§3.2).
                     attributed_to=_lenient_attribution(proposal.get("attributed_to")),
-                    valid_from=day,
+                    valid_from=_day_from(at),
                     confidence=0.8,
                     extractor_version="hook_remember_v1",
                 )
             )
-            stored.append(
-                {
-                    "fact_id": written.fact.fact_id,
-                    "statement": written.fact.statement,
-                    "status": written.status,
-                    "contradiction_with": list(written.contradiction_with),
-                }
-            )
+            stored.append(_stored(written))
+
         return {
             "stored": stored,
-            "block_id": block.block_id,
-            "file_path": file_path,
             "instruction": instruction,
+            "file_path": write.file_path,
+            "block_id": block.block_id,
+            "round": write.round_index,
+            "appended": write.appended,
         }
 
-    def hook_checkpoint(
+    def hook_turn(
+        self,
+        project: str,
+        session_id: str,
+        turn: int,
+        messages: list[dict[str, str]],
+        at: str = "",
+        extract: bool = True,
+    ) -> dict[str, object]:
+        """Record one settled turn: what the human asked and what the assistant concluded.
+
+        ``messages`` is conversation only — the schema refuses a role other than ``user`` or
+        ``assistant`` — because a tool result is reproducible from the repository and a sentence
+        is not. The record holds exactly what a later reader could not reconstruct.
+
+        Idempotent on ``turn``: a retried hook finds its own marker in the file and returns the
+        blocks it already wrote, so a harness retry does not duplicate a round the next reader
+        would see twice.
+        """
+        if not project.strip():
+            raise McpError(INVALID_PARAMS, "hook_turn: project must not be blank")
+        sections = _sections_from(messages)
+        if not sections:
+            # A turn of nothing but tool calls has no conversation to record, and that is an
+            # answer rather than a failure: refusing it would make the plugin log an error on
+            # every tool-only turn.
+            return {"appended": False, "skipped": "the turn held no conversation text"}
+        write = self._record(project, session_id).write_round(
+            marker=f"turn={int(turn)}",
+            sections=sections,
+            at=at,
+        )
+        payload: dict[str, object] = {
+            "file_path": write.file_path,
+            "round": write.round_index,
+            "blocks": list(write.block_ids),
+            "appended": write.appended,
+            "turns": len([message for message in messages if message["role"] == "user"]),
+        }
+        if not extract:
+            payload["extracted"] = False
+            payload["note"] = "recorded; no facts derived (call with extract=true or run ingest)"
+            return payload
+        stored, rejected, error = self._extract(write.blocks, project)
+        payload.update({"extracted": not error, "stored": stored, "rejected": rejected})
+        if error:
+            payload["error"] = error
+        return payload
+
+    def hook_snapshot(
         self,
         project: str,
         session_id: str,
         reason: str,
-        digest: str = "",
-        users: int = 0,
+        messages: list[dict[str, str]],
         at: str = "",
+        extract: bool = False,
     ) -> dict[str, object]:
-        """Write one checkpoint note for a session, composing it from the transcript tail.
+        """Append the pre-compaction snapshot of the visible conversation.
 
-        ``digest`` is the verbatim tail the plugin selected. Handing AMS the tail rather than a
-        finished note keeps the note's shape a decision made once (§10's prompt version), and
-        keeps the side LLM inside this process (G2) instead of in the plugin.
+        The plugin copies the messages synchronously in its ``compaction/start`` listener and
+        hands them here afterwards, so a slow write cannot lose text the surface is about to
+        replace.
 
-        The note is stored as one fact whose *statement* is a stable signature. A checkpoint
-        restated verbatim on a later turn would otherwise merge into the earlier row through
-        AMS's own dedup, and the merge would hide the fact that the session moved on.
+        One fact always lands — a signature naming the checkpoint — so the next session's brief
+        finds the snapshot without searching, and so the graph itself shows that a compaction
+        happened. Extraction is off by default: the turn records of the same span already
+        produced those facts, and paying the side LLM twice for one span is how a snapshot stops
+        being cheap enough to take on every compaction.
         """
         if not project.strip():
-            raise McpError(INVALID_PARAMS, "hook_checkpoint: project must not be blank")
-        if not digest.strip():
-            raise McpError(INVALID_PARAMS, "hook_checkpoint: digest must not be blank")
-        reason_label = reason.strip() or "turn"
-        day = _day_from(at)
-
-        blocks = segment_session(digest, session_id or "checkpoint", file_path=_CHECKPOINT_FILE)
-        if not blocks:
-            raise AmsError("hook_checkpoint: the digest segmented into no blocks")
-        try:
-            verify_offsets(digest, blocks)
-        except ValueError as exc:  # pragma: no cover - defensive: segmentation is tested
-            raise McpError(INTERNAL_ERROR, f"hook_checkpoint: {exc}") from exc
-
-        note = self._ask_side_llm_text(
-            "summarise_cluster",
-            CHECKPOINT_PROMPT_VERSION,
-            CHECKPOINT_SYSTEM,
-            json.dumps(
-                {
-                    "project": project,
-                    "session_id": session_id,
-                    "reason": reason_label,
-                    "user_turns": users,
-                    "transcript": digest,
-                },
-                ensure_ascii=False,
-            ),
-            max_tokens=900,
+            raise McpError(INVALID_PARAMS, "hook_snapshot: project must not be blank")
+        sections = _sections_from(messages)
+        if not sections:
+            return {"appended": False, "skipped": "the visible conversation held no text"}
+        label = (reason or "compaction").strip()
+        marker = f"snapshot={label}@{at.strip() or _digest(_plain(messages))}"
+        write = self._record(project, session_id).write_round(
+            marker=marker,
+            sections=sections,
+            at=at,
         )
 
+        humans = len(
+            [message for message in messages if message["role"] == "user" and message["text"].strip()]
+        )
         sources = tuple(
             FactSource(
-                file_path=_CHECKPOINT_FILE,
+                file_path=write.file_path,
                 block_id=block.block_id,
                 block_hash=block.block_hash,
                 char_start=block.char_start,
                 char_end=block.char_end,
             )
-            for block in blocks
+            for block in write.blocks
         )
-        attributed = AttributedTo.USER if users > 0 else AttributedTo.AGENT
         written = self.store.add(
             build_fact(
-                statement=_checkpoint_signature(project, session_id, reason_label, users),
+                statement=_snapshot_signature(project, session_id, label, humans, at),
                 sources=sources,
                 project_id=project,
                 fact_type=FactType.PROGRESS,
-                attributed_to=attributed,
-                valid_from=day,
+                attributed_to=AttributedTo.USER if humans else AttributedTo.AGENT,
+                valid_from=_day_from(at),
                 confidence=0.7,
-                extractor_version="hook_checkpoint_v1",
+                extractor_version=CHECKPOINT_EXTRACTOR,
             )
         )
-        note_id = ""
-        if note.strip():
-            note_written = self.store.add(
-                build_fact(
-                    statement=note.strip(),
-                    sources=sources,
-                    project_id=project,
-                    fact_type=FactType.PROGRESS,
-                    attributed_to=AttributedTo.AGENT,
-                    valid_from=day,
-                    confidence=0.6,
-                    extractor_version=CHECKPOINT_PROMPT_VERSION,
-                )
-            )
-            note_id = note_written.fact.fact_id
-            record_edge(
-                self.store,
-                src_fact=written.fact.fact_id,
-                dst_fact=note_id,
-                etype="derived_from",
-                confidence=1.0,
-                created_by="hook_checkpoint_v1",
-            )
-        return {
-            "fact_id": written.fact.fact_id,
-            "note_fact_id": note_id,
-            "status": written.status,
-            "blocks": [block.block_id for block in blocks],
+        payload: dict[str, object] = {
+            "file_path": write.file_path,
+            "round": write.round_index,
+            "blocks": list(write.block_ids),
+            "appended": write.appended,
+            "checkpoint_fact_id": written.fact.fact_id,
             "signature": written.fact.statement,
-            "note_chars": len(note),
+            "extracted": False,
         }
+        if extract:
+            stored, rejected, error = self._extract(write.blocks, project)
+            payload.update({"extracted": not error, "stored": stored, "rejected": rejected})
+            if error:
+                payload["error"] = error
+        return payload
 
+    def hook_brief(self, project: str, recent: int = 5, related: int = 5) -> dict[str, object]:
+        """The startup brief: active tasks, recent work, one hop, the latest checkpoint.
+
+        The only read tool that answers without a question. :mod:`ams.brief` says why recency
+        plus the graph is the right ordering when no query exists yet; this is the transport.
+        """
+        if not project.strip():
+            raise McpError(INVALID_PARAMS, "hook_brief: project must not be blank")
+        return compose_brief(self.store, project, recent_limit=recent, related_limit=related)
     def hook_extract(self, project: str, instruction: str) -> dict[str, object]:
         """Run only the side-LLM half of ``hook_remember``: facts for one instruction.
 
-        Separated so a caller can inspect what the extractor produced before any write. It
-        writes nothing, which is also what lets the read-only server carry it.
+        Separated so a caller can inspect what the extractor produced before any write, and so
+        an operator can answer "would this instruction be stored at all" without touching the
+        record. It writes nothing, which is also what lets the read-only server carry it.
         """
         if not instruction.strip():
             raise McpError(INVALID_PARAMS, "hook_extract: instruction must not be blank")
@@ -742,61 +843,40 @@ class MemoryTools:
             ),
         )
 
-    def hook_summarise(
-        self,
-        project: str,
-        digest: str,
-        reason: str = "turn",
-        session_id: str = "",
-        users: int = 0,
-    ) -> dict[str, object]:
-        """Run only the side-LLM half of ``hook_checkpoint``: one note, nothing written."""
-        if not digest.strip():
-            raise McpError(INVALID_PARAMS, "hook_summarise: digest must not be blank")
-        text = self._ask_side_llm_text(
-            "summarise_cluster",
-            CHECKPOINT_PROMPT_VERSION,
-            CHECKPOINT_SYSTEM,
-            json.dumps(
-                {
-                    "project": project,
-                    "session_id": session_id,
-                    "reason": reason,
-                    "user_turns": users,
-                    "transcript": digest.strip(),
-                },
-                ensure_ascii=False,
-            ),
-            max_tokens=900,
-        )
-        return {"note": text, "prompt_version": CHECKPOINT_PROMPT_VERSION}
-
     # ------------------------------------------------------------ hook utils
 
-    def _segment_instruction(self, instruction: str, session_id: str) -> tuple[Block, int]:
-        """Wrap one instruction in the session shape the segmenter expects.
+    def _record(self, project: str, session_id: str) -> SessionRecord:
+        """The L0 file the hooks append to.
 
-        A bare question string segments into a single unattributed block whose offsets are
-        the wrapper's, not the caller's — so the offset into the *original* instruction is
-        found in the wrapper and returned alongside the block.
+        Beside the database unless :class:`MemoryTools` was given a root: one directory holds
+        the memory and the text it was derived from, which is what makes a citation like
+        ``sessions/global/<session>.md`` resolvable by the same operator who moved the ``.sqlite3``.
         """
-        wrapped = f"# Round 1\n\n## User\n\n{instruction}\n"
-        blocks = segment_session(wrapped, session_id or "remember", file_path=_REMEMBER_FILE)
-        if not blocks:
-            raise AmsError("hook_remember: the instruction segmented into no blocks")
+        root = self.session_root or _default_records_root(self.store.db.path)
+        return SessionRecord(root, project, session_id)
+
+    def _extract(self, blocks: Sequence[Block], project: str) -> tuple[int, int, str]:
+        """Derive facts from one written round: ``(stored, rejected, error)``.
+
+        The record is already on disk when this runs, so an extraction failure means "the facts
+        will be derived later", not "the turn was lost". Raising would make the plugin log a
+        failed write that actually succeeded — and the retry would find the marker, skip the
+        record, and conclude memory is broken.
+        """
         try:
-            verify_offsets(wrapped, blocks)
-        except ValueError as exc:  # pragma: no cover - defensive: segmentation is tested
-            raise McpError(INTERNAL_ERROR, f"hook_remember: {exc}") from exc
-        offset = wrapped.index(instruction)
+            extractor = Extractor(self._side_llm(), self.store)
+        except (ConfigError, AmsError) as exc:
+            return 0, 0, str(exc)
+        stored = 0
+        rejected = 0
         for block in blocks:
-            if block.char_start <= offset and offset + len(instruction) <= block.char_end:
-                return block, offset
-        # The segmenter split the instruction across blocks: cite the smaller of the two
-        # instead of a range that crosses them, because a cross-block range cannot be quoted
-        # back out of one block.
-        first = blocks[0]
-        return first, first.char_start
+            try:
+                report = extractor.extract_block(block, project_id=project)
+            except Exception as exc:  # noqa: BLE001 - the record is safe; report the refusal
+                return stored, rejected, f"{type(exc).__name__}: {exc}"
+            stored += len(report.stored)
+            rejected += sum(report.rejected.values())
+        return stored, rejected, ""
 
     def _side_llm(self) -> SideLlmClient:
         """The client for one call, built from the environment this process was given.
@@ -806,23 +886,6 @@ class MemoryTools:
         """
         config = Config.from_env(db_path=self.store.db.path)
         return SideLlmClient(config.llm, db=self.store.db)
-
-    def _ask_side_llm_text(
-        self,
-        purpose: str,
-        prompt_version: str,
-        system: str,
-        user: str,
-        *,
-        max_tokens: int | None = None,
-    ) -> str:
-        return self._side_llm().complete(
-            purpose=purpose,
-            system=system,
-            user=user,
-            prompt_version=prompt_version,
-            max_tokens=max_tokens,
-        ).text
 
     def _ask_side_llm_json(
         self, purpose: str, prompt_version: str, system: str, user: str
@@ -903,27 +966,71 @@ def _day_from(at: str) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime())
 
 
-def _checkpoint_signature(project: str, session_id: str, reason: str, users: int) -> str:
-    """The stable sentence a checkpoint is deduped on.
+def _snapshot_signature(
+    project: str, session_id: str, reason: str, users: int, at: str
+) -> str:
+    """The sentence a compaction snapshot is stored as.
 
-    Every part is chosen to be stable for one checkpoint and different between two: the
-    project isolates the fence, the session names the run, the reason separates a forced
-    pre-compaction write from a periodic one in the same session, and the user-turn count
-    makes a later checkpoint in the same session a new fact rather than a merge.
+    Stable for one snapshot and different between two: the project fences it, the session names
+    the run, the reason says which kind of copy this is, the user-turn count says how much
+    conversation it covers, and the timestamp makes a second snapshot in the same session a new
+    fact rather than a merge into the first.
     """
-    return f"检查点 {project} 会话{session_id or 'inline'} {reason} 第{users}轮"
+    stamp = (at or "").strip() or "-"
+    return f"检查点 {project} 会话{session_id or 'inline'} {reason} 第{users}轮 {stamp}"
 
 
-#: Prompts live here rather than in the plugin: they describe what AMS stores, and the same
-#: AMS can be driven by a CLI, a script or another harness. The plugin supplies the tail; the
-#: shape of the note is AMS's.
-CHECKPOINT_PROMPT_VERSION = "checkpoint_v1"
+def _sections_from(messages: Sequence[dict[str, str]]) -> list[tuple[Role, str]]:
+    """Turn a ``{role, text}`` excerpt into role sections the segmenter reads back.
 
-#: Pseudo file paths for the two hook writes. A fact's provenance must name a file, and a hook
-#: write has no session file on disk; these are stable, greppable and obviously synthetic, so
-#: an operator reading a citation is never misled into looking for them.
-_REMEMBER_FILE = "sessions/remember.md"
-_CHECKPOINT_FILE = "sessions/checkpoint.md"
+    Blank messages are dropped here; consecutive same-role sections are merged by
+    :func:`ams.session_record._render_sections`, which owns the file format.
+    """
+    return [
+        (Role(message["role"]), message.get("text") or "")
+        for message in messages
+        if (message.get("text") or "").strip()
+    ]
+
+
+def _plain(messages: Sequence[dict[str, str]]) -> str:
+    """The excerpt as one string, for identifying a write that arrived without a timestamp."""
+    return "\n".join(message.get("text", "") for message in messages)
+
+
+def _digest(text: str) -> str:
+    """A short stable id for a piece of text: the dedupe key a retried write is matched on."""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:12]
+
+
+def _stored(written: object) -> dict[str, object]:
+    """One write, as a hook reports it back to the plugin."""
+    fact = written.fact  # type: ignore[attr-defined]
+    return {
+        "fact_id": fact.fact_id,
+        "statement": fact.statement,
+        "status": written.status,  # type: ignore[attr-defined]
+        "contradiction_with": list(written.contradiction_with),  # type: ignore[attr-defined]
+    }
+
+
+_SCRATCH_RECORDS: Path | None = None
+
+
+def _default_records_root(db_path: Path) -> Path:
+    """Where session records live when the caller does not say: beside the database.
+
+    An in-memory database has no directory to sit in, so it gets a scratch one for the life of
+    the process. Writing records next to the *working directory* instead would leave stray
+    ``sessions/`` trees wherever a test or a `dsh` command happened to run.
+    """
+    global _SCRATCH_RECORDS
+    if db_path.name != ":memory:":
+        return db_path.parent
+    if _SCRATCH_RECORDS is None:
+        _SCRATCH_RECORDS = Path(tempfile.mkdtemp(prefix="ams-session-records-"))
+    return _SCRATCH_RECORDS
+
 
 EXTRACT_SYSTEM = """你从用户指令里抽取要记住的原子事实。
 
@@ -937,25 +1044,8 @@ EXTRACT_SYSTEM = """你从用户指令里抽取要记住的原子事实。
 只输出 JSON：
 {"facts": [{"statement": "…", "fact_type": "progress|plan|blocker|decision|risk|discussion", "attributed_to": "user|agent"}]}"""
 
-CHECKPOINT_SYSTEM = """你在会话即将压缩之前，把这次会话写成一条"检查点笔记"，供下一次会话（或压缩之后）恢复上下文。
-
-只写后一次会话无法从代码、提交记录或文档里自己看出来的东西。规则：
-
-1. 不写寒暄、不写工具调用过程、不重述用户已经说过的话。
-2. 写具体的决定、被否掉的方案及原因、当天踩到的坑、还悬着的问题。
-3. 每条一到两句话，可以带文件/函数/命令名作为锚点。
-4. 拿不准的事标"未验证"，不要写成结论。
-5. 总长不超过 400 字。
-
-严格按下面的标题输出，标题用中文，没有内容的章节写"无"：
-## 进展
-## 决定
-## 坑与修正
-## 悬而未决
-## 下一步"""
 
 
-# ----------------------------------------------------------------- the catalog
 
 _PROJECT = Param(
     "project",
@@ -1175,13 +1265,13 @@ def build_tools(tools: MemoryTools) -> list[Tool]:
         # The hook surface. Named apart from ``memory_*`` on purpose: a ``memory_`` tool is
         # offered to the model, and these are offered to the DSH plugin's hooks, which decide
         # *when* a write happens so the session model never has to. Serving them on their own
-        # server (``--tools hook_remember,hook_checkpoint``) is what keeps a write capability
-        # unreachable by the agent.
+        # server (``--tools hook_remember,hook_turn,hook_snapshot``) is what keeps a write
+        # capability unreachable by the agent.
         Tool(
             "hook_remember",
             "Store the facts one explicit user instruction states. The instruction is "
-            "segmented for provenance and extracted by the side LLM inside this server; the "
-            "caller supplies the instruction, never the facts. Writes.",
+            "appended to the session record and extracted by the side LLM inside this server; "
+            "the caller supplies the instruction, never the facts. Writes.",
             (
                 _PROJECT,
                 Param("session_id", "string", "Session that holds the instruction.", required=True),
@@ -1192,20 +1282,68 @@ def build_tools(tools: MemoryTools) -> list[Tool]:
             writes=True,
         ),
         Tool(
-            "hook_checkpoint",
-            "Write one checkpoint note for a session about to lose its context. The tail is "
-            "summarised by the side LLM in this server; what lands is a signature fact plus "
-            "the note, both citing the tail's blocks. Writes.",
+            "hook_turn",
+            "Record one settled turn: the human's requests and the assistant's conclusions, "
+            "appended to the session record and then extracted. Tool output and reasoning are "
+            "refused by shape — the record is conversation. Idempotent per turn. Writes.",
             (
                 _PROJECT,
-                Param("session_id", "string", "Session being checkpointed.", required=True),
-                Param("reason", "string", "turn / threshold / compaction.", required=True),
-                Param("digest", "string", "Verbatim transcript tail to summarise.", default=""),
-                Param("users", "integer", "User turns the session has had.", default=0),
+                Param("session_id", "string", "Session the turn belongs to.", required=True),
+                Param("turn", "integer", "Turn number, the idempotency key.", required=True),
+                Param(
+                    "messages",
+                    "messages",
+                    "The turn as [{role, text}]: user and assistant text only.",
+                    required=True,
+                ),
                 Param("at", "string", "ISO timestamp of the write.", default=""),
+                Param(
+                    "extract",
+                    "boolean",
+                    "Derive facts from the new blocks through the side LLM.",
+                    default=True,
+                ),
             ),
-            tools.hook_checkpoint,
+            tools.hook_turn,
             writes=True,
+        ),
+        Tool(
+            "hook_snapshot",
+            "Append the pre-compaction snapshot of the visible conversation and one fact that "
+            "names the checkpoint. Called after the plugin has copied the messages, so a slow "
+            "write cannot lose text the surface is about to replace. Writes.",
+            (
+                _PROJECT,
+                Param("session_id", "string", "Session being snapshotted.", required=True),
+                Param("reason", "string", "Why the snapshot is being taken.", default="compaction"),
+                Param(
+                    "messages",
+                    "messages",
+                    "The visible conversation as [{role, text}].",
+                    required=True,
+                ),
+                Param("at", "string", "ISO timestamp of the write.", default=""),
+                Param(
+                    "extract",
+                    "boolean",
+                    "Derive facts from the snapshot too. Off by default: the turn records of the "
+                    "same span already did.",
+                    default=False,
+                ),
+            ),
+            tools.hook_snapshot,
+            writes=True,
+        ),
+        Tool(
+            "hook_brief",
+            "The startup brief for one project: active tasks, recent work, one-hop context and "
+            "the latest checkpoint. The only tool that answers without a query. Writes nothing.",
+            (
+                _PROJECT,
+                Param("recent", "integer", "How many recent facts to include.", default=5),
+                Param("related", "integer", "How many one-hop neighbours to include.", default=5),
+            ),
+            tools.hook_brief,
         ),
         Tool(
             "hook_extract",
@@ -1216,19 +1354,6 @@ def build_tools(tools: MemoryTools) -> list[Tool]:
                 Param("instruction", "string", "The user's instruction, verbatim.", required=True),
             ),
             tools.hook_extract,
-        ),
-        Tool(
-            "hook_summarise",
-            "The side-LLM half of hook_checkpoint: one checkpoint note over a tail. Writes "
-            "nothing.",
-            (
-                _PROJECT,
-                Param("digest", "string", "Transcript tail to summarise.", required=True),
-                Param("reason", "string", "turn / threshold / compaction.", default="turn"),
-                Param("session_id", "string", "Session being checkpointed.", default=""),
-                Param("users", "integer", "User turns the session has had.", default=0),
-            ),
-            tools.hook_summarise,
         ),
     ]
 
@@ -1465,6 +1590,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--db", default="ams.sqlite3", help="SQLite file to serve")
     parser.add_argument(
+        "--session-root",
+        default="",
+        metavar="DIR",
+        help=(
+            "where the L0 session records are appended (default: beside --db, as "
+            "DIR/sessions/<project>/<session>.md)"
+        ),
+    )
+    parser.add_argument(
         "--allow-write",
         action="store_true",
         help="enable tools that write memory (default: read-only)",
@@ -1510,6 +1644,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     FactStore(database),
                     allow_write=args.allow_write,
                     tools=selected or None,
+                    session_root=Path(args.session_root) if args.session_root else None,
                 ),
                 server_version=_version(),
             )

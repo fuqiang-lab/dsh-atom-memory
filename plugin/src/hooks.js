@@ -1,41 +1,49 @@
 /**
- * The three hooks, wired to DSH's events.
+ * The four hooks, wired to DSH's session lifecycle.
  *
  * | trigger | DSH signal | what happens |
  * |---|---|---|
- * | 会话启动 | `agent/created` | recall + next step -> one framed brief, injected on the first step |
- * | 轮次稳定 / 压缩之前 | `agent/turn-stopping`, `session/event` (`compaction/start`) | a snapshot of the span is written as a checkpoint |
- * | 用户说「记住…」 | `agent/pre-step` | the instruction goes to AMS, which extracts and stores it |
+ * | 会话启动 | `agent/created` | recall the brief (active tasks, recent work, one hop, last checkpoint) and inject it |
+ * | 轮次稳定 | `agent/turn-stopping` | record the turn: the human's request and what the assistant concluded |
+ * | 压缩之前 | `session/event` (`compaction/start`) | copy the visible conversation synchronously, append a snapshot afterwards |
+ * | 用户说「记住…」 | `user/message` (seen at `agent/pre-step`) | nudge the model to call `memory_add`, which does the write |
  *
- * Everything in this file is DSH-facing and deliberately thin. What belongs *in* the note, and
- * what a fact means, are AMS's decisions; this decides *when*, for which session, and what
- * happens when AMS is not there.
+ * Everything in this file is DSH-facing and deliberately thin. What belongs *in* a record, and
+ * what a fact means, are AMS's decisions; this decides *when*, for which session, and what happens
+ * when AMS is not there.
  *
- * ## Failure policy, identical for all three
+ * ## Two shapes of "record this now"
  *
- * A hook never fails the thing it is hooked to. A turn that cannot checkpoint is a lost note,
- * not a lost turn; a session whose memory server is down starts without memory. Both are
- * recorded, because the one failure mode a memory plugin cannot have is quietly doing nothing.
+ * A turn record and a compaction snapshot both start with a **synchronous copy** of
+ * `deriveMessages()`, because the surface can be replaced or compacted while the write is in
+ * flight and the text being written about is exactly the text that would disappear. Only the write
+ * itself is asynchronous, and it goes through the per-session queue.
+ *
+ * ## Failure policy, identical for all four
+ *
+ * A hook never fails the thing it is hooked to. A turn that cannot be recorded is a lost record,
+ * not a lost turn; a session whose memory server is down starts without memory. Both are recorded
+ * in the session's state, because the one failure mode a memory plugin cannot have is quietly
+ * doing nothing.
  *
  * ## Why a per-session queue
  *
- * Timeline writes are never parallelised. A checkpoint and a 记住 can land on the same session
- * at the same moment, and two side-LLM calls racing on one SQLite database would turn a slow
- * write into a locked one. Each session gets one queue; different sessions stay independent.
+ * Timeline writes are never parallelised. A turn record, a snapshot and a 记住 can land on the same
+ * session at the same moment, and two side-LLM calls racing on one SQLite database would turn a
+ * slow write into a locked one. Each session gets one queue; different sessions stay independent.
  */
 
 import { randomUUID } from 'node:crypto';
 
 import {
-  checkpointSignature,
-  rememberConfirmation,
-  rememberInstructions,
+  briefAlreadyVisible,
+  conversationExcerpt,
+  nudgeAlreadyVisible,
+  rememberNudgeTarget,
   renderBrief,
-  renderCheckpoint,
-  shouldCheckpoint,
+  renderRememberNudge,
   shortId,
-  summarise,
-  transcriptTail,
+  turnExcerpt,
 } from './triggers.js';
 import { resolveProject } from './project.js';
 import {
@@ -49,9 +57,6 @@ import {
 /** The `source.kind` on every message this plugin injects. Never `user`. */
 export const SOURCE_KIND = 'atom-memory';
 
-/** How many of the newest messages are scanned for instructions on each step. */
-const SCAN_WINDOW = 24;
-
 /** Bound on the diagnostics one session can accumulate, newest kept. */
 const MAX_ERRORS = 8;
 
@@ -59,16 +64,16 @@ const MAX_ERRORS = 8;
  * One message injected into a session's context.
  *
  * Shaped rather than plain text: `inject(text)` would produce a `user`-role message with no
- * identifiable source, and a `user`-role message is what the 记住 scanner looks for. A brief
- * that quoted a stored instruction would then be written back to memory on every startup.
- * Tagging the source is what keeps "the human said this" and "this plugin said this" apart.
+ * identifiable source, and a `user`-role message is what the 记住 detector looks for. A brief that
+ * quoted a stored instruction would then cause a nudge on every startup. Tagging the source is
+ * what keeps "the human said this" and "this plugin said this" apart.
  */
-export function injectedMessage(text, form) {
+export function injectedMessage(text, form, extra = {}) {
   return Object.freeze({
     id: randomUUID(),
     role: 'user',
     content: Object.freeze([Object.freeze({ type: 'text', text })]),
-    source: Object.freeze({ kind: SOURCE_KIND, form }),
+    source: Object.freeze({ kind: SOURCE_KIND, form, ...extra }),
   });
 }
 
@@ -127,8 +132,8 @@ function messagesOf(decision, payload) {
 }
 
 /**
- * Install the hooks. Returns a handle with the two entry points a test (or a future command)
- * can call directly, plus a snapshot of what each session has done so far.
+ * Install the hooks. Returns a handle with the entry points a test (or a future command) can call
+ * directly, plus a snapshot of what each session has done so far.
  */
 export function installHooks({ ctx, config, logger = ctx.logger }) {
   // Hooks run outside a model step, so no caller signal exists to hand down; the bridge's own
@@ -148,10 +153,11 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
     if (!state) {
       state = {
         id,
-        briefDelivered: false,
-        lastCheckpointTurn: 0,
-        checkpoints: 0,
-        remembered: new Set(),
+        brief: null,
+        lastRecordedTurn: 0,
+        turns: 0,
+        snapshots: 0,
+        nudged: new Set(),
         errors: [],
       };
       sessions.set(id, state);
@@ -190,13 +196,12 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
   };
 
   const readReady = () => isConnected(ctx.mcpManager, READ_SERVER);
-  const writeReady = () =>
-    config.server.readWrite && isConnected(ctx.mcpManager, WRITE_SERVER);
+  const writeReady = () => config.server.readWrite && isConnected(ctx.mcpManager, WRITE_SERVER);
 
-  /** Inject one message, never throwing: a brief that cannot be delivered is a lost brief. */
-  const inject = (agent, text, form) => {
+  /** Inject one message, never throwing: a message that cannot be delivered is a lost message. */
+  const inject = (agent, text, form, extra = {}) => {
     try {
-      agent?.inject?.(injectedMessage(text, form));
+      agent?.inject?.(injectedMessage(text, form, extra));
       return true;
     } catch (error) {
       record(stateFor(agent), `inject (${form})`, error);
@@ -209,194 +214,194 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
   /**
    * Build and inject the startup brief.
    *
-   * Delivered on the first admitted step rather than at creation: `agent.inject` lands in the
-   * next admitted step either way, but doing the recall inside `agent/created` would make
-   * session creation wait for a database round trip, and creation is on the path the user sees.
+   * Started from `agent/created` and awaited by the first admitted step: `agent.inject` lands in
+   * the next admitted step either way, so doing the recall inside creation would only make
+   * creation wait for a database round trip on the path the user is watching. Starting it at
+   * creation and awaiting it at the first step gives the trigger the table asks for without
+   * putting a query on the user-visible path.
+   *
+   * One brief per session, and none at all when one is already in the history: a resumed session
+   * re-runs `agent/created`, and a second identical brief is context the model pays for twice.
    */
   const deliverBrief = async (agent) => {
     const state = stateFor(agent);
-    if (state.briefDelivered) return '';
-    state.briefDelivered = true;
     if (!config.brief.enabled) return '';
     if (!readReady()) {
       record(state, 'brief', 'the read-only memory server is not connected');
       return '';
     }
+    if (briefAlreadyVisible(visibleMessages(agent))) {
+      info(`brief already in ${shortId(state.id)}: not injected again`);
+      return '';
+    }
 
     const project = projectFor(agent);
     try {
-      const query = config.brief.query || '当前活跃任务、近期进展与未完成的事项';
-      const budget = { timeoutMs: config.brief.timeoutMs };
-      const [recall, nextStep] = await Promise.all([
-        bridge.call(READ_SERVER, AMS_TOOLS.recall, {
-          query,
-          project,
-          limit: config.brief.limit,
-          tokens: config.brief.tokens,
-        }, budget),
-        bridge.call(READ_SERVER, AMS_TOOLS.nextStep, { project }, budget),
-      ]);
-      const brief = renderBrief({ project, recall, nextStep, at: nowIso() });
-      if (!brief) {
-        info(`no brief for ${shortId(agent?.id)}: memory has nothing for "${project}"`);
+      const brief = await bridge.call(
+        READ_SERVER,
+        AMS_TOOLS.brief,
+        { project, recent: config.brief.limit, related: config.brief.related },
+        { timeoutMs: config.brief.timeoutMs },
+      );
+      const text = renderBrief({ project, brief, at: nowIso() });
+      if (!text) {
+        info(`no brief for ${shortId(state.id)}: memory has nothing for "${project}"`);
         return '';
       }
-      inject(agent, brief, 'brief');
-      info(`brief injected for ${shortId(agent?.id)} (${project})`);
-      return brief;
+      inject(agent, text, 'brief');
+      info(
+        `brief injected for ${shortId(state.id)} (${project}): `
+          + `${brief?.counts?.blocked ?? 0} blocked, ${brief?.counts?.ready ?? 0} ready, `
+          + `${brief?.counts?.recent ?? 0} recent, ${brief?.counts?.related ?? 0} related`
+          + (brief?.checkpoint ? ', 1 checkpoint' : ''),
+      );
+      return text;
     } catch (error) {
       record(state, 'brief', error);
       return '';
     }
   };
 
-  // ------------------------------------------------------------- checkpoint
+  /** Start the brief once per session and hand back the same promise to every caller. */
+  const startBrief = (agent) => {
+    const state = stateFor(agent);
+    if (!state.brief) state.brief = deliverBrief(agent);
+    return state.brief;
+  };
+
+  // ------------------------------------------------------------------ turns
 
   /**
-   * Write one checkpoint.
+   * Record one settled turn.
    *
-   * The tail is snapshotted *synchronously* by the caller before this runs: a compaction can
-   * replace the surface immediately after `compaction/start`, and the text this note is about
-   * is precisely the text about to disappear.
+   * ``messages`` is the copy the caller took synchronously at the boundary. The turn's own text is
+   * selected here — last human request onwards, no tool calls, no reasoning — because the plugin
+   * is the only thing that can tell a human message from its own injected ones.
+   *
+   * Idempotent on the turn number: AMS matches the marker in the record file, so a retry or a
+   * re-run in a new process writes nothing twice.
    */
-  const writeCheckpoint = async (agent, reason, { messages, turn }) => {
+  const recordTurn = async (agent, { messages, turn }) => {
     const state = stateFor(agent);
-    if (!config.checkpoint.enabled) return { written: false, why: 'disabled' };
+    if (!config.turns.enabled) return { written: false, why: 'disabled' };
     if (!writeReady()) return { written: false, why: 'the write server is not connected' };
 
-    const verdict = shouldCheckpoint({
-      reason,
-      messages,
-      lastCheckpointTurn: state.lastCheckpointTurn,
-      turn,
-      config: config.checkpoint,
+    const excerpt = turnExcerpt(messages, {
+      maxMessages: config.turns.maxMessages,
+      maxChars: config.turns.maxChars,
     });
-    if (!verdict.write) return { written: false, why: verdict.why };
+    if (!excerpt.length) return { written: false, why: 'the turn held no conversation text' };
 
     const project = projectFor(agent);
     const sessionId = String(agent?.id ?? '');
-    const { humans } = summarise(messages);
-    const tail = transcriptTail(messages, {
-      maxMessages: config.checkpoint.tailMessages,
-      maxChars: config.checkpoint.tailChars,
-    });
-    if (!tail.trim()) return { written: false, why: 'nothing to summarise' };
-
-    const at = nowIso();
     try {
-      const stored = await bridge.call(WRITE_SERVER, AMS_TOOLS.checkpoint, {
-        project,
-        session_id: sessionId,
-        reason,
-        digest: tail,
-        users: humans,
-        at,
-      }, { timeoutMs: config.checkpoint.timeoutMs });
-      // A checkpoint at turn N satisfies the cooldown for turns up to N + minTurnGap, so the
-      // next one is due at N + minTurnGap. Storing N here would make `minTurnGap: 2` mean a gap
-      // of three, which is exactly the off-by-one a "cooldown" reads as working correctly.
-      state.lastCheckpointTurn = turn + config.checkpoint.minTurnGap;
-      state.checkpoints += 1;
-      info(
-        `checkpoint ${reason} for ${shortId(sessionId)}: ${checkpointSignature({
+      const stored = await bridge.call(
+        WRITE_SERVER,
+        AMS_TOOLS.turn,
+        {
           project,
-          sessionId,
-          reason,
-          humans,
-        })} -> ${stored?.fact_id ?? '?'}`,
+          session_id: sessionId,
+          turn,
+          messages: excerpt,
+          at: nowIso(),
+          extract: config.turns.extract,
+        },
+        { timeoutMs: config.turns.timeoutMs },
       );
-      return {
-        written: true,
-        why: verdict.why,
-        factId: stored?.fact_id,
-        noteFactId: stored?.note_fact_id,
-        markdown: renderCheckpoint({ project, sessionId, reason, note: '', tail, at }),
-      };
+      state.turns += 1;
+      state.lastRecordedTurn = turn;
+      info(
+        `turn ${turn} recorded for ${shortId(sessionId)}: `
+          + `${stored?.blocks?.length ?? 0} block(s), ${stored?.stored ?? 0} fact(s)`
+          + (stored?.error ? `, extraction failed: ${stored.error}` : ''),
+      );
+      return { written: true, ...stored };
     } catch (error) {
-      record(state, `checkpoint (${reason})`, error);
+      record(state, `turn ${turn}`, error);
       return { written: false, why: errorText(error) };
     }
   };
 
+  // -------------------------------------------------------------- snapshot
+
   /**
-   * Run a checkpoint under this plugin's own deadline.
+   * Append the pre-compaction snapshot.
    *
-   * The AMS server has its own tool timeout and the side LLM has a 60 s one; a turn boundary
-   * that waits for both is a hang. ``turn-stopping`` is not on the compaction path, so it gets
-   * the shorter budget: losing a best-effort note is cheaper than a late turn.
+   * The copy happened before this was called, for the reason in the file header: a compaction
+   * replaces the surface immediately after `compaction/start`, so the text has to be taken while it
+   * still exists.
    */
-  const checkpointWithDeadline = async (agent, reason, snapshot, timeoutMs) => {
-    let timer;
-    const deadline = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ written: false, why: 'timed out' }), timeoutMs);
-      timer.unref?.();
+  const recordSnapshot = async (agent, { messages, reason }) => {
+    const state = stateFor(agent);
+    if (!config.snapshot.enabled) return { written: false, why: 'disabled' };
+    if (!writeReady()) return { written: false, why: 'the write server is not connected' };
+
+    const excerpt = conversationExcerpt(messages, {
+      maxMessages: config.snapshot.maxMessages,
+      maxChars: config.snapshot.maxChars,
     });
+    if (!excerpt.length) return { written: false, why: 'the visible conversation held no text' };
+
+    const project = projectFor(agent);
+    const sessionId = String(agent?.id ?? '');
     try {
-      return await Promise.race([writeCheckpoint(agent, reason, snapshot), deadline]);
-    } finally {
-      clearTimeout(timer);
+      const stored = await bridge.call(
+        WRITE_SERVER,
+        AMS_TOOLS.snapshot,
+        { project, session_id: sessionId, reason, messages: excerpt, at: nowIso() },
+        { timeoutMs: config.snapshot.timeoutMs },
+      );
+      state.snapshots += 1;
+      info(
+        `snapshot ${reason} for ${shortId(sessionId)}: ${stored?.blocks?.length ?? 0} block(s) `
+          + `in ${stored?.file_path ?? '?'}`,
+      );
+      return { written: true, ...stored };
+    } catch (error) {
+      record(state, `snapshot (${reason})`, error);
+      return { written: false, why: errorText(error) };
     }
   };
 
   // --------------------------------------------------------------- remember
 
   /**
-   * Handle explicit instructions in the messages entering a step.
+   * Point the model at `memory_add` when the user asked for something to be remembered.
    *
-   * Extraction is AMS's side-LLM call and the write is AMS's own provenance path — the session
-   * model is not consulted about either (G2). What this does is recognise the *intent* ("the
-   * user asked to remember"), which only the harness knows because only the harness sees
-   * `source.kind`.
+   * The write is deliberately not done here. `memory_add` is a model-facing tool: the model owns
+   * the wording, the harness shows the user the result, and AMS keeps the attribution — a hook that
+   * wrote instead would be a second, invisible author of the same memory.
+   *
+   * The nudge is idempotent per message and is never re-sent for an instruction already nudged, so
+   * a session restored from history does not accumulate one nudge per startup.
    */
-  const handleRemember = async (agent, messages, turn) => {
+  const nudgeRemember = (agent, messages) => {
     const state = stateFor(agent);
-    if (!config.remember.enabled) return;
-    if (!writeReady()) return;
+    if (!config.remember.enabled) return { nudged: false, why: 'disabled' };
 
-    const found = rememberInstructions(messages);
-    for (const item of found) {
-      // The turn number is the key, not the text: the same words in a later turn are a new
-      // instruction, and a retry inside one turn is not.
-      const key = `${turn}:${item.turn}`;
-      if (state.remembered.has(key)) continue;
-      state.remembered.add(key);
-
-      const project = projectFor(agent);
-      try {
-        const stored = await bridge.call(WRITE_SERVER, AMS_TOOLS.remember, {
-          project,
-          session_id: String(agent?.id ?? ''),
-          instruction: item.instruction,
-          at: nowIso(),
-        }, { timeoutMs: config.remember.timeoutMs });
-        const facts = Array.isArray(stored?.stored) ? stored.stored : [];
-        if (!facts.length) {
-          info(`记住 at turn ${turn}: the extractor found no fact in ${JSON.stringify(item.instruction.slice(0, 60))}`);
-          if (config.remember.confirm) {
-            inject(
-              agent,
-              '这条「记住」没有写入任何事实：抽取器没有从中找到可记录的断言。可以把它说得更具体一些。',
-              'remember-empty',
-            );
-          }
-          continue;
-        }
-        info(`记住 at turn ${turn}: stored ${facts.length} fact(s) in ${project}`);
-        if (config.remember.confirm) inject(agent, rememberConfirmation(facts), 'remember');
-      } catch (error) {
-        // Leave the key unrecorded so a retry can still write it.
-        state.remembered.delete(key);
-        record(state, 'remember', error);
-      }
+    const target = rememberNudgeTarget(messages);
+    if (!target) return { nudged: false, why: 'no instruction' };
+    if (state.nudged.has(target.messageId) || nudgeAlreadyVisible(messages, target.messageId)) {
+      return { nudged: false, why: 'already nudged' };
     }
+
+    state.nudged.add(target.messageId);
+    const delivered = inject(agent, renderRememberNudge(target.instruction, target.messageId), 'remember', {
+      forMessage: target.messageId,
+    });
+    if (delivered) info(`记住 at ${shortId(state.id)}: asked the model to call memory_add`);
+    return { nudged: delivered, instruction: target.instruction };
   };
 
   // ---------------------------------------------------------- registrations
 
   disposers.push(
-    ctx.on('agent/created', () => {
-      // Nothing is awaited here on purpose: creation is on the path the user is watching, and
-      // the brief has until the first step to arrive.
+    ctx.on('agent/created', (payload = {}) => {
+      // Nothing is awaited here on purpose: creation is on the path the user is watching, and the
+      // brief has until the first step to arrive. A payload without an agent is possible; the
+      // first step then starts the brief instead.
+      const agent = payload.agent;
+      if (agent?.id) void startBrief(agent);
     }),
   );
 
@@ -407,11 +412,13 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
       const agent = payload?.agent;
       if (!agent) return decision;
       const turn = Number(payload?.turn ?? 0);
+      const entering = messagesOf(decision, payload);
 
       // The brief first: the messages entering this step are the ones it belongs in.
-      await deliverBrief(agent);
+      await startBrief(agent);
       try {
-        await handleRemember(agent, messagesOf(decision, payload).slice(-SCAN_WINDOW), turn);
+        const history = entering.length ? entering : visibleMessages(agent);
+        nudgeRemember(agent, history);
       } catch (error) {
         record(stateFor(agent), 'pre-step', error);
       }
@@ -421,18 +428,18 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
 
   disposers.push(
     ctx.on('agent/turn-stopping', async (payload = {}) => {
-      if (!config.checkpoint.enabled || !config.checkpoint.onTurn) return;
+      if (!config.turns.enabled) return;
       const agent = payload.agent ?? ctx.agents?.currentInitiator?.();
       if (!agent || payload.signal?.aborted) return;
       const turn = Number(payload.turn ?? 0);
-      // Snapshot now: the surface may change while the write is in flight.
+      // Copy now, write later: the surface may change while the write is in flight, and this
+      // turn's text is exactly what the next session will be missing.
       const messages = visibleMessages(agent);
-      // The reason carries which budget was spent: "turn" is the periodic note, "threshold" is a
-      // conversation that grew past the size limit before the period came round. Both go through
-      // the same cooldown, which is what keeps a long turn from buying two notes.
-      const reason = summarise(messages).chars >= config.checkpoint.thresholdChars ? 'threshold' : 'turn';
+      // Awaited with a short budget rather than fire-and-forget: the record must be on disk before
+      // the next turn overwrites the surface, but a side-LLM extraction must not make the boundary
+      // wait for it. ``withDeadline`` gives up waiting, not the write.
       await enqueue(String(agent.id), () =>
-        checkpointWithDeadline(agent, reason, { messages, turn }, config.checkpoint.timeoutMs),
+        withDeadline(recordTurn(agent, { messages, turn }), config.turns.waitMs, 'timed out'),
       );
     }),
   );
@@ -440,29 +447,29 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
   /**
    * ``session/event`` for the compaction boundary.
    *
-   * `compaction/start` is appended before the summariser runs, and the surface still holds the
-   * span it is about to replace — so this copies the text synchronously and only the write is
-   * asynchronous. `session/flush` is the other candidate; it is the durability checkpoint and
-   * fires for reasons that are not compaction, which would make a forced write happen on every
-   * flush instead of once per compaction.
+   * `compaction/start` is appended before the summariser runs, and the surface still holds the span
+   * it is about to replace — so this copies the text synchronously and only the write is
+   * asynchronous. `session/flush` is the other candidate; it is the durability checkpoint and fires
+   * for reasons that are not compaction, which would make a forced write happen on every flush.
    */
   disposers.push(
     ctx.on('session/event', (session, event) => {
-      if (!config.checkpoint.enabled || !config.checkpoint.onCompaction) return;
+      if (!config.snapshot.enabled || !config.snapshot.onCompaction) return;
       if (event?.type !== 'compaction/start') return;
       const agent = agentForSession(session);
       if (!agent) return;
       const state = stateFor(agent);
       if (!writeReady()) {
-        record(state, 'checkpoint (compaction)', 'the write server is not connected');
+        record(state, 'snapshot (compaction)', 'the write server is not connected');
         return;
       }
       const messages = visibleMessages(agent);
-      // A compaction is not a turn, so it has no turn number of its own; it takes the next one
-      // after whatever the cooldown already covers. The signature only needs to be distinct.
-      const turn = Math.max(Number(state.lastCheckpointTurn) || 0, state.checkpoints) + 1;
       void enqueue(String(agent.id), () =>
-        checkpointWithDeadline(agent, 'compaction', { messages, turn }, config.checkpoint.timeoutMs),
+        withDeadline(
+          recordSnapshot(agent, { messages, reason: 'compaction' }),
+          config.snapshot.timeoutMs,
+          'timed out',
+        ),
       );
     }),
   );
@@ -473,7 +480,7 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
       const found = ctx.agents?.get?.(session?.id ?? '');
       if (found) return found;
     } catch {
-      // Not every composition routes agents through the registry; fall through.
+      // Not every composition routes agents through a registry; fall through.
     }
     for (const [id, state] of sessions) {
       if (id === session?.id) return { id, session, inject: undefined };
@@ -482,17 +489,20 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
   }
 
   return {
+    startBrief,
     deliverBrief,
-    writeCheckpoint,
-    handleRemember,
+    recordTurn,
+    recordSnapshot,
+    nudgeRemember,
     /** What each session has done so far; for a status surface and for tests. */
     snapshot() {
       return [...sessions.values()].map((state) => ({
         id: state.id,
-        briefDelivered: state.briefDelivered,
-        lastCheckpointTurn: state.lastCheckpointTurn,
-        checkpoints: state.checkpoints,
-        remembered: state.remembered.size,
+        briefDelivered: Boolean(state.brief),
+        lastRecordedTurn: state.lastRecordedTurn,
+        turns: state.turns,
+        snapshots: state.snapshots,
+        nudged: state.nudged.size,
         errors: [...state.errors],
       }));
     },
@@ -509,4 +519,24 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
       sessions.clear();
     },
   };
+}
+
+/**
+ * Await a write, but not forever.
+ *
+ * ``Promise.race`` abandons the *waiting*, never the work: the queued write keeps running and
+ * still lands on disk. That is the shape a turn boundary needs — it should not feel slow because a
+ * side LLM is thinking, and it should not lose the record because it stopped waiting.
+ */
+async function withDeadline(promise, timeoutMs, why) {
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ written: false, why }), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

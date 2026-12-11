@@ -34,6 +34,7 @@ from ams.mcp_server import (
     MemoryTools,
     build_tools,
 )
+from ams.blocks import segment_session
 from ams.models.fact import AttributedTo, FactSource, FactType
 from ams.storage.db import Database
 from ams.store import FactStore, build_fact
@@ -492,15 +493,19 @@ class _FakeSideLlm:
         return self._reply(purpose)
 
 
-def _hook_server(store: FactStore, llm: _FakeSideLlm, monkeypatch, *, tools=None) -> McpServer:
+def _hook_server(store: FactStore, llm: _FakeSideLlm, monkeypatch, *, tools=None, root=None) -> McpServer:
     monkeypatch.setattr(MemoryTools, "_side_llm", lambda self: llm)
     return McpServer(
-        MemoryTools(store, allow_write=True, tools=tools),
+        MemoryTools(store, allow_write=True, tools=tools, session_root=root),
         allow_write=True,
     )
 
 
-def test_the_hook_server_can_be_narrowed_to_the_two_write_tools(store):
+def _record_text(root, file_path: str) -> str:
+    return (root / file_path).read_text(encoding="utf-8")
+
+
+def test_the_hook_server_can_be_narrowed_to_the_hook_writes(store):
     """``--allow-write`` alone would expose ``memory_forget`` on the connection the hooks use.
 
     The narrowing is the capability boundary: an agent reaching this server must not be able
@@ -508,10 +513,10 @@ def test_the_hook_server_can_be_narrowed_to_the_two_write_tools(store):
     than silently dropped.
     """
     narrow = McpServer(
-        MemoryTools(store, allow_write=True, tools=("hook_remember", "hook_checkpoint")),
+        MemoryTools(store, allow_write=True, tools=("hook_remember", "hook_turn", "hook_snapshot")),
         allow_write=True,
     )
-    assert _tool_names(narrow) == {"hook_remember", "hook_checkpoint"}
+    assert _tool_names(narrow) == {"hook_remember", "hook_turn", "hook_snapshot"}
 
     with pytest.raises(McpError) as refused:
         McpServer(MemoryTools(store, allow_write=True, tools=("hook_remembr",)))
@@ -522,13 +527,16 @@ def test_the_hook_server_can_be_narrowed_to_the_two_write_tools(store):
 
 def test_the_narrowed_order_is_the_order_asked_for(store):
     server = McpServer(
-        MemoryTools(store, tools=("hook_summarise", "hook_extract")), allow_write=True
+        MemoryTools(store, tools=("hook_brief", "hook_extract")), allow_write=True
     )
     listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    assert [tool["name"] for tool in listed["result"]["tools"]] == ["hook_summarise", "hook_extract"]
+    assert [tool["name"] for tool in listed["result"]["tools"]] == ["hook_brief", "hook_extract"]
 
 
-def test_hook_remember_stores_user_attributed_facts_with_provenance(store, monkeypatch):
+# -------------------------------------------------------------------- remember
+
+
+def test_hook_remember_stores_user_attributed_facts_citing_a_real_record(store, monkeypatch, tmp_path):
     llm = _FakeSideLlm(
         {
             "extract_facts": {
@@ -539,7 +547,7 @@ def test_hook_remember_stores_user_attributed_facts_with_provenance(store, monke
             }
         }
     )
-    server = _hook_server(store, llm, monkeypatch)
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
     instruction = "记住：部署窗口定在周四晚八点，回滚脚本不覆盖数据库迁移。"
     payload = _call(
         server,
@@ -548,27 +556,50 @@ def test_hook_remember_stores_user_attributed_facts_with_provenance(store, monke
     )["result"]["structuredContent"]
 
     assert len(payload["stored"]) == 2
+    assert payload["appended"] is True
     for entry in payload["stored"]:
         assert entry["status"] == "inserted"
         fact = store.get(entry["fact_id"])
         assert fact is not None
         assert fact.attributed_to is AttributedTo.USER
-        # Provenance is real: the citation is a range inside a block that segments the
-        # instruction itself, not a string the caller supplied.
-        source = fact.sources[0]
-        assert source.block_id == payload["block_id"]
-        assert source.block_id.startswith("sess0001-t1-")
         assert fact.valid_from == "2026-12-09"
     assert store.get(payload["stored"][0]["fact_id"]).fact_type is FactType.PLAN
+
+    # Provenance is real: the citation names a file that exists, and the range quotes the
+    # instruction out of it. A citation nobody can open is the failure this replaces.
+    source = store.get(payload["stored"][0]["fact_id"]).sources[0]
+    assert source.file_path == "sessions/p1/sess0001.md"
+    text = _record_text(tmp_path, source.file_path)
+    assert text[source.char_start : source.char_end] == instruction
+    assert source.block_id == payload["block_id"]
+    # The block id is derived from the file, not written into it: re-segmenting the record has
+    # to reproduce it, or the citation stops resolving the moment anything is appended.
+    assert [block.block_id for block in segment_session(text, "sess0001", file_path=source.file_path)] == [
+        payload["block_id"]
+    ]
 
     # The extraction went to the side LLM under its own purpose, never to the session model.
     assert [call["purpose"] for call in llm.calls] == ["extract_facts"]
     assert llm.calls[0]["prompt_version"] == "hook_extract_v1"
 
 
-def test_hook_remember_writes_nothing_when_the_extractor_finds_no_fact(store, monkeypatch):
+def test_hook_remember_is_idempotent_for_the_same_instruction(store, monkeypatch, tmp_path):
+    llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "周四冻结代码"}]}})
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
+    arguments = {"project": "p1", "session_id": "sess0001", "instruction": "记住：周四冻结代码"}
+
+    first = _call(server, "hook_remember", arguments)["result"]["structuredContent"]
+    second = _call(server, "hook_remember", arguments)["result"]["structuredContent"]
+
+    assert first["appended"] is True
+    assert second["appended"] is False, "a retried instruction must not duplicate a round"
+    assert second["round"] == first["round"]
+    assert _record_text(tmp_path, first["file_path"]).count("### 用户") == 1
+
+
+def test_hook_remember_writes_nothing_when_the_extractor_finds_no_fact(store, monkeypatch, tmp_path):
     llm = _FakeSideLlm({"extract_facts": {"facts": []}})
-    server = _hook_server(store, llm, monkeypatch)
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
     payload = _call(
         server,
         "hook_remember",
@@ -584,12 +615,12 @@ def test_hook_remember_refuses_a_blank_instruction(store, monkeypatch):
     assert "instruction" in answer["error"]["message"]
 
 
-def test_hook_remember_keeps_the_fact_when_the_extractor_misbehaves(store, monkeypatch):
+def test_hook_remember_keeps_the_fact_when_the_extractor_misbehaves(store, monkeypatch, tmp_path):
     """An unknown fact type is a hint that was wrong, not a reason to lose what was asked for."""
     llm = _FakeSideLlm(
         {"extract_facts": {"facts": [{"statement": "周四冻结代码", "fact_type": "冻结", "attributed_to": "?"}]}}
     )
-    server = _hook_server(store, llm, monkeypatch)
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
     payload = _call(
         server,
         "hook_remember",
@@ -600,10 +631,10 @@ def test_hook_remember_keeps_the_fact_when_the_extractor_misbehaves(store, monke
     assert fact.attributed_to is AttributedTo.USER
 
 
-def test_hook_remember_reports_a_missing_side_llm_as_a_tool_error(store, monkeypatch):
+def test_hook_remember_reports_a_missing_side_llm_as_a_tool_error(store, monkeypatch, tmp_path):
     """No side LLM configured is a deployment problem the caller must see, not a silent no-op."""
     llm = _FakeSideLlm({"extract_facts": ConfigError("AMS_SIDE_LLM_ENDPOINT and AMS_SIDE_LLM_MODEL must be set")})
-    server = _hook_server(store, llm, monkeypatch)
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
     answer = _call(
         server, "hook_remember", {"project": "p1", "session_id": "s", "instruction": "记住：上线"}
     )
@@ -611,109 +642,250 @@ def test_hook_remember_reports_a_missing_side_llm_as_a_tool_error(store, monkeyp
     assert "AMS_SIDE_LLM_ENDPOINT" in answer["result"]["content"][0]["text"]
 
 
-CHECKPOINT_TAIL = """**用户**：把迁移脚本拆成两步，先加列再回填。
+# ----------------------------------------------------------------------- turns
 
-**助手**：拆好了，回填走后台任务，失败可以从最后一批续跑。"""
+TURN_MESSAGES = [
+    {"role": "user", "text": "把迁移脚本拆成两步，先加列再回填。"},
+    {"role": "assistant", "text": "拆好了，回填走后台任务，失败可以从最后一批续跑。"},
+]
 
 
-def test_hook_checkpoint_writes_a_signature_fact_and_the_note(store, monkeypatch):
-    llm = _FakeSideLlm({"summarise_cluster": "## 进展\n拆了迁移\n\n## 决定\n后台回填\n"})
-    server = _hook_server(store, llm, monkeypatch)
+def test_hook_turn_appends_a_round_and_derives_facts(store, monkeypatch, tmp_path):
+    llm = _FakeSideLlm(
+        {
+            "extract_facts": {
+                "facts": [
+                    {
+                        "statement": "回填失败从最后一批续跑",
+                        # A quote is what anchors a candidate to a block; one that appears only
+                        # in the assistant's answer proves the extraction ran per block.
+                        "quote": "回填走后台任务",
+                        "attributed_to": "agent",
+                    }
+                ]
+            }
+        }
+    )
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
+
     payload = _call(
         server,
-        "hook_checkpoint",
+        "hook_turn",
+        {
+            "project": "p1",
+            "session_id": "session-0d7f26a3-64b3",
+            "turn": 1,
+            "messages": TURN_MESSAGES,
+            "at": "2026-12-11T07:00:00Z",
+        },
+    )["result"]["structuredContent"]
+
+    assert payload["appended"] is True
+    assert payload["round"] == 1
+    assert payload["extracted"] is True
+    assert payload["stored"] == 1
+    # The block ids come from the uuid, not from the ``session-`` prefix every session shares.
+    assert payload["blocks"][0].startswith("0d7f26a3-t1-")
+
+    text = _record_text(tmp_path, payload["file_path"])
+    assert payload["file_path"] == "sessions/p1/0d7f26a3-64b3.md"
+    assert "### 用户" in text and "### 助手" in text
+    assert TURN_MESSAGES[0]["text"] in text and TURN_MESSAGES[1]["text"] in text
+
+
+def test_hook_turn_is_idempotent_on_the_turn_number(store, monkeypatch, tmp_path):
+    llm = _FakeSideLlm({"extract_facts": {"facts": []}})
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
+    arguments = {"project": "p1", "session_id": "sess0001", "turn": 2, "messages": TURN_MESSAGES}
+
+    first = _call(server, "hook_turn", arguments)["result"]["structuredContent"]
+    second = _call(server, "hook_turn", arguments)["result"]["structuredContent"]
+
+    assert first["appended"] is True and second["appended"] is False
+    assert second["round"] == first["round"]
+    assert _record_text(tmp_path, first["file_path"]).count("## 轮次") == 1
+
+
+def test_hook_turn_records_without_extracting_when_asked(store, monkeypatch, tmp_path):
+    llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "不该被抽取"}]}})
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
+    payload = _call(
+        server,
+        "hook_turn",
+        {"project": "p1", "session_id": "sess0001", "turn": 1, "messages": TURN_MESSAGES, "extract": False},
+    )["result"]["structuredContent"]
+
+    assert payload["extracted"] is False
+    assert llm.calls == [], "extract=false must not spend a side-LLM call"
+    assert store.count() == 0, "the record is written, the facts are not"
+
+
+def test_hook_turn_refuses_process_context_by_shape(store, monkeypatch, tmp_path):
+    """A tool result is reproducible from the repository; the record holds what is not."""
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    tool_role = _call(
+        server,
+        "hook_turn",
+        {
+            "project": "p1",
+            "session_id": "s",
+            "turn": 1,
+            "messages": [{"role": "tool", "text": "构建日志"}],
+        },
+    )
+    assert tool_role["error"]["code"] == INVALID_PARAMS
+    assert "role" in tool_role["error"]["message"]
+
+    unknown_key = _call(
+        server,
+        "hook_turn",
+        {
+            "project": "p1",
+            "session_id": "s",
+            "turn": 1,
+            "messages": [{"role": "user", "text": "x", "reasoning": "先想想"}],
+        },
+    )
+    assert unknown_key["error"]["code"] == INVALID_PARAMS
+    assert "reasoning" in unknown_key["error"]["message"]
+
+
+def test_a_turn_of_only_tool_output_is_skipped_rather_than_refused(store, monkeypatch, tmp_path):
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    payload = _call(
+        server,
+        "hook_turn",
+        {"project": "p1", "session_id": "s", "turn": 1, "messages": [{"role": "assistant", "text": "  "}]},
+    )["result"]["structuredContent"]
+    assert payload["appended"] is False
+    assert "skipped" in payload
+
+
+# ------------------------------------------------------------------- snapshots
+
+
+def test_hook_snapshot_appends_the_conversation_and_one_checkpoint_fact(store, monkeypatch, tmp_path):
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    payload = _call(
+        server,
+        "hook_snapshot",
         {
             "project": "p1",
             "session_id": "sess0001",
             "reason": "compaction",
-            "digest": CHECKPOINT_TAIL,
-            "users": 3,
-            "at": "2026-12-09T10:00:00Z",
+            "messages": TURN_MESSAGES,
+            "at": "2026-12-11T07:05:00Z",
         },
     )["result"]["structuredContent"]
 
-    signature = store.get(payload["fact_id"])
-    note = store.get(payload["note_fact_id"])
-    assert signature is not None and note is not None
-    assert signature.statement == "检查点 p1 会话sess0001 compaction 第3轮"
-    assert signature.fact_type is FactType.PROGRESS
-    assert note.statement.startswith("## 进展")
-    # Both cite the tail's blocks, so an operator can quote either back out of the source.
-    assert signature.sources and note.sources
-    assert signature.sources[0].file_path == "sessions/checkpoint.md"
-    assert list(payload["blocks"]) and payload["blocks"][0].endswith("-t1-b0")
-    assert llm.calls[0]["purpose"] == "summarise_cluster"
-    assert llm.calls[0]["prompt_version"] == "checkpoint_v1"
+    assert payload["appended"] is True
+    fact = store.get(payload["checkpoint_fact_id"])
+    assert fact is not None
+    assert fact.fact_type is FactType.PROGRESS
+    assert fact.extractor_version == "hook_snapshot_v1"
+    assert fact.statement.startswith("检查点 p1 会话sess0001 compaction 第1轮")
+    # The fact cites the snapshot's own blocks in the record file, not a synthetic path.
+    assert fact.sources[0].file_path == "sessions/p1/sess0001.md"
+    text = _record_text(tmp_path, fact.sources[0].file_path)
+    assert text[fact.sources[0].char_start : fact.sources[0].char_end].strip()
 
 
-def test_a_second_checkpoint_is_a_new_fact_rather_than_a_merge(store, monkeypatch):
-    """AMS dedupes on the statement; a restated checkpoint must still record that time passed."""
-    llm = _FakeSideLlm({"summarise_cluster": "## 进展\n无\n"})
-    server = _hook_server(store, llm, monkeypatch)
-    first = _call(
+def test_the_same_compaction_snapshot_is_written_once(store, monkeypatch, tmp_path):
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    arguments = {
+        "project": "p1",
+        "session_id": "sess0001",
+        "reason": "compaction",
+        "messages": TURN_MESSAGES,
+        "at": "2026-12-11T07:05:00Z",
+    }
+    first = _call(server, "hook_snapshot", arguments)["result"]["structuredContent"]
+    second = _call(server, "hook_snapshot", arguments)["result"]["structuredContent"]
+
+    assert first["appended"] is True and second["appended"] is False
+    assert _record_text(tmp_path, first["file_path"]).count("## 轮次") == 1
+
+
+def test_hook_snapshot_does_not_spend_a_side_llm_call_by_default(store, monkeypatch, tmp_path):
+    llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "不该被抽取"}]}})
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
+    _call(
         server,
-        "hook_checkpoint",
-        {"project": "p1", "session_id": "s", "reason": "turn", "digest": CHECKPOINT_TAIL, "users": 1},
-    )["result"]["structuredContent"]
-    second = _call(
-        server,
-        "hook_checkpoint",
-        {"project": "p1", "session_id": "s", "reason": "turn", "digest": CHECKPOINT_TAIL, "users": 2},
-    )["result"]["structuredContent"]
-    assert first["fact_id"] != second["fact_id"]
-    assert second["status"] == "inserted"
-
-    # The same checkpoint restated is a merge, not a duplicate row: the signature is a slot key.
-    again = _call(
-        server,
-        "hook_checkpoint",
-        {"project": "p1", "session_id": "s", "reason": "turn", "digest": CHECKPOINT_TAIL, "users": 2},
-    )["result"]["structuredContent"]
-    assert again["fact_id"] == second["fact_id"]
-    assert again["status"] != "inserted"
-
-
-def test_hook_checkpoint_refuses_an_empty_tail(store, monkeypatch):
-    server = _hook_server(store, _FakeSideLlm({"summarise_cluster": "x"}), monkeypatch)
-    answer = _call(
-        server,
-        "hook_checkpoint",
-        {"project": "p1", "session_id": "s", "reason": "turn", "digest": "  "},
+        "hook_snapshot",
+        {"project": "p1", "session_id": "s", "reason": "compaction", "messages": TURN_MESSAGES},
     )
+    assert llm.calls == [], "the turn records of the same span already derived those facts"
+
+
+# ---------------------------------------------------------------------- brief
+
+
+def test_hook_brief_returns_the_four_sections(store, monkeypatch, tmp_path):
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    ready = store.add(
+        build_fact(
+            statement="写迁移脚本",
+            sources=(FactSource("sessions/p1/s.md", "p1-t1-b0", "h", 0, 5),),
+            project_id="p1",
+            fact_type=FactType.PLAN,
+            attributed_to=AttributedTo.USER,
+            subject="迁移脚本",
+            valid_from="2026-12-08",
+        )
+    )
+    _call(
+        server,
+        "hook_snapshot",
+        {"project": "p1", "session_id": "s", "reason": "compaction", "messages": TURN_MESSAGES},
+    )
+
+    payload = _call(server, "hook_brief", {"project": "p1"})["result"]["structuredContent"]
+
+    assert payload["project"] == "p1"
+    assert [fact["fact_id"] for fact in payload["active"]["ready"]] == [ready.fact.fact_id]
+    assert payload["checkpoint"] is not None
+    assert payload["checkpoint"]["statement"].startswith("检查点 p1")
+    assert payload["counts"]["ready"] == 1
+    # The checkpoint is a section of its own, so it is not repeated as recent work.
+    assert all(fact["fact_id"] != payload["checkpoint"]["fact_id"] for fact in payload["recent"])
+
+
+def test_hook_brief_refuses_a_blank_project(store):
+    answer = _call(_server(store), "hook_brief", {"project": "   "})
     assert answer["error"]["code"] == INVALID_PARAMS
-    assert "digest" in answer["error"]["message"]
 
 
-def test_hook_extract_and_summarise_write_nothing_and_are_read_only(store, monkeypatch):
-    """The two side-LLM halves are offered on the read-only server, so they must not write."""
-    llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "周四冻结代码"}]}, "summarise_cluster": "## 进展\n无\n"})
+# ------------------------------------------------------------- the read-only half
+
+
+def test_hook_extract_writes_nothing_and_is_read_only(store, monkeypatch):
+    """The side-LLM half of hook_remember is offered on the read-only server, so it must not write."""
+    llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "周四冻结代码"}]}})
     server = _hook_server(store, llm, monkeypatch)
-    assert _tool_names(McpServer(MemoryTools(store, tools=("hook_extract", "hook_summarise")))) == {
+    assert _tool_names(McpServer(MemoryTools(store, tools=("hook_extract", "hook_brief")))) == {
         "hook_extract",
-        "hook_summarise",
+        "hook_brief",
     }
 
     before = store.db.connection.execute("SELECT COUNT(*) AS n FROM facts").fetchone()["n"]
     extracted = _call(server, "hook_extract", {"project": "p1", "instruction": "记住：周四冻结代码"})
-    summarised = _call(server, "hook_summarise", {"project": "p1", "digest": CHECKPOINT_TAIL})
     after = store.db.connection.execute("SELECT COUNT(*) AS n FROM facts").fetchone()["n"]
 
     assert extracted["result"]["structuredContent"]["facts"][0]["statement"] == "周四冻结代码"
-    assert summarised["result"]["structuredContent"]["note"].startswith("## 进展")
     assert before == after
 
     # A write tool on a read-only server is both hidden and refused, for the hook names too.
     # The refusal is INVALID_PARAMS naming ``--allow-write`` rather than METHOD_NOT_FOUND: the
     # tool exists and the reason it is refused is the capability, not a typo.
-    refusal = _call(McpServer(MemoryTools(store)), "hook_checkpoint", {"project": "p", "session_id": "s", "reason": "turn"})
+    refusal = _call(McpServer(MemoryTools(store)), "hook_turn", {"project": "p", "session_id": "s", "turn": 1})
     assert refusal["error"]["code"] == INVALID_PARAMS
     assert "--allow-write" in refusal["error"]["message"]
 
 
-def test_hook_recall_returns_what_hook_remember_wrote(store, monkeypatch):
+def test_hook_recall_returns_what_hook_remember_wrote(store, monkeypatch, tmp_path):
     """The round trip the whole plugin exists for: write on one connection, recall on another."""
     llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "部署窗口定在周四晚八点"}]}})
-    writer = _hook_server(store, llm, monkeypatch, tools=("hook_remember",))
+    writer = _hook_server(store, llm, monkeypatch, tools=("hook_remember",), root=tmp_path)
     _call(
         writer,
         "hook_remember",
@@ -728,11 +900,27 @@ def test_hook_recall_returns_what_hook_remember_wrote(store, monkeypatch):
     assert len(recalled["facts"]) == 1
     fact_id = recalled["facts"][0]
     assert fact_id in recalled["context"]
-    assert "sessions/remember.md#s-t1-b0" in recalled["context"]
+    assert "sessions/p1/s.md" in recalled["context"]
     assert store.get(fact_id).statement == "部署窗口定在周四晚八点"
     assert store.get(fact_id).project_id == "p1"
     shown = _call(reader, "memory_fact", {"fact_id": fact_id})["result"]["structuredContent"]
     assert shown["state"]["visibility"] == "normal"
+
+
+def test_ingest_text_writes_the_record_it_cites(store, tmp_path, monkeypatch):
+    """``memory_ingest`` with text used to invent a file name nobody could open."""
+    llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "插件计划周四上线"}]}})
+    server = _hook_server(store, llm, monkeypatch, root=tmp_path)
+
+    payload = _call(
+        server,
+        "memory_ingest",
+        {"project": "p1", "text": SESSION, "session_id": "sess0007"},
+    )["result"]["structuredContent"]
+
+    assert payload["file_path"] == "sessions/p1/sess0007.md"
+    assert (tmp_path / payload["file_path"]).is_file()
+    assert payload["blocks"] > 0
 
 
 # -------------------------------------------------------------------- transport

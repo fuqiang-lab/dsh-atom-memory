@@ -29,12 +29,45 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
+# ``quote`` is what anchors a candidate to a block, so every entry carries text that is
+# actually in the transcript this probe sends. A quote that cannot be found is dropped by the
+# extractor — which is the behaviour worth exercising, not worth tripping over.
 EXTRACT_REPLY = {
     "facts": [
-        {"statement": "部署窗口定在周四晚八点", "fact_type": "plan", "attributed_to": "user"},
-        {"statement": "回滚脚本不覆盖数据库迁移", "fact_type": "risk", "attributed_to": "user"},
+        {
+            "statement": "部署窗口定在周四晚八点",
+            "quote": "把迁移脚本拆成两步",
+            "fact_type": "plan",
+            "attributed_to": "user",
+        },
+        {
+            "statement": "回填失败可以从最后一批续跑",
+            "quote": "失败可以从最后一批续跑",
+            "fact_type": "decision",
+            "attributed_to": "agent",
+        },
     ]
 }
+# The turn records use the block extractor, whose reply must quote text that is in the block
+# and must not restate a fact the 记住 path already stored: the store dedupes by slots, and a
+# second identical statement is a collision rather than a second observation.
+TURN_EXTRACT_REPLY = {
+    "facts": [
+        {
+            "statement": "迁移脚本拆成两步：先加列再回填",
+            "quote": "把迁移脚本拆成两步，先加列再回填",
+            "fact_type": "plan",
+            "attributed_to": "user",
+        },
+        {
+            "statement": "回填走后台任务",
+            "quote": "回填走后台任务",
+            "fact_type": "decision",
+            "attributed_to": "agent",
+        },
+    ]
+}
+
 NOTE_REPLY = """## 进展
 迁移脚本拆成两步：先加列，再后台回填。
 
@@ -62,9 +95,16 @@ class _StubLlm(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         messages = body.get("messages", [])
         system = messages[0]["content"] if messages else ""
-        kind = "extract" if "原子事实" in system else "summarise"
+        # Two extraction prompts exist: the instruction one (Chinese) for hook_remember and the
+        # block one (English) the turn records use.
+        kind = "extract" if ("原子事实" in system or "atomic facts" in system) else "summarise"
         type(self).calls.append({"kind": kind, "model": body.get("model")})
-        content = json.dumps(EXTRACT_REPLY, ensure_ascii=False) if kind == "extract" else NOTE_REPLY
+        if kind == "extract":
+            request = json.loads(messages[-1]["content"]) if len(messages) > 1 else {}
+            reply = EXTRACT_REPLY if "instruction" in request else TURN_EXTRACT_REPLY
+            content = json.dumps(reply, ensure_ascii=False)
+        else:
+            content = NOTE_REPLY
         payload = json.dumps(
             {
                 "model": body.get("model", "stub"),
@@ -207,6 +247,15 @@ def main(argv: list[str]) -> int:
     keep = "--keep" in argv
     workdir = Path(tempfile.mkdtemp(prefix="ams-hook-probe-"))
     db = workdir / "probe.sqlite3"
+    # Migrate once, here, before any child starts: two children opening a brand-new file would
+    # race the same ``ALTER TABLE`` and one would die on "duplicate column name", which is an
+    # artefact of the probe starting both at once rather than a failure of the thing under test.
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    from ams.storage.db import open_database
+
+    with open_database(db):
+        pass
 
     stub = ThreadingHTTPServer(("127.0.0.1", 0), _StubLlm)
     threading.Thread(target=stub.serve_forever, daemon=True).start()
@@ -220,15 +269,20 @@ def main(argv: list[str]) -> int:
         # The session model's endpoint, declared so AMS can refuse to run on it.
         "AMS_SESSION_LLM_ENDPOINT": "http://192.168.0.86:8888/v1",
     }
+    # The children scrub every ``AMS_*`` variable, so an explicitly configured model root has to
+    # be handed over: recall degrades to BM25 without the weights, but a *broken* weights
+    # directory is worse than none, and this is how a checkout that keeps them elsewhere says so.
+    if os.environ.get("AMS_MODEL_ROOT"):
+        llm_env["AMS_MODEL_ROOT"] = os.environ["AMS_MODEL_ROOT"]
 
-    # The read server carries the whole read surface plus the two side-LLM halves; the write
-    # server carries only the two hook writes, which is the capability split the plugin makes.
+    # The read server carries the whole read surface plus the side-LLM half of 记住; the write
+    # server carries only the hook writes, which is the capability split the plugin makes.
     reader = McpProcess("ams", db, allow_write=False, env=llm_env)
     writer = McpProcess(
         "ams-hooks",
         db,
         allow_write=True,
-        tools=("hook_remember", "hook_checkpoint"),
+        tools=("hook_remember", "hook_turn", "hook_snapshot"),
         env=llm_env,
     )
     failures: list[str] = []
@@ -251,9 +305,10 @@ def main(argv: list[str]) -> int:
         print(f"  reader: {read_tools}")
         print(f"  writer: {write_tools}")
         check("the read-only server never offers a write tool", "memory_forget" not in read_tools)
+        check("the read-only server offers the brief", "hook_brief" in read_tools)
         check(
-            "the write server offers exactly the two hook writes",
-            write_tools == ["hook_remember", "hook_checkpoint"],
+            "the write server offers exactly the hook writes",
+            write_tools == ["hook_remember", "hook_turn", "hook_snapshot"],
             str(write_tools),
         )
         check("memory_forget is unreachable on the hook connection", "memory_forget" not in write_tools)
@@ -273,32 +328,62 @@ def main(argv: list[str]) -> int:
         check("two facts were stored", len(remembered["stored"]) == 2, str(remembered))
         check("the block id names the session", remembered["block_id"].startswith("probe000-t1-"))
 
-        print("\ncompaction → hook_checkpoint")
-        digest = (
-            "**用户**：把迁移脚本拆成两步，先加列再回填。\n\n"
-            "**助手**：拆好了，回填走后台任务，失败可以从最后一批续跑。"
+        print("\nturn settled → hook_turn")
+        turn = writer.call(
+            "hook_turn",
+            {
+                "project": "probe-project",
+                "session_id": "probe0001",
+                "turn": 4,
+                "messages": [
+                    {"role": "user", "text": "把迁移脚本拆成两步，先加列再回填。"},
+                    {"role": "assistant", "text": "拆好了，回填走后台任务，失败可以从最后一批续跑。"},
+                ],
+                "at": "2026-12-09T10:05:00Z",
+            },
         )
-        checkpoint = writer.call(
-            "hook_checkpoint",
+        print(f"  record: {turn['file_path']} round {turn['round']} blocks {turn['blocks']}")
+        check("the turn was recorded", turn["appended"] is True, str(turn))
+        check("the turn derived facts", turn["stored"] >= 1, str(turn))
+
+        print("\ncompaction → hook_snapshot")
+        snapshot = writer.call(
+            "hook_snapshot",
             {
                 "project": "probe-project",
                 "session_id": "probe0001",
                 "reason": "compaction",
-                "digest": digest,
-                "users": 4,
-                "at": "2026-12-09T10:05:00Z",
+                "messages": [
+                    {"role": "user", "text": "第一轮：把迁移脚本拆成两步。"},
+                    {"role": "assistant", "text": "第一轮：拆好了。"},
+                    {"role": "user", "text": "第二轮：回填失败了怎么续？"},
+                    {"role": "assistant", "text": "第二轮：从最后一批续跑。"},
+                ],
+                "at": "2026-12-09T10:06:00Z",
             },
         )
-        print(f"  signature: {checkpoint['signature']}")
-        print(f"  blocks cited: {checkpoint['blocks']}")
-        check("the note was written", bool(checkpoint["note_fact_id"]), str(checkpoint))
+        print(f"  signature: {snapshot['signature']}")
+        print(f"  blocks cited: {snapshot['blocks']}")
+        check("the snapshot wrote a checkpoint fact", bool(snapshot["checkpoint_fact_id"]), str(snapshot))
         check(
             "the signature names the session and reason",
-            checkpoint["signature"] == "检查点 probe-project 会话probe0001 compaction 第4轮",
-            checkpoint["signature"],
+            snapshot["signature"].startswith("检查点 probe-project 会话probe0001 compaction"),
+            snapshot["signature"],
         )
 
-        print("\nstartup → recall + next step (read-only server)")
+        print("\nthe record on disk")
+        record_path = workdir / turn["file_path"]
+        check("the cited file exists", record_path.is_file(), str(record_path))
+        record_text = record_path.read_text(encoding="utf-8") if record_path.is_file() else ""
+        check("the record holds the human request", "把迁移脚本拆成两步" in record_text)
+        check("the record holds the assistant's conclusion", "回填走后台任务" in record_text)
+        check("the record never holds tool output", "工具" not in record_text)
+
+        print("\nstartup → brief + next step (read-only server)")
+        brief = reader.call("hook_brief", {"project": "probe-project"})
+        print(f"  brief: {brief['counts']}")
+        check("the brief finds the checkpoint", bool(brief["checkpoint"]), str(brief)[:200])
+        check("the brief has recent work", brief["counts"]["recent"] >= 1, str(brief["counts"]))
         recalled = reader.call("memory_recall", {"query": "部署窗口 回填", "project": "probe-project"})
         print(f"  recalled facts: {recalled['facts']}")
         check("recall sees what the writer wrote", len(recalled["facts"]) >= 2, str(recalled["facts"]))
@@ -310,12 +395,12 @@ def main(argv: list[str]) -> int:
             "ams-bad",
             db,
             allow_write=False,
-            tools=("hook_summarise",),
+            tools=("hook_extract",),
             env={**llm_env, "AMS_SESSION_LLM_ENDPOINT": endpoint},
         )
         try:
             same.handshake()
-            refused = same.call("hook_summarise", {"project": "p", "digest": "x"})
+            refused = same.call("hook_extract", {"project": "p", "instruction": "记住：x"})
             check("a shared session endpoint is refused", False, str(refused))
         except RuntimeError as exc:
             check("a shared session endpoint is refused", "must differ" in str(exc), str(exc)[:200])
@@ -328,7 +413,11 @@ def main(argv: list[str]) -> int:
         except RuntimeError as exc:
             check("the hook server refuses a tool it does not serve", "unknown tool" in str(exc), str(exc)[:160])
 
-        check("every side-LLM call named its purpose", len(_StubLlm.calls) == 2, str(_StubLlm.calls))
+        check(
+            "every side-LLM call was an extraction",
+            len(_StubLlm.calls) >= 2 and all(call["kind"] == "extract" for call in _StubLlm.calls),
+            str(_StubLlm.calls),
+        )
         check("no call used the session model", all(call["model"] == "stub-extractor" for call in _StubLlm.calls))
     finally:
         for process in (reader, writer):
@@ -345,7 +434,11 @@ def main(argv: list[str]) -> int:
     print("\nllm_calls ledger")
     for purpose, model, ok in calls:
         print(f"  {purpose:<20} {model:<18} ok={ok}")
-    check("both side-LLM calls were recorded as successful", len(calls) == 2 and all(row[2] for row in calls))
+    check(
+        "every side-LLM call was recorded as successful",
+        len(calls) >= 2 and all(row[2] for row in calls),
+        str(calls),
+    )
 
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}")
     if not keep:

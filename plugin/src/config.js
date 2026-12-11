@@ -87,8 +87,9 @@ export function resolveConfig(raw, { home = '', userHome = '' } = {}) {
   const config = raw ?? {};
   const server = config.server ?? {};
   const ams = config.ams ?? {};
-  const checkpoint = config.checkpoint ?? {};
   const brief = config.brief ?? {};
+  const turns = config.turns ?? {};
+  const snapshot = config.snapshot ?? {};
   const remember = config.remember ?? {};
 
   const pythonPath = str(ams.pythonPath);
@@ -122,32 +123,47 @@ export function resolveConfig(raw, { home = '', userHome = '' } = {}) {
     },
     brief: {
       enabled: bool(brief.enabled, true),
-      query: str(brief.query),
-      limit: num(brief.limit, 8, { min: 1, max: 50 }),
-      tokens: num(brief.tokens, 1200, { min: 200, max: 8000 }),
+      // How many recent facts and how many one-hop neighbours the brief carries. Two numbers
+      // and not one budget: they bound different sections, and a shared budget would let the
+      // graph half starve the recency half depending on how the memory happens to be shaped.
+      limit: num(brief.limit, 5, { min: 1, max: 50 }),
+      related: num(brief.related, 5, { min: 0, max: 50 }),
       timeoutMs: num(brief.timeoutMs, 20_000, { min: 500 }),
     },
-    checkpoint: {
-      enabled: bool(checkpoint.enabled, true),
-      onCompaction: bool(checkpoint.onCompaction, true),
-      // Off by default, and deliberately: a checkpoint costs a side-LLM call, and a turn that
-      // waits for one is a turn the user experiences as a hang. The turn boundary is available
-      // for anyone who wants the note more often than compaction gives it.
-      onTurn: bool(checkpoint.onTurn, false),
-      turnEvery: num(checkpoint.turnEvery, 5, { min: 1 }),
-      minTurnGap: num(checkpoint.minTurnGap, 2, { min: 1 }),
-      // The size of the conversation, measured in message text, past which a turn checkpoint is
-      // worth taking even if the turn period has not come round. Numbers come from the
-      // compaction trigger's own budget rather than from taste: context fills up on characters.
-      thresholdChars: num(checkpoint.thresholdChars, 6_000, { min: 500 }),
-      tailMessages: num(checkpoint.tailMessages, 8, { min: 1, max: 40 }),
-      tailChars: num(checkpoint.tailChars, 4000, { min: 200, max: 20_000 }),
-      timeoutMs: num(checkpoint.timeoutMs, 45_000, { min: 1_000 }),
+    turns: {
+      // On by default, unlike the checkpoint it replaces: a turn record is what makes the next
+      // session able to answer "what were we doing", and an opt-in default left the memory with
+      // nothing but what the user explicitly asked to keep.
+      enabled: bool(turns.enabled, true),
+      // The excerpt the record keeps. Both bounds matter: messages bound a chatty turn, chars
+      // bound one long answer, and the record is appended to for the life of the session.
+      maxMessages: num(turns.maxMessages, 8, { min: 1, max: 40 }),
+      maxChars: num(turns.maxChars, 4_000, { min: 200, max: 20_000 }),
+      // Deriving facts costs one side-LLM call per block. Off means "record only": the text is
+      // on disk and `ingest --extract` can derive the facts later, which is the cheaper answer
+      // for a deployment without a side LLM.
+      extract: bool(turns.extract, true),
+      // How long the *turn boundary* waits for the write. It is not the call's budget: the write
+      // keeps running in the session queue after this expires, so a slow side-LLM extraction
+      // costs latency here and nothing else. Small on purpose — a turn boundary the user feels as
+      // a hang is worse than a record that lands a second later.
+      waitMs: num(turns.waitMs, 8_000, { min: 500 }),
+      // The call's own budget, which is what the side LLM gets.
+      timeoutMs: num(turns.timeoutMs, 45_000, { min: 1_000 }),
+    },
+    snapshot: {
+      enabled: bool(snapshot.enabled, true),
+      // Forced, and the reason the snapshot exists: it is the copy that survives compaction.
+      onCompaction: bool(snapshot.onCompaction, true),
+      maxMessages: num(snapshot.maxMessages, 20, { min: 1, max: 100 }),
+      maxChars: num(snapshot.maxChars, 12_000, { min: 200, max: 50_000 }),
+      timeoutMs: num(snapshot.timeoutMs, 60_000, { min: 1_000 }),
     },
     remember: {
+      // The write itself is the model's `memory_add` call. What this switches is the nudge that
+      // tells the model to make it when the user says 记住 — without the nudge the tool exists
+      // and nothing points at it.
       enabled: bool(remember.enabled, true),
-      timeoutMs: num(remember.timeoutMs, 60_000, { min: 1_000 }),
-      confirm: bool(remember.confirm, true),
     },
     project: {
       // See project.js: the default fence is one memory for the whole profile.
@@ -194,22 +210,24 @@ function resolvePath(value, home) {
  * Why the plugin cannot do its job, or ``null`` when it can do all of it.
  *
  * Returned rather than thrown at load: a Harness whose memory is misconfigured is still a
- * working Harness, and the reason has to survive to be read. ``brief`` and ``checkpoint`` are
- * listed separately because they fail differently — recall needs no model, a checkpoint does.
+ * working Harness, and the reason has to survive to be read. The brief is not in this list
+ * because it needs no model at all — a session with no side LLM still opens with its memory in
+ * front of it, and saying otherwise would be the wrong advice.
  */
 export function configProblems(config) {
   const problems = [];
   if (!config.server.python) problems.push('server.python is empty');
   if (!config.server.db) problems.push('server.db is empty');
-  const writes = config.checkpoint.enabled || config.remember.enabled;
+  const writes = config.turns.enabled || config.remember.enabled;
   if (writes && !config.ams.llmEndpoint) {
     problems.push(
-      'ams.llmEndpoint is unset: checkpoints and 记住 need a side LLM, so they are disabled '
-      + '(set ams.llmEndpoint/ams.llmModel, or the AMS_SIDE_LLM_ENDPOINT/AMS_SIDE_LLM_MODEL env vars)',
+      'ams.llmEndpoint is unset: deriving memory from turns and 记住 both need a side LLM, so '
+      + 'they are disabled (set ams.llmEndpoint/ams.llmModel, or the '
+      + 'AMS_SIDE_LLM_ENDPOINT/AMS_SIDE_LLM_MODEL env vars)',
     );
   }
   if (writes && !config.ams.llmModel) {
-    problems.push('ams.llmModel is unset: checkpoints and 记住 are disabled');
+    problems.push('ams.llmModel is unset: turn extraction and 记住 are disabled');
   }
   return problems.length ? problems : null;
 }

@@ -28,7 +28,7 @@ const SIDE_LLM_KEYS = {
 };
 
 /** Fields of the bundle row's `brief` section this page owns. */
-const BRIEF_FIELDS = ['enabled', 'limit', 'tokens'];
+const BRIEF_FIELDS = ['enabled', 'limit', 'related'];
 
 /**
  * Longest value still treated as a credential. A key is opaque, so there is no shape to check;
@@ -101,9 +101,10 @@ export function createHostApi({ ctx, config, logger, profilePath, status }) {
         readWrite: config.server.readWrite,
         briefEnabled: config.brief.enabled,
         rememberEnabled: config.remember.enabled,
-        checkpointEnabled: config.checkpoint.enabled,
+        turnsEnabled: config.turns.enabled,
+        snapshotEnabled: config.snapshot.enabled,
         // What the harness is actually doing, as opposed to what the config says: a missing
-        // side LLM is why 记住 and checkpoints are off, and the page must be able to say so.
+        // side LLM is why fact derivation and 记住 are off, and the page must be able to say so.
         sideLlmReady: Boolean(config.ams.llmEndpoint && config.ams.llmModel),
       },
       profile: await describeProfile(profilePath),
@@ -142,7 +143,7 @@ export function createHostApi({ ctx, config, logger, profilePath, status }) {
       brief: {
         enabled: Boolean(config.brief.enabled),
         limit: config.brief.limit,
-        tokens: config.brief.tokens,
+        related: config.brief.related,
       },
       model: config.ams.llmModel ?? '',
       // The isolation rule: AMS refuses a side LLM on the same host as the session model, so
@@ -197,8 +198,8 @@ export function createHostApi({ ctx, config, logger, profilePath, status }) {
         if (typeof brief.enabled === 'boolean') nextBrief.enabled = brief.enabled;
         const limit = Number(brief.limit);
         if (Number.isFinite(limit) && limit > 0) nextBrief.limit = Math.floor(limit);
-        const tokens = Number(brief.tokens);
-        if (Number.isFinite(tokens) && tokens > 0) nextBrief.tokens = Math.floor(tokens);
+        const related = Number(brief.related);
+        if (Number.isFinite(related) && related >= 0) nextBrief.related = Math.floor(related);
         next.brief = nextBrief;
       }
       return next;

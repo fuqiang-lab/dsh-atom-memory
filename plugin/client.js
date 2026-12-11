@@ -131,7 +131,7 @@ window.__ModuleLoader__.load({
         notReady: '旁路模型未配置，写入功能已停用',
         briefEnabled: '会话开始时注入记忆摘要',
         briefLimit: '摘要条数',
-        briefTokens: '摘要 token 上限',
+        briefRelated: '一跳上下文条数',
         invalidEndpoint: '接口地址必须以 http:// 或 https:// 开头。',
         invalidApiKey: '密钥不能包含空格、换行或其他控制字符；也可以填写保存它的环境变量名（如 DGX_CLUSTER_API_KEY）。',
         readOnly: '当前配置无法写入，请在配置文件中修改。',
@@ -253,7 +253,7 @@ window.__ModuleLoader__.load({
         notReady: 'Side model is not configured; writes are disabled',
         briefEnabled: 'Inject a memory brief at session start',
         briefLimit: 'Brief size',
-        briefTokens: 'Brief token budget',
+        briefRelated: 'One-hop context rows',
         readOnly: 'This configuration cannot be written from here; edit the profile file instead.',
         invalidEndpoint: 'The endpoint must start with http:// or https://.',
         invalidApiKey:

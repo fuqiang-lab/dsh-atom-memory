@@ -213,9 +213,10 @@ async function main() {
     assert.ok(config.server.db.startsWith(home), config.server.db);
     assert.ok(!config.server.db.includes(`${path.sep}profiles${path.sep}`), config.server.db);
   });
-  await check('the side LLM is configured, so the write hooks stay on', () => {
+  await check('the side LLM is configured, so derivation stays on', () => {
     assert.ok(config.ams.llmEndpoint && config.ams.llmModel);
-    assert.equal(config.checkpoint.enabled, true);
+    assert.equal(config.turns.enabled, true);
+    assert.equal(config.turns.extract, true);
     assert.equal(config.remember.enabled, true);
   });
 
@@ -240,10 +241,10 @@ async function main() {
     assert.ok(tools.includes('memory_next_step'), tools.join(','));
   });
 
-  await check('the writer serves exactly the two write hooks and nothing else', async () => {
+  await check('the writer serves exactly the hook writes and nothing else', async () => {
     writer = await new McpProcess(entries.write).start();
     const tools = (await writer.toolNames()).sort();
-    assert.deepEqual(tools, ['hook_checkpoint', 'hook_remember']);
+    assert.deepEqual(tools, ['hook_remember', 'hook_snapshot', 'hook_turn']);
   });
 
   await check('the writer refuses memory_forget, even over the wire', async () => {
@@ -269,6 +270,35 @@ async function main() {
     });
     assert.ok(stored && stored.stored && stored.stored.length > 0, JSON.stringify(stored));
     assert.ok(stored.stored[0].fact_id);
+  });
+
+  await check('hook_turn records a turn and derives facts from it', async () => {
+    const turn = await writer.callRaw('hook_turn', {
+      project,
+      session_id: 'verify0001',
+      turn: 1,
+      messages: [
+        { role: 'user', text: '把迁移脚本拆成两步，先加列再回填。' },
+        { role: 'assistant', text: '拆好了，回填走后台任务。' },
+      ],
+      at: '2026-12-09T04:01:00Z',
+    });
+    assert.ok(turn && turn.appended === true, JSON.stringify(turn));
+    assert.ok(turn.file_path && turn.file_path.startsWith('sessions/'), JSON.stringify(turn));
+  });
+
+  await check('the record a fact cites exists on disk beside the database', async () => {
+    const recordPath = path.join(path.dirname(runDb), 'sessions', project, 'verify0001.md');
+    const text = await readFile(recordPath, 'utf8');
+    assert.ok(text.includes('把迁移脚本拆成两步，先加列再回填。'), text.slice(0, 200));
+    // The tool output and reasoning are refused by shape, so nothing else can be in there.
+    assert.ok(!text.includes('```'), 'a record is conversation, not process context');
+  });
+
+  await check('the startup brief answers for this project', async () => {
+    const brief = await reader.callRaw('hook_brief', { project });
+    assert.ok(brief && brief.project === project, JSON.stringify(brief));
+    assert.ok(brief.counts && typeof brief.counts.recent === 'number', JSON.stringify(brief));
   });
 
   await check('memory_recall sees what the writer wrote', async () => {

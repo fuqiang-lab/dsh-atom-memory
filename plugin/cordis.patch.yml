@@ -1,14 +1,17 @@
 # dsh-atom-memory bundle layer.
 #
-# Inserts the AMS memory hooks into the running plugin tree. The plugin owns three triggers and
+# Inserts the AMS memory hooks into the running plugin tree. The plugin owns four triggers and
 # AMS owns everything they write:
 #
-#   session start  → recall active tasks + recent work, inject one brief
-#   compaction     → write a checkpoint note before the context is replaced
-#   「记住…」      → hand the instruction to AMS, which extracts and stores the facts
+#   session start  → the brief: active tasks, recent work, one hop, the last checkpoint
+#   turn settled   → the turn: the human's request and what the assistant concluded
+#   compaction     → a snapshot of the visible conversation, copied before it is replaced
+#   「记住…」      → the model calls `memory_add`, which stores the instruction's facts
 #
-# AMS is reached over MCP: two servers on one database, one read-only for the model and one
-# narrowed to `hook_remember`/`hook_checkpoint` for the hooks.
+# AMS is reached over MCP: two servers on one database, one read-only, and one narrowed to
+# `hook_remember`/`hook_turn`/`hook_snapshot` for the hooks. The records themselves are append-only
+# Markdown under `sessions/` beside the database — `ams.sqlite3` holds the derived facts, and the
+# text they cite stays readable (and re-ingestable) without it.
 #
 # `server.python` must be an interpreter that can import AMS — `ams` is installed editable from
 # this repository, so this is the Python whose user site holds that `.pth`. The Host spawns MCP
@@ -17,8 +20,8 @@
 # (which is resolved in this process, not in the child).
 #
 # The side LLM has no default on purpose — AMS will not fall back to the session model (G2). If
-# `ams.llmEndpoint`/`ams.llmModel` are empty the plugin still starts, but the write hooks are
-# turned off with a logged reason rather than retried every turn.
+# `ams.llmEndpoint`/`ams.llmModel` are empty the plugin still starts, the brief still works, and
+# turn records are written without deriving facts; `ams ingest --extract` derives them later.
 - insert:
     - id: atom-memory
       name: dsh-atom-memory
@@ -38,7 +41,7 @@
           # your own OpenAI-compatible /v1 endpoint and model, e.g.
           #   llmEndpoint: http://127.0.0.1:8888/v1
           #   llmModel: deepseek-v4.1-flash
-          # Until they are set the plugin still starts, but the write hooks stay off.
+          # Until they are set the plugin still starts, but facts are not derived from turns.
           llmEndpoint: ''
           llmModel: ''
           # Either a literal key or the NAME of an environment variable, resolved in this
@@ -52,15 +55,27 @@
           scope: global
         brief:
           enabled: true
-          limit: 8
-          tokens: 1200
-        checkpoint:
+          # Recent facts, and one-hop neighbours of them. Two bounds because they cap different
+          # sections; a shared budget would let one starve the other.
+          limit: 5
+          related: 5
+        turns:
           enabled: true
+          # The excerpt the record keeps: messages bound a chatty turn, chars bound a long answer.
+          maxMessages: 8
+          maxChars: 4000
+          # Derive facts from the turn through the side LLM. Off means "record only".
+          extract: true
+          # How long the turn boundary waits for the write; the write itself continues after it.
+          waitMs: 8000
+          timeoutMs: 45000
+        snapshot:
+          enabled: true
+          # Forced: it is the copy that survives the compaction it is taken for.
           onCompaction: true
-          onTurn: false
-          thresholdChars: 6000
-          tailMessages: 8
-          tailChars: 4000
+          maxMessages: 20
+          maxChars: 12000
+          timeoutMs: 60000
         remember:
+          # The write is the model's `memory_add` call; this switches the nudge that asks for it.
           enabled: true
-          confirm: true

@@ -4,13 +4,21 @@ The DeepSeek Harness half of the AMS memory system. It connects DSH to [AMS](../
 MCP and decides **when** memory is read and written; AMS decides **what** a memory is, composes
 it, and stores it.
 
-Three triggers, one rule each:
+Four triggers, one rule each:
 
 | When | What happens |
 | --- | --- |
-| Session start | Recall active tasks and recent work, inject one brief |
-| Compaction (and, opt-in, a settling turn) | Write a checkpoint note before the context is replaced |
-| The user says 「记住…」 | Hand the instruction to AMS, which extracts and stores the facts |
+| Session start (`agent/created`) | Recall the brief — active tasks, recent work, one-hop context, latest checkpoint — and inject it; a brief already in the history is not injected twice |
+| Turn settled (`agent/turn-stopping`) | Record the turn: the human's request and the assistant's conclusion. No tool calls, no reasoning |
+| Before compaction (`compaction/start`) | Copy the visible conversation synchronously, then append the snapshot asynchronously |
+| The user says 「记住…」 | Nudge the model to call `memory_add`; the model's tool call is the write |
+
+## Where the records live
+
+The hooks write their text to append-only Markdown, `sessions/<project>/<session>.md` beside the
+database (`server.db`), and the facts cite character ranges inside it. That is what makes a
+citation openable: `ams.sqlite3` holds the derived layer and can be rebuilt, the record is the
+text it was derived from. `ams ingest --extract` re-derives facts from those files.
 
 ## Why two servers on one database
 
@@ -19,8 +27,8 @@ must not share a vocabulary:
 
 | Server | Catalogue | Who calls it |
 | --- | --- | --- |
-| `ams` | the whole read catalogue, plus `hook_extract`/`hook_summarise` | the plugin only |
-| `ams_writer` | `hook_remember`, `hook_checkpoint` only | the plugin only |
+| `ams` | the whole read catalogue, plus `hook_brief` and `hook_extract` | the plugin only |
+| `ams_writer` | `hook_remember`, `hook_turn`, `hook_snapshot` only | the plugin only |
 
 ### What the model actually sees
 
@@ -49,8 +57,8 @@ Two consequences worth knowing before changing this:
   `ctx.tools.execute`, which is the path every hook write uses. A root-level mask would silence
   the plugin's own checkpoints along with the model's access.
 
-The writer runs with `--allow-write --tools hook_remember,hook_checkpoint`, so `memory_forget`
-is not merely unused where the hooks write — it is not reachable there at all.
+The writer runs with `--allow-write --tools hook_remember,hook_turn,hook_snapshot`, so
+`memory_forget` is not merely unused where the hooks write — it is not reachable there at all.
 
 ## Configuration
 
@@ -61,17 +69,20 @@ overrides it. Every value below is optional except the side LLM.
 | --- | --- | --- |
 | `server.python` | `python` | Must import AMS. Editable installs put the `.pth` in a user site, so this has to be the right interpreter. |
 | `server.db` | `<user home>/.dsh/memory/ams.sqlite3` | Shared by every profile on the machine. An explicit value wins; an absolute path is kept, a relative one resolves against the profile home. |
-| `server.readWrite` | `true` | `false` disables the write server, the checkpoint hook and 记住. |
+| `server.readWrite` | `true` | `false` disables the write server, so nothing is recorded and 记住 has nowhere to write. |
 | `ams.pythonPath` | — | Passed as `PYTHONPATH`; needed when AMS is a `src/` checkout and not installed. |
 | `ams.llmEndpoint`, `ams.llmModel` | — | The side LLM. **No default**, see G2 below. |
 | `ams.llmApiKey` | — | The key, **or the name of a variable holding it**. |
 | `ams.sessionLlmEndpoint` | — | Leave empty, see G2 below. |
 | `project.id` / `project.scope` | `global` / `global` | The memory fence. `scope: directory` opts in to per-directory fences. |
-| `brief.*` | `limit 8`, `tokens 1200` | The startup brief. |
-| `checkpoint.onCompaction` | `true` | Forced: it is the write that survives compaction. |
-| `checkpoint.onTurn` | `false` | Off because a checkpoint costs a model call and a turn must not wait for one. |
-| `checkpoint.thresholdChars` | `6000` | A turn checkpoint becomes due once the conversation is this large. |
-| `remember.confirm` | `true` | Confirm in-session with the facts AMS actually stored. |
+| `brief.limit` / `brief.related` | `5` / `5` | Recent facts, and one-hop neighbours of them. Two bounds, so one section cannot starve the other. |
+| `turns.enabled` | `true` | Record every settled turn. |
+| `turns.maxMessages` / `turns.maxChars` | `8` / `4000` | The excerpt a turn keeps. |
+| `turns.extract` | `true` | Derive facts from the turn through the side LLM. `false` records without deriving. |
+| `turns.waitMs` | `8000` | How long the turn boundary waits for the write; the write itself continues after it. |
+| `snapshot.onCompaction` | `true` | Forced: it is the copy that survives the compaction it is taken for. |
+| `snapshot.maxMessages` / `snapshot.maxChars` | `20` / `12000` | The snapshot's bound over the visible conversation. |
+| `remember.enabled` | `true` | The 记住 nudge. The write itself is the model's `memory_add` call. |
 
 ### G2: the side LLM is not the session model
 
@@ -82,8 +93,9 @@ endpoint resolves to the same host as the declared session endpoint. So:
 - leave `ams.sessionLlmEndpoint` **empty** unless you know it differs — an empty value means
   "not declared", which is honest, and a wrong value refuses every write hook.
 
-If `ams.llmEndpoint`/`ams.llmModel` are empty the plugin still starts; the write hooks are
-switched off once, with a logged reason, instead of failing every turn.
+If `ams.llmEndpoint`/`ams.llmModel` are empty the plugin still starts, the brief still works, and
+turns are still recorded — only the fact derivation is switched off once, with a logged reason.
+The text stays on disk, and `ams ingest --extract` derives from it whenever a side LLM exists.
 
 ### Why the API key is special
 
@@ -99,7 +111,7 @@ variable, and resolves the name in the Host process before handing the value to 
 npm install dsh-atom-memory --prefix "$env:USERPROFILE\.dsh\profiles\<profile>"
 
 # 2. Insert it, and disable any other memory bundle: two sets of hooks on the same events means
-#    two briefs and two checkpoints per session.
+#    two briefs and two turn records per session.
 ```
 
 ```yaml
@@ -191,21 +203,32 @@ bridge itself put on the call block.
 `test/bridge.test.mjs` pins both contracts, and its fakes are copies of `ToolBatchInput` and
 `ToolBatchResult` from `@deepseek-ai/dsh-tools` rather than guesses.
 
-If the database is still empty after that, check the two things this plugin disables on purpose:
+If the database is still empty after that, check three things, in this order:
 
 ```powershell
-python -m ams.cli --db "$env:USERPROFILE\.dsh\memory\ams.sqlite3" status   # AMS's own view
+# 1. What memory thinks of itself: consistency, dangling edges, the pending queue.
+python -m ams.cli --db "$env:USERPROFILE\.dsh\memory\ams.sqlite3" status
+
+# 2. What the next session would be told. An empty brief means no facts, not a silent plugin.
+python -m ams.cli --db "$env:USERPROFILE\.dsh\memory\ams.sqlite3" brief --project global
+
+# 3. Whether the records exist at all. They are the text every fact cites.
+Get-ChildItem "$env:USERPROFILE\.dsh\memory\sessions" -Recurse
 ```
 
-and `ams.llmEndpoint`/`ams.llmModel`: without a side LLM the plugin starts with 记住 and
-checkpoints turned off, and says so at load.
+If `sessions\` is missing, no hook write reached AMS: check the write server's state on the
+settings page. If the records exist but the fact count stays at zero, `ams.llmEndpoint`/
+`ams.llmModel` are unset — without a side LLM the plugin records and briefs but derives nothing,
+and says so at load. `ams ingest --extract` catches up once it is configured.
 
 ## What is verified, and what is not
 
-Verified: the hooks against a fake harness; the bridge against DSH's dispatch contract (a signal,
-a model-shaped call block, a `results`/`callId` answer, a deadline, cancellation, error payloads,
-the MCP wrapper unwrapped once); both MCP servers over stdio with AMS's real behaviour; the
-capability split; the isolation refusal; the bundle's module shape and patch.
+Verified: the hooks against a fake harness (including that a turn record carries no tool output
+and that a compaction copies before the surface is replaced); the bridge against DSH's dispatch
+contract (a signal, a model-shaped call block, a `results`/`callId` answer, a deadline,
+cancellation, error payloads, the MCP wrapper unwrapped once); both MCP servers over stdio with
+AMS's real behaviour; that every record file a fact cites exists and the cited range quotes the
+text; the capability split; the isolation refusal; the bundle's module shape and patch.
 
 Not verified, because it needs a running Host: that `agent/turn-stopping` delivers an `agent` in
 its payload (the hook falls back to `ctx.agents.currentInitiator?.()` when it does not), and that

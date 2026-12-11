@@ -1,13 +1,16 @@
 /**
- * The hooks, against a fake harness.
+ * The four hooks, against a fake harness.
  *
- * What is worth testing here is not that the code runs — it is the four things that would fail
+ * What is worth testing here is not that the code runs — it is the six things that would fail
  * silently in production and cannot be seen from a unit test of a pure function:
  *
- * - the brief arrives on the first admitted step, once, and is tagged as the plugin's own;
- * - 记住 fires on a human message and *never* on the plugin's own injected text;
+ * - the brief arrives once, on the first admitted step, tagged as the plugin's own, and not at all
+ *   when one is already in the history;
+ * - a turn record carries the human request and the assistant's conclusion, and nothing else;
+ * - a compaction copies the text *before* the surface is replaced, then writes afterwards;
+ * - 记住 nudges the model towards `memory_add` and never writes memory itself;
  * - a failing AMS degrades to "no memory" instead of failing the turn;
- * - a checkpoint written before compaction carries the text that is about to be dropped.
+ * - the plugin's own injected text is never mistaken for the user speaking.
  *
  * The fake is deliberately literal about DSH's contracts: `ctx.on` per event, a waterfall
  * `pre-step` whose `next()` returns the entering messages, a serial `turn-stopping`, the
@@ -29,13 +32,17 @@ function human(id, text) {
   return { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId: `rpc-${id}` } };
 }
 
-function assistant(id, text) {
-  return { id, role: 'assistant', content: [{ type: 'text', text }] };
+function assistant(id, text, extra = []) {
+  return { id, role: 'assistant', content: [{ type: 'text', text }, ...extra] };
+}
+
+function toolResult(id, text) {
+  return { id, role: 'tool', content: [{ type: 'text', text }], source: { kind: 'tool' } };
 }
 
 /**
- * A session whose surface is what the tests say it is, with `compaction/start` able to clear it
- * — which is what makes "the checkpoint copied the text in time" observable.
+ * A session whose surface is what the tests say it is, with `compaction/start` able to clear it —
+ * which is what makes "the snapshot copied the text in time" observable.
  */
 class FakeSession {
   constructor(id, messages = []) {
@@ -123,6 +130,7 @@ function fakeCtx({ connected = [READ_SERVER, WRITE_SERVER], reply = () => ({}) }
     },
     agents: {
       get: (id) => live.get(String(id)),
+      currentInitiator: () => [...live.values()].at(-1) ?? null,
       /** What the harness does when an agent is created or disposed. */
       track: (agent) => live.set(String(agent.id), agent),
     },
@@ -145,7 +153,9 @@ function fakeCtx({ connected = [READ_SERVER, WRITE_SERVER], reply = () => ({}) }
     server: { db: 'D:/work/ams.sqlite3' },
     ams: { llmEndpoint: 'http://side-llm/v1', llmModel: 'summariser' },
     project: { id: 'demo' },
-    checkpoint: { timeoutMs: 2_000 },
+    // Short enough that a hung fake fails the test rather than the suite's timeout.
+    turns: { waitMs: 200 },
+    snapshot: { timeoutMs: 2_000 },
   });
 
   const hooks = installHooks({ ctx, config, logger: ctx.logger });
@@ -173,8 +183,8 @@ function fakeCtx({ connected = [READ_SERVER, WRITE_SERVER], reply = () => ({}) }
 
 /**
  * Create the agent the way the harness would: registered before any event reaches a hook, so
- * `session/event` can resolve a session back to its agent. `fakeCtx` records the harness it
- * built, which is what makes the registration visible here without threading it through.
+ * `session/event` can resolve a session back to its agent. `fakeCtx` records the harness it built,
+ * which is what makes the registration visible here without threading it through.
  */
 function makeAgent(session) {
   const agent = new FakeAgent(session);
@@ -182,28 +192,47 @@ function makeAgent(session) {
   return agent;
 }
 
-const RECALL_HIT = {
-  facts: ['f_1'],
-  context: 'f_1 @ sessions/remember.md#s-t1-b0 [用户]',
-  coverage_line: '',
-  contradictions: [],
+const BRIEF = {
+  project: 'demo',
+  active: { blocked: [], ready: [{ fact_id: 'f_2', statement: '写迁移脚本', fact_type: 'plan' }] },
+  recent: [{ fact_id: 'f_3', statement: '拆了迁移脚本', fact_type: 'progress' }],
+  related: [{ fact_id: 'f_4', statement: '回填走后台任务', fact_type: 'decision', via: 'refines', from: 'f_3' }],
+  checkpoint: { fact_id: 'f_5', statement: '检查点 demo 会话sess-1 compaction 第2轮' },
+  counts: { blocked: 0, ready: 1, recent: 1, related: 1 },
 };
-const NEXT_STEP = { blocked: [], ready: [{ statement: '写迁移脚本', fact_type: 'plan' }] };
 
-/** The default AMS answers, by public tool name. */
+const EMPTY_BRIEF = {
+  project: 'demo',
+  active: { blocked: [], ready: [] },
+  recent: [],
+  related: [],
+  checkpoint: null,
+  counts: { blocked: 0, ready: 0, recent: 0, related: 0 },
+};
+
+/** The default AMS answers, by registered tool name. */
 function amsReplies(overrides = {}) {
   const table = {
-    [toolName(READ_SERVER, 'memory_recall')]: RECALL_HIT,
-    [toolName(READ_SERVER, 'memory_next_step')]: NEXT_STEP,
-    [toolName(WRITE_SERVER, 'hook_remember')]: {
-      stored: [{ fact_id: 'f_9', statement: '部署窗口定在周四晚八点', status: 'inserted' }],
-      block_id: 'demo-t1-b0',
+    [toolName(READ_SERVER, 'hook_brief')]: BRIEF,
+    [toolName(WRITE_SERVER, 'hook_turn')]: {
+      file_path: 'sessions/demo/sess-1.md',
+      round: 1,
+      blocks: ['sess0001-t1-b0', 'sess0001-t1-b1'],
+      appended: true,
+      stored: 1,
+      extracted: true,
     },
-    [toolName(WRITE_SERVER, 'hook_checkpoint')]: {
-      fact_id: 'f_cp',
-      note_fact_id: 'f_note',
-      status: 'inserted',
-      blocks: ['demo-t1-b0'],
+    [toolName(WRITE_SERVER, 'hook_snapshot')]: {
+      file_path: 'sessions/demo/sess-1.md',
+      round: 2,
+      blocks: ['sess0001-t2-b0'],
+      appended: true,
+      checkpoint_fact_id: 'f_cp',
+    },
+    [toolName(WRITE_SERVER, 'hook_remember')]: {
+      stored: [{ fact_id: 'f_9', statement: '部署窗口定在周四晚八点' }],
+      block_id: 'sess0001-t1-b0',
+      file_path: 'sessions/demo/sess-1.md',
     },
     ...overrides,
   };
@@ -213,9 +242,12 @@ function amsReplies(overrides = {}) {
   };
 }
 
+const callsTo = (harness, server, tool) =>
+  harness.calls.filter((call) => call.name === toolName(server, tool));
+
 // -------------------------------------------------------------------- brief
 
-test('the brief arrives on the first step, once, and is tagged as the plugin\'s own', async () => {
+test('the brief arrives on the first step, once, with the four sections', async () => {
   const session = new FakeSession('sess-1', [human('m1', '你好')]);
   const harness = fakeCtx({ reply: amsReplies() });
   const agent = makeAgent(session);
@@ -227,22 +259,52 @@ test('the brief arrives on the first step, once, and is tagged as the plugin\'s 
   const [brief] = agent.injected;
   assert.equal(brief.source.kind, 'atom-memory');
   assert.equal(brief.source.form, 'brief');
-  assert.ok(brief.content[0].text.includes('记忆简报'));
-  assert.ok(brief.content[0].text.includes('写迁移脚本'));
+  const text = brief.content[0].text;
+  for (const heading of ['### 活跃任务', '### 近期工作', '### 一跳上下文', '### 最新检查点']) {
+    assert.ok(text.includes(heading), `${heading} missing from the brief`);
+  }
 
-  // Recall is asked with the resolved project fence, which is what AMS fences retrieval on.
-  const recall = harness.calls.find((call) => call.name === toolName(READ_SERVER, 'memory_recall'));
-  assert.equal(recall.args.project, 'demo');
+  // Asked with the resolved project fence and the two section bounds, which is what AMS reads.
+  const [request] = callsTo(harness, READ_SERVER, 'hook_brief');
+  assert.equal(request.args.project, 'demo');
+  assert.equal(request.args.recent, harness.config.brief.limit);
+  assert.equal(request.args.related, harness.config.brief.related);
+});
+
+test('the brief is started at agent creation, not only at the first step', async () => {
+  const session = new FakeSession('sess-1', [human('m1', '你好')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  await harness.emit('agent/created', { agent });
+  await harness.hooks.settle();
+  assert.equal(callsTo(harness, READ_SERVER, 'hook_brief').length, 1);
+
+  // The first step reuses the same in-flight/已完成 promise instead of asking again.
+  await harness.step(agent, 1);
+  assert.equal(callsTo(harness, READ_SERVER, 'hook_brief').length, 1);
+});
+
+test('a brief already in the visible history is not injected again', async () => {
+  const restored = {
+    id: 'm0',
+    role: 'user',
+    content: [{ type: 'text', text: '<!-- ams-brief project=demo at=earlier -->\n## 记忆简报' }],
+    source: { kind: 'atom-memory', form: 'brief' },
+  };
+  const session = new FakeSession('sess-1', [restored, human('m1', '继续')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  await harness.step(agent, 1);
+
+  assert.equal(agent.injected.length, 0);
+  assert.equal(callsTo(harness, READ_SERVER, 'hook_brief').length, 0, 'no query is spent on a brief we have');
 });
 
 test('an empty memory injects nothing at all', async () => {
   const session = new FakeSession('sess-1', [human('m1', '你好')]);
-  const harness = fakeCtx({
-    reply: amsReplies({
-      [toolName(READ_SERVER, 'memory_recall')]: { facts: [], context: '', coverage_line: '', contradictions: [] },
-      [toolName(READ_SERVER, 'memory_next_step')]: { blocked: [], ready: [] },
-    }),
-  });
+  const harness = fakeCtx({ reply: amsReplies({ [toolName(READ_SERVER, 'hook_brief')]: EMPTY_BRIEF }) });
   const agent = makeAgent(session);
 
   await harness.step(agent, 1);
@@ -262,12 +324,10 @@ test('a disconnected memory server is recorded and does not fail the step', asyn
   assert.match(state.errors[0].message, /not connected/);
 });
 
-test('a throwing recall is recorded, and the step still enters', async () => {
+test('a throwing brief is recorded, and the step still enters', async () => {
   const session = new FakeSession('sess-1', [human('m1', '你好')]);
   const harness = fakeCtx({
-    reply: amsReplies({
-      [toolName(READ_SERVER, 'memory_recall')]: new Error('sidecar died'),
-    }),
+    reply: amsReplies({ [toolName(READ_SERVER, 'hook_brief')]: new Error('sidecar died') }),
   });
   const agent = makeAgent(session);
 
@@ -276,99 +336,104 @@ test('a throwing recall is recorded, and the step still enters', async () => {
   assert.match(harness.hooks.snapshot()[0].errors[0].message, /sidecar died/);
 });
 
-// ----------------------------------------------------------------- remember
+// --------------------------------------------------------------------- turns
 
-test('记住 stores the instruction through AMS and confirms with the stored facts', async () => {
-  const session = new FakeSession('sess-2', [human('m1', '记住：部署窗口定在周四晚八点')]);
+test('a settled turn records the human request and the conclusion, and nothing else', async () => {
+  const session = new FakeSession('sess-2', [
+    human('m1', '上一轮'),
+    assistant('m2', '上一轮的回答'),
+    toolResult('t1', '构建日志'),
+    human('m3', '把迁移脚本拆成两步'),
+    assistant('m4', '拆好了，回填走后台任务', [{ type: 'reasoning', text: '先想想' }]),
+  ]);
   const harness = fakeCtx({ reply: amsReplies() });
   const agent = makeAgent(session);
 
-  await harness.step(agent, 1);
+  await harness.emit('agent/turn-stopping', { agent, turn: 3 });
+  await harness.hooks.settle();
 
-  const remember = harness.calls.find((call) => call.name === toolName(WRITE_SERVER, 'hook_remember'));
-  assert.ok(remember, 'the instruction must reach the writer server');
-  assert.equal(remember.args.instruction, '部署窗口定在周四晚八点');
-  assert.equal(remember.args.project, 'demo');
-  assert.equal(remember.args.session_id, 'sess-2');
-
-  // The confirmation is the last injected message: the brief came first on the same step.
-  const confirmation = agent.injected.at(-1);
-  assert.equal(confirmation.source.form, 'remember');
-  assert.ok(confirmation.content[0].text.includes('部署窗口定在周四晚八点'));
+  const [record] = callsTo(harness, WRITE_SERVER, 'hook_turn');
+  assert.ok(record, 'the turn must reach the writer server');
+  assert.equal(record.args.turn, 3);
+  assert.equal(record.args.project, 'demo');
+  assert.equal(record.args.session_id, 'sess-2');
+  assert.deepEqual(record.args.messages, [
+    { role: 'user', text: '把迁移脚本拆成两步' },
+    { role: 'assistant', text: '拆好了，回填走后台任务' },
+  ]);
+  assert.equal(record.args.extract, true);
 });
 
-test('the same instruction is written once per turn, however many steps run', async () => {
-  const session = new FakeSession('sess-2', [human('m1', '记住：周四上线')]);
+test('the turn record never carries the plugin\'s own injected text', async () => {
+  const session = new FakeSession('sess-2', [human('m1', '做事')]);
   const harness = fakeCtx({ reply: amsReplies() });
   const agent = makeAgent(session);
 
-  await harness.step(agent, 1);
-  await harness.step(agent, 1);
-  await harness.step(agent, 2);
+  await harness.step(agent, 1); // injects the brief
+  session.push(assistant('m2', '做完了'));
+  await harness.emit('agent/turn-stopping', { agent, turn: 1 });
+  await harness.hooks.settle();
 
-  const writes = harness.calls.filter((call) => call.name === toolName(WRITE_SERVER, 'hook_remember'));
-  // Once for turn 1 (steps 1-2 are the same turn), and once more for turn 2, where the same
-  // words are a new instruction rather than a retry.
-  assert.equal(writes.length, 2);
+  const [record] = callsTo(harness, WRITE_SERVER, 'hook_turn');
+  assert.deepEqual(record.args.messages, [
+    { role: 'user', text: '做事' },
+    { role: 'assistant', text: '做完了' },
+  ]);
 });
 
-test('the plugin\'s own injected text is never an instruction', async () => {
-  // A brief that quotes a stored "记住：…" fact is the exact shape that would re-write memory
-  // on every startup if provenance were ignored.
-  const session = new FakeSession('sess-3', [human('m1', '看看代码')]);
-  const quoted = {
-    facts: ['f_1'],
-    context: '记住：部署窗口定在周四晚八点',
-    coverage_line: '',
-    contradictions: [],
-  };
+test('a turn with no conversation writes nothing', async () => {
+  const session = new FakeSession('sess-2', [toolResult('t1', '只有工具输出')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  await harness.emit('agent/turn-stopping', { agent, turn: 1 });
+  await harness.hooks.settle();
+
+  assert.deepEqual(callsTo(harness, WRITE_SERVER, 'hook_turn'), []);
+});
+
+test('an aborted turn writes nothing', async () => {
+  const session = new FakeSession('sess-3', [human('m1', '做事')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  const controller = new AbortController();
+  controller.abort();
+  await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: controller.signal });
+  await harness.hooks.settle();
+
+  assert.deepEqual(callsTo(harness, WRITE_SERVER, 'hook_turn'), []);
+});
+
+test('a failed turn record is kept in the session state, and the boundary is not failed', async () => {
+  const session = new FakeSession('sess-4', [human('m1', '做事')]);
   const harness = fakeCtx({
-    reply: amsReplies({ [toolName(READ_SERVER, 'memory_recall')]: quoted }),
+    reply: amsReplies({ [toolName(WRITE_SERVER, 'hook_turn')]: new Error('database is locked') }),
   });
   const agent = makeAgent(session);
 
-  await harness.step(agent, 1);
-  await harness.step(agent, 2);
+  await harness.emit('agent/turn-stopping', { agent, turn: 1 });
+  await harness.hooks.settle();
 
-  const writes = harness.calls.filter((call) => call.name === toolName(WRITE_SERVER, 'hook_remember'));
-  assert.equal(writes.length, 0);
+  const state = harness.hooks.snapshot().find((entry) => entry.id === 'sess-4');
+  assert.match(state.errors.at(-1).message, /database is locked/);
 });
 
-test('an instruction the extractor rejects still tells the user, rather than staying silent', async () => {
-  const session = new FakeSession('sess-4', [human('m1', '记住：好的')]);
-  const harness = fakeCtx({
-    reply: amsReplies({ [toolName(WRITE_SERVER, 'hook_remember')]: { stored: [] } }),
-  });
+test('turns can be switched off, and then nothing is recorded', async () => {
+  const session = new FakeSession('sess-5', [human('m1', '做事')]);
+  const harness = fakeCtx({ reply: amsReplies() });
   const agent = makeAgent(session);
+  harness.config.turns.enabled = false;
 
-  await harness.step(agent, 1);
-  const message = agent.injected.at(-1);
-  assert.equal(message.source.form, 'remember-empty');
-  assert.match(message.content[0].text, /没有写入任何事实/);
+  await harness.emit('agent/turn-stopping', { agent, turn: 1 });
+  await harness.hooks.settle();
+
+  assert.deepEqual(callsTo(harness, WRITE_SERVER, 'hook_turn'), []);
 });
 
-test('a failed write is retried on the next step instead of being lost', async () => {
-  const session = new FakeSession('sess-5', [human('m1', '记住：周四上线')]);
-  let attempts = 0;
-  const harness = fakeCtx({
-    reply: amsReplies({
-      [toolName(WRITE_SERVER, 'hook_remember')]: () => {
-        attempts += 1;
-        return attempts === 1 ? new Error('database is locked') : { stored: [{ fact_id: 'f_2', statement: '周四上线' }] };
-      },
-    }),
-  });
-  const agent = makeAgent(session);
+// ------------------------------------------------------------------ snapshot
 
-  await harness.step(agent, 1);
-  await harness.step(agent, 1);
-  assert.equal(attempts, 2);
-  assert.equal(agent.injected.at(-1).source.form, 'remember');
-});
-
-// --------------------------------------------------------------- checkpoint
-
-test('a checkpoint before compaction keeps the text that compaction is about to drop', async () => {
+test('a compaction copies the conversation before the surface is replaced', async () => {
   const session = new FakeSession('sess-6', [
     human('m1', '把迁移脚本拆成两步'),
     assistant('m2', '拆好了，回填走后台任务'),
@@ -381,77 +446,33 @@ test('a checkpoint before compaction keeps the text that compaction is about to 
   await harness.emit('session/event', session, { type: 'compaction/start', seq: 9 });
   // The surface is replaced immediately after the event, as the real compaction does.
   session.messages.length = 0;
-  // The listener snapshots synchronously and writes on its queue, so the write lands later.
+  // The listener copies synchronously and writes on its queue, so the write lands later.
   await harness.hooks.settle();
 
-  const checkpoint = harness.calls.find((call) => call.name === toolName(WRITE_SERVER, 'hook_checkpoint'));
-  assert.ok(checkpoint, 'compaction must force a checkpoint');
-  assert.equal(checkpoint.args.reason, 'compaction');
-  assert.ok(checkpoint.args.digest.includes('把迁移脚本拆成两步'), checkpoint.args.digest);
-  assert.ok(checkpoint.args.digest.includes('回填走后台任务'), checkpoint.args.digest);
-  assert.equal(checkpoint.args.users, 1);
+  const [snapshot] = callsTo(harness, WRITE_SERVER, 'hook_snapshot');
+  assert.ok(snapshot, 'compaction must force a snapshot');
+  assert.equal(snapshot.args.reason, 'compaction');
+  assert.deepEqual(snapshot.args.messages, [
+    { role: 'user', text: '把迁移脚本拆成两步' },
+    { role: 'assistant', text: '拆好了，回填走后台任务' },
+  ]);
 });
 
-test('a turn boundary does not checkpoint unless it is asked to', async () => {
-  const session = new FakeSession('sess-6', [human('m1', '做事'), assistant('m2', '做过')]);
+test('a snapshot is not taken for an unrelated session event', async () => {
+  const session = new FakeSession('sess-6', [human('m1', '做事')]);
   const harness = fakeCtx({ reply: amsReplies() });
-  const agent = makeAgent(session);
+  makeAgent(session);
 
-  await harness.emit('agent/turn-stopping', { agent, turn: 1 });
+  await harness.emit('session/event', session, { type: 'session/flush', seq: 4 });
   await harness.hooks.settle();
 
-  assert.equal(
-    harness.calls.filter((call) => call.name === toolName(WRITE_SERVER, 'hook_checkpoint')).length,
-    0,
-  );
-});
-
-test('a turn checkpoint runs when enabled, and respects the cooldown', async () => {
-  const session = new FakeSession('sess-7', [human('m1', '做事'), assistant('m2', '做过')]);
-  const harness = fakeCtx({ reply: amsReplies() });
-  const agent = makeAgent(session);
-  harness.config.checkpoint.onTurn = true;
-  harness.config.checkpoint.minTurnGap = 2;
-  // Period 1 isolates the cooldown: without it every turn would be "not due", and a test that
-  // passes because nothing is due has not checked the cooldown at all.
-  harness.config.checkpoint.turnEvery = 1;
-
-  await harness.emit('agent/turn-stopping', { agent, turn: 1 });
-  await harness.hooks.settle();
-  await harness.emit('agent/turn-stopping', { agent, turn: 2 });
-  await harness.hooks.settle();
-  await harness.emit('agent/turn-stopping', { agent, turn: 3 });
-  await harness.hooks.settle();
-  await harness.emit('agent/turn-stopping', { agent, turn: 4 });
-  await harness.hooks.settle();
-
-  const turns = harness.calls.filter((call) => call.name === toolName(WRITE_SERVER, 'hook_checkpoint'));
-  // Turn 1 writes (nothing written yet); 2 and 3 are inside the two-turn cooldown; 4 is due.
-  assert.deepEqual(
-    turns.map((call) => call.args.reason),
-    ['turn', 'turn'],
-  );
-});
-
-test('an aborted turn writes nothing', async () => {
-  const session = new FakeSession('sess-8', [human('m1', '做事')]);
-  const harness = fakeCtx({ reply: amsReplies() });
-  const agent = makeAgent(session);
-  harness.config.checkpoint.onTurn = true;
-
-  const controller = new AbortController();
-  controller.abort();
-  await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: controller.signal });
-  await harness.hooks.settle();
-
-  const writes = harness.calls.filter((call) => call.name === toolName(WRITE_SERVER, 'hook_checkpoint'));
-  assert.deepEqual(writes, [], 'an aborted turn must not write a checkpoint');
+  assert.deepEqual(callsTo(harness, WRITE_SERVER, 'hook_snapshot'), []);
 });
 
 test('a compaction with no write server records why, instead of pretending it wrote', async () => {
   const session = new FakeSession('sess-9', [human('m1', '做事')]);
   const harness = fakeCtx({ connected: [READ_SERVER], reply: amsReplies() });
-  const agent = makeAgent(session);
+  makeAgent(session);
 
   await harness.emit('session/event', session, { type: 'compaction/start', seq: 3 });
   await harness.hooks.settle();
@@ -461,8 +482,80 @@ test('a compaction with no write server records why, instead of pretending it wr
   assert.match(state.errors.at(-1).message, /write server is not connected/);
 });
 
+// ------------------------------------------------------------------ remember
+
+test('记住 nudges the model towards memory_add, and does not write memory itself', async () => {
+  const session = new FakeSession('sess-10', [human('m1', '记住：部署窗口定在周四晚八点')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  await harness.step(agent, 1);
+
+  // The write belongs to the model's tool call; the hook only points at it.
+  assert.deepEqual(callsTo(harness, WRITE_SERVER, 'hook_remember'), []);
+
+  const nudge = agent.injected.find((message) => message.source.form === 'remember');
+  assert.ok(nudge, 'the model must be told that the user asked for a memory');
+  assert.equal(nudge.source.forMessage, 'm1');
+  assert.match(nudge.content[0].text, /memory_add/);
+  assert.ok(nudge.content[0].text.includes('部署窗口定在周四晚八点'));
+});
+
+test('the nudge is not repeated for the same message, however many steps run', async () => {
+  const session = new FakeSession('sess-10', [human('m1', '记住：周四上线')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  await harness.step(agent, 1);
+  await harness.step(agent, 1);
+  await harness.step(agent, 2);
+
+  assert.equal(agent.injected.filter((message) => message.source.form === 'remember').length, 1);
+});
+
+test('a message with no instruction gets no nudge', async () => {
+  const session = new FakeSession('sess-11', [human('m1', '看看这个函数')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+
+  await harness.step(agent, 1);
+
+  assert.equal(agent.injected.filter((message) => message.source.form === 'remember').length, 0);
+});
+
+test('a brief that quotes a remembered instruction does not cause a nudge', async () => {
+  // The exact shape that would re-write memory on every startup if provenance were ignored.
+  const session = new FakeSession('sess-12', [human('m1', '看看代码')]);
+  const quoted = {
+    ...BRIEF,
+    recent: [{ fact_id: 'f_1', statement: '记住：部署窗口定在周四晚八点', fact_type: 'decision' }],
+  };
+  const harness = fakeCtx({
+    reply: amsReplies({ [toolName(READ_SERVER, 'hook_brief')]: quoted }),
+  });
+  const agent = makeAgent(session);
+
+  await harness.step(agent, 1);
+  await harness.step(agent, 2);
+
+  assert.equal(agent.injected.filter((message) => message.source.form === 'remember').length, 0);
+});
+
+test('记住 can be switched off, and then the model is never nudged', async () => {
+  const session = new FakeSession('sess-13', [human('m1', '记住：周四上线')]);
+  const harness = fakeCtx({ reply: amsReplies() });
+  const agent = makeAgent(session);
+  harness.config.remember.enabled = false;
+
+  await harness.step(agent, 1);
+
+  assert.equal(agent.injected.filter((message) => message.source.form === 'remember').length, 0);
+});
+
+// --------------------------------------------------------------------- misc
+
 test('disposing the plugin removes every listener', async () => {
-  const session = new FakeSession('sess-10', [human('m1', '你好')]);
+  const session = new FakeSession('sess-14', [human('m1', '你好')]);
   const harness = fakeCtx({ reply: amsReplies() });
   const agent = makeAgent(session);
 
@@ -470,4 +563,5 @@ test('disposing the plugin removes every listener', async () => {
   await harness.step(agent, 1);
 
   assert.equal(agent.injected.length, 0);
+  assert.deepEqual(harness.calls, []);
 });

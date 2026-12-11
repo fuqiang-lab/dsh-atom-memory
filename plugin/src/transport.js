@@ -9,7 +9,7 @@
  * | namespace | tools | who calls them |
  * |---|---|---|
  * | `ams` (`mcp__ams__memory_recall`, …) | the read surface | the plugin only |
- * | `ams_writer` (`mcp__ams_writer__hook_…`) | `hook_remember`, `hook_checkpoint` only | the plugin only |
+ * | `ams_writer` (`mcp__ams_writer__hook_…`) | `hook_remember`, `hook_turn`, `hook_snapshot` only | the plugin only |
  *
  * "The plugin only" is load-bearing, not a description. These servers are a harness-side
  * interface: they exist so hooks written in JavaScript can reach a memory written in Python.
@@ -42,12 +42,19 @@ export const WRITE_SERVER = 'ams_writer';
 export const AMS_TOOLS = Object.freeze({
   recall: 'memory_recall',
   nextStep: 'memory_next_step',
+  brief: 'hook_brief',
   remember: 'hook_remember',
-  checkpoint: 'hook_checkpoint',
+  turn: 'hook_turn',
+  snapshot: 'hook_snapshot',
 });
 
-/** The two hook writes, as AMS declares them; AMS refuses any other name at startup. */
-export const WRITER_TOOLS = Object.freeze([AMS_TOOLS.remember, AMS_TOOLS.checkpoint]);
+/**
+ * The hook writes, as AMS declares them; AMS refuses any other name at startup.
+ *
+ * Listed here rather than derived from {@link AMS_TOOLS} because the read tools live in the same
+ * table and must not be served on the write connection: this tuple *is* the capability split.
+ */
+export const WRITER_TOOLS = Object.freeze([AMS_TOOLS.remember, AMS_TOOLS.turn, AMS_TOOLS.snapshot]);
 
 /** The registry name of one AMS tool on one server. Not model-facing: see the header. */
 export function toolName(server, tool) {

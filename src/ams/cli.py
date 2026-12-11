@@ -32,6 +32,7 @@ from typing import Sequence
 
 from ams import governance, qlog, pack, views
 from ams.blocks import segment_session
+from ams.brief import compose_brief
 from ams.consistency import RepairLevel, audit
 from ams.edges import EdgeGenerator, dangling_edges, unreferenced_edges
 from ams.evidence import resolve
@@ -133,6 +134,11 @@ def _parser() -> argparse.ArgumentParser:
     next_cmd = sub.add_parser("next", help="what blocks a project and what is ready")
     next_cmd.add_argument("--project", required=True)
 
+    brief_cmd = sub.add_parser("brief", help="the startup brief for one project")
+    brief_cmd.add_argument("--project", required=True)
+    brief_cmd.add_argument("--recent", type=int, default=5)
+    brief_cmd.add_argument("--related", type=int, default=5)
+
     qlog_cmd = sub.add_parser("qlog", help="recent queries and the online metrics")
     qlog_cmd.add_argument("--limit", type=int, default=20)
     qlog_cmd.add_argument("--metrics-only", action="store_true")
@@ -164,6 +170,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             "close-project": _close_project,
             "reopen-project": _reopen_project,
             "next": _next,
+            "brief": _brief,
             "qlog": _qlog,
             "show": _show,
             "views": _views,
@@ -388,6 +395,37 @@ def _next(store: FactStore, args: argparse.Namespace) -> int:
         print("ready:")
         for fact in outcome.ready:
             print(f"  {fact.fact_id}  {fact.statement}")
+    return 0
+
+
+def _brief(store: FactStore, args: argparse.Namespace) -> int:
+    """The startup brief, as the next session would receive it.
+
+    The plugin renders this payload; printing it here is how an operator checks what a new
+    session will inherit without opening one. Sections with no rows are omitted, exactly as
+    the renderer omits them.
+    """
+    payload = compose_brief(
+        store, args.project, recent_limit=args.recent, related_limit=args.related
+    )
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    lines: list[str] = [f"brief for {payload['project']}"]
+    active = payload["active"]
+    for label, key in (("blocked", "blocked"), ("ready", "ready")):
+        for fact in active[key]:
+            lines.append(f"  {label:<8} {fact['fact_id']}  {fact['statement']}")
+    for fact in payload["recent"]:
+        lines.append(f"  {'recent':<8} {fact['fact_id']}  {fact['statement']}")
+    for fact in payload["related"]:
+        lines.append(f"  via {fact['via']:<4} {fact['fact_id']}  {fact['statement']}")
+    checkpoint = payload["checkpoint"]
+    if checkpoint:
+        lines.append(f"  {'checkpoint':<8} {checkpoint['fact_id']}  {checkpoint['statement']}")
+    if len(lines) == 1:
+        lines.append("  (nothing to brief: no active task, no recent fact, no checkpoint)")
+    print("\n".join(lines))
     return 0
 
 

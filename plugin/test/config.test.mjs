@@ -21,11 +21,16 @@ test('an empty config still produces a complete, usable one', () => {
   assert.equal(config.server.readWrite, true);
   // A default database, so the plugin does something useful before anyone configures it.
   assert.ok(config.server.db.length > 0);
-  assert.equal(config.checkpoint.enabled, true);
-  assert.equal(config.checkpoint.onCompaction, true);
-  // Off: a checkpoint costs a side-LLM call, and a turn that waits on one is a slow turn.
-  assert.equal(config.checkpoint.onTurn, false);
-  assert.ok(config.checkpoint.thresholdChars >= 500);
+  // On: a turn record is what makes the next session able to answer "what were we doing", and
+  // an opt-in default left the memory holding only what the user explicitly asked to keep.
+  assert.equal(config.turns.enabled, true);
+  assert.equal(config.turns.extract, true);
+  assert.ok(config.turns.waitMs > 0 && config.turns.waitMs < config.turns.timeoutMs);
+  assert.equal(config.snapshot.enabled, true);
+  assert.equal(config.snapshot.onCompaction, true);
+  // The brief has no token budget any more: it is two counts, one per section it bounds.
+  assert.ok(config.brief.limit >= 1);
+  assert.ok(config.brief.related >= 0);
 });
 
 test('a relative database path resolves against home, not the working directory', () => {
@@ -98,9 +103,33 @@ test('an explicit config wins over the environment', () => {
 });
 
 test('numbers out of range are clamped rather than passed through', () => {
-  const config = resolveConfig({ checkpoint: { tailMessages: 900, minTurnGap: 0 } }, { home: HOME });
-  assert.ok(config.checkpoint.tailMessages <= 40, String(config.checkpoint.tailMessages));
-  assert.ok(config.checkpoint.minTurnGap >= 1, String(config.checkpoint.minTurnGap));
+  const config = resolveConfig(
+    { turns: { maxMessages: 900, maxChars: 1 }, snapshot: { maxMessages: 999 } },
+    { home: HOME },
+  );
+  assert.ok(config.turns.maxMessages <= 40, String(config.turns.maxMessages));
+  assert.ok(config.turns.maxChars >= 200, String(config.turns.maxChars));
+  assert.ok(config.snapshot.maxMessages <= 100, String(config.snapshot.maxMessages));
+});
+
+test('a config written by the previous version still loads', () => {
+  // The profile on disk still carries `checkpoint.*` and `brief.tokens`. Unknown keys are ignored
+  // on purpose: a newer version's config must not make an older one refuse to load, and the same
+  // tolerance has to work in this direction too, or an upgrade would need a migration step.
+  const config = resolveConfig(
+    {
+      brief: { enabled: true, limit: 8, tokens: 1200 },
+      checkpoint: { enabled: true, onCompaction: true, onTurn: false, tailMessages: 8, tailChars: 4000 },
+      remember: { enabled: true, confirm: true },
+    },
+    { home: HOME },
+  );
+  assert.equal(config.brief.enabled, true);
+  assert.equal(config.brief.limit, 8);
+  assert.equal(config.brief.related, 5, 'the new key falls back to its default');
+  assert.equal(config.turns.enabled, true);
+  assert.equal(config.snapshot.enabled, true);
+  assert.equal(config.remember.enabled, true);
 });
 
 test('a project scope other than directory stays global', () => {
