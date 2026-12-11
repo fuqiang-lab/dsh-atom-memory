@@ -806,6 +806,69 @@ def test_the_same_compaction_snapshot_is_written_once(store, monkeypatch, tmp_pa
     assert _record_text(tmp_path, first["file_path"]).count("## 轮次") == 1
 
 
+def test_hook_snapshot_re_induces_the_views(store, monkeypatch, tmp_path):
+    """Compaction is the reflection boundary: the derived layer is refreshed while the evidence is
+    fresh, without a model call and without becoming a second copy of the same view."""
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    for day, decision in (("2026-12-08", "先加列"), ("2026-12-09", "再后台回填")):
+        store.add(
+            build_fact(
+                statement=f"迁移策略：{decision}",
+                sources=(FactSource("sessions/p1/s.md", f"p1-t1-b{day[-2:]}", "h", 0, 5),),
+                project_id="p1",
+                fact_type=FactType.DECISION,
+                attributed_to=AttributedTo.USER,
+                subject="迁移策略",
+                predicate="采用",
+                object_=decision,
+                valid_from=day,
+            )
+        )
+
+    first = _call(
+        server,
+        "hook_snapshot",
+        {"project": "p1", "session_id": "s", "reason": "compaction", "messages": TURN_MESSAGES},
+    )["result"]["structuredContent"]
+    assert first["views"]["consolidated"] >= 1, first
+    view_id = first["views"]["ids"][0]
+
+    # The same snapshot again is not a second view: the induction replaces the one it derived.
+    second = _call(
+        server,
+        "hook_snapshot",
+        {
+            "project": "p1",
+            "session_id": "s",
+            "reason": "compaction",
+            "messages": TURN_MESSAGES,
+            "at": "2026-12-11T08:00:00Z",
+        },
+    )["result"]["structuredContent"]
+    assert second["views"]["ids"] == [view_id]
+    rows = store.db.connection.execute("SELECT COUNT(*) AS n FROM views").fetchone()["n"]
+    assert rows == 1, "an induction is replaced in place, not accumulated"
+
+
+def test_a_failed_induction_does_not_lose_the_snapshot(store, monkeypatch, tmp_path):
+    server = _hook_server(store, _FakeSideLlm({"extract_facts": {"facts": []}}), monkeypatch, root=tmp_path)
+    monkeypatch.setattr(
+        "ams.mcp_server.consolidate_and_save",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("views table is gone")),
+    )
+
+    payload = _call(
+        server,
+        "hook_snapshot",
+        {"project": "p1", "session_id": "s", "reason": "compaction", "messages": TURN_MESSAGES},
+    )["result"]["structuredContent"]
+
+    assert payload["appended"] is True, "the snapshot is the thing that must survive"
+    assert store.get(payload["checkpoint_fact_id"]) is not None
+    assert payload["views"]["consolidated"] == 0
+    assert "views table is gone" in payload["views"]["error"]
+
+
 def test_hook_snapshot_does_not_spend_a_side_llm_call_by_default(store, monkeypatch, tmp_path):
     llm = _FakeSideLlm({"extract_facts": {"facts": [{"statement": "不该被抽取"}]}})
     server = _hook_server(store, llm, monkeypatch, root=tmp_path)

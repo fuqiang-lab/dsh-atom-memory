@@ -10,7 +10,7 @@ Four triggers, one rule each:
 | --- | --- |
 | Session start (`agent/created`) | Recall the brief — active tasks, recent work, one-hop context, latest checkpoint — and inject it; a brief already in the history is not injected twice |
 | Turn settled (`agent/turn-stopping`) | Record the turn: the human's request and the assistant's conclusion. No tool calls, no reasoning |
-| Before compaction (`compaction/start`) | Copy the visible conversation synchronously, then append the snapshot asynchronously |
+| Before compaction (`compaction/start`) | Copy the visible conversation synchronously, then append the snapshot asynchronously — which also re-runs the L4 induction |
 | The user says 「记住…」 | Nudge the model to call `memory_add`; the model's tool call is the write |
 
 ## Where the records live

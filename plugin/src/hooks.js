@@ -354,7 +354,11 @@ export function installHooks({ ctx, config, logger = ctx.logger }) {
       state.snapshots += 1;
       info(
         `snapshot ${reason} for ${shortId(sessionId)}: ${stored?.blocks?.length ?? 0} block(s) `
-          + `in ${stored?.file_path ?? '?'}`,
+          + `in ${stored?.file_path ?? '?'}, `
+          // AMS re-induces the L4 views on this call; reporting it is what makes an empty
+          // `views` list visible as "nothing recurred yet" rather than as "never ran".
+          + `${stored?.views?.consolidated ?? 0} view(s)`
+          + (stored?.views?.error ? ` (induction failed: ${stored.views.error})` : ''),
       );
       return { written: true, ...stored };
     } catch (error) {

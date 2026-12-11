@@ -807,6 +807,10 @@ class MemoryTools:
             "checkpoint_fact_id": written.fact.fact_id,
             "signature": written.fact.statement,
             "extracted": False,
+            # A compaction is the boundary §7 calls the reflection moment: the session is about
+            # to lose its context, so the derived layer is re-induced while the evidence is
+            # fresh. It costs one pass of SQL and no model call, and it is idempotent.
+            "views": self._consolidate(project),
         }
         if extract:
             stored, rejected, error = self._extract(write.blocks, project)
@@ -814,6 +818,20 @@ class MemoryTools:
             if error:
                 payload["error"] = error
         return payload
+
+    def _consolidate(self, project: str) -> dict[str, object]:
+        """Re-run the L4 induction, reporting rather than raising.
+
+        Views are a derived layer: an induction that fails leaves the facts, the record and the
+        checkpoint intact, and the next compaction tries again. Raising here would turn a
+        bookkeeping problem into a lost snapshot, which is the one thing this hook exists to
+        prevent.
+        """
+        try:
+            stored = consolidate_and_save(self.store, project_id=project)
+        except Exception as exc:  # noqa: BLE001 - the snapshot is already on disk
+            return {"consolidated": 0, "ids": [], "error": f"{type(exc).__name__}: {exc}"}
+        return {"consolidated": len(stored), "ids": [view.view_id for view in stored]}
 
     def hook_brief(self, project: str, recent: int = 5, related: int = 5) -> dict[str, object]:
         """The startup brief: active tasks, recent work, one hop, the latest checkpoint.
@@ -1309,9 +1327,10 @@ def build_tools(tools: MemoryTools) -> list[Tool]:
         ),
         Tool(
             "hook_snapshot",
-            "Append the pre-compaction snapshot of the visible conversation and one fact that "
-            "names the checkpoint. Called after the plugin has copied the messages, so a slow "
-            "write cannot lose text the surface is about to replace. Writes.",
+            "Append the pre-compaction snapshot of the visible conversation, one fact that names "
+            "the checkpoint, and a re-run of the L4 induction. Called after the plugin has copied "
+            "the messages, so a slow write cannot lose text the surface is about to replace. "
+            "Writes.",
             (
                 _PROJECT,
                 Param("session_id", "string", "Session being snapshotted.", required=True),
